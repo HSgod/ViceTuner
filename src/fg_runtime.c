@@ -146,8 +146,10 @@ static inline void emit_release_mem(volatile uint32_t *p, uint64_t addr, uint32_
 }
 
 static inline uint32_t target_frame_us(const struct fg_rt_ctx *c) {
-    if (c->game_flip_rate == 3 || c->game_flip_rate == 1)
-        return 33333u; /* 30 -> 60 FPS (120Hz rate=3 or 60Hz rate=1) */
+    if (c->game_flip_rate == 1)
+        return 33367u; /* 30 -> 60 FPS on 59.94/60 Hz HDMI (2 VBlanks = 33.367 ms) */
+    if (c->game_flip_rate == 3)
+        return 33333u; /* 30 -> 60 FPS on 120 Hz */
     return 25000u;     /* 40 -> 80 FPS */
 }
 
@@ -235,19 +237,23 @@ static void *fg_pace_thread(void *arg) {
         }
         uint64_t start_us = c->frame_ts_us;
         uint32_t frame_us = target_frame_us(c);
-        uint32_t half_dt = frame_us >> 1; /* 12500 us for 40->80, 16666 us for 30->60 */
-        uint32_t lead_dt = (half_dt > 2000u) ? (half_dt - 2000u) : half_dt;
+        int is_60hz = (c->game_flip_rate == 1);
+        uint32_t half_dt = frame_us >> 1; /* 12500 us for 40->80, 16683 us for 30->60 */
+        uint32_t lead_dt = is_60hz ? 0u : ((half_dt > 2000u) ? (half_dt - 2000u) : half_dt);
         uint64_t target_us = start_us + (uint64_t)lead_dt;
         uint64_t base_real_ts = last_real_ts;
-        if (base_real_ts && start_us >= base_real_ts &&
+        if (!is_60hz && base_real_ts && start_us >= base_real_ts &&
             (start_us - base_real_ts) < (uint64_t)frame_us) {
             target_us = base_real_ts + (uint64_t)lead_dt;
         }
-        uint64_t deadline_us = target_us + (uint64_t)frame_us;
+        uint64_t deadline_us = is_60hz
+            ? ((base_real_ts ? base_real_ts : start_us) + 14500ull)
+            : (target_us + (uint64_t)frame_us);
 
         for (;;) {
             uint64_t now = get_time();
             uint32_t fv = *fence;
+            uint32_t cur_pending = 1u;
             c->gpu_done_seq = fv;
             if (c->vo_handle > 0) {
                 uint64_t st0[16];
@@ -255,6 +261,7 @@ static void *fg_pace_thread(void *arg) {
                 for (k = 0; k < 16; k++) st0[k] = 0;
                 if (get_fst(c->vo_handle, st0) == 0) {
                     int cb0 = (int)(st0[7] & 0xffffffffu);
+                    cur_pending = (uint32_t)(st0[6] >> 32);
                     if (cb0 == 0 || cb0 == 1) {
                         c->last_real_buf = (uint32_t)cb0;
                         if (st0[1] > last_real_ts)
@@ -264,7 +271,7 @@ static void *fg_pace_thread(void *arg) {
             }
             if (now >= deadline_us || (base_real_ts && last_real_ts > base_real_ts))
                 break;
-            if (fv >= seq && now >= target_us)
+            if (fv >= seq && now >= target_us && (!is_60hz || cur_pending == 0u))
                 break;
             if (target_us > now + 1500ull)
                 do_usleep(1000u);
@@ -288,7 +295,8 @@ static void *fg_pace_thread(void *arg) {
                 uint32_t pending = (uint32_t)(st[6] >> 32);
                 /* Strict monotonic guard: never flip (N-1)+0.5 if real frame N already landed */
                 int late = ((cb == 0 || cb == 1) && base_real_ts && st[1] > base_real_ts);
-                if (!late && pending <= 1u) {
+                uint32_t max_pending = is_60hz ? 0u : 1u;
+                if (!late && pending <= max_pending) {
                     int32_t rc = sub_flip(c->vo_handle, 2, 1, c->pending_flip_arg);
                     c->test_flip_rc = rc;
                     if (rc == 0) {

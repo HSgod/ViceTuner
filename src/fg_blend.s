@@ -54,6 +54,7 @@ fg_blend_main:
     v_and_b32 v29, s44, v26
     v_add_f32 v27, v27, v28
     v_add_f32 v27, v27, v29
+    v_mov_b32 v30, v27              /* save diff_p = |curr(p) - prev(p)| for Guard D */
 
     /* Map 4K (px, py) -> Velocity (vx, vy) = (px * vel_w / 3840, py * vel_h / 2160) */
     v_cvt_f32_u32 v6, s36
@@ -154,12 +155,28 @@ fg_blend_main:
     v_and_b32 v24, s44, v8
     v_and_b32 v25, s44, v9
     v_add_f32 v24, v24, v25
-    s_mov_b32 s40, 0x3e99999a           /* 0.30 */
+    s_mov_b32 s40, 0x3df5c28f           /* 0.12 (smooth car pans, still blocks disocclusion) */
     v_mul_f32 v24, s40, v24
-    s_mov_b32 s40, 0x40c00000           /* 6.0 px floor */
+    s_mov_b32 s40, 0x40000000           /* 2.0 px floor */
     v_max_f32 v24, s40, v24
-    v_cmp_ge_f32_e64 s[46:47], v24, v28 /* max(6.0, 0.30*|d_p|) >= vel_diff */
+    v_cmp_ge_f32_e64 s[46:47], v24, v28 /* max(2.0, 0.12*|d_p|) >= vel_diff */
     v_cmp_le_f32 vcc, s45, v27          /* 0.04 <= diff_q */
+    s_and_b64 vcc, vcc, s[46:47]
+    /* Guard D: Photometric silhouette/hair/shadow guard: |curr(q) - curr(p)| <= 0.10 + 0.95 * |curr(p) - prev(p)|
+     * Tight 0.10 floor blocks hair/body/shadow ghosting; 0.95 slope keeps fast car pans warping at 60 FPS. */
+    v_sub_f32 v24, v20, v16
+    v_sub_f32 v25, v21, v17
+    v_sub_f32 v26, v22, v18
+    v_and_b32 v24, s44, v24
+    v_and_b32 v25, s44, v25
+    v_and_b32 v26, s44, v26
+    v_add_f32 v24, v24, v25
+    v_add_f32 v24, v24, v26             /* v24 = |curr(q) - curr(p)| */
+    s_mov_b32 s40, 0x3f866666           /* 1.05 (keeps fast overhead/vehicle pans smooth) */
+    v_mul_f32 v25, s40, v30
+    s_mov_b32 s40, 0x3dcccccd           /* 0.10 */
+    v_add_f32 v25, s40, v25             /* v25 = 0.10 + 1.05 * diff_p */
+    v_cmp_ge_f32_e64 s[46:47], v25, v24 /* (0.10 + 0.95*diff_p) >= |curr(q) - curr(p)| */
     s_and_b64 vcc, vcc, s[46:47]
     /* Guard C: Reject q falling inside dynamic HUD zones (top bar qy<140, minimap qx<780 && qy>1640) */
     s_mov_b32 s40, 140
