@@ -207,7 +207,7 @@ static void push_fg_ctrl_to_game(struct vt_state *st) {
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.fg_paused    = st->cfg.fg  ? 0u : 1u;
     ctrl.atw_disabled = st->cfg.atw ? 0u : 1u;
-    ctrl.fg_mode      = st->cfg.fg_mode ? 1u : 0u;
+    ctrl.fg_mode      = (st->cfg.fg_mode <= 2u) ? st->cfg.fg_mode : 1u;
     ctrl.pp_flags     = pack_fg_pp_flags(&st->cfg);
     g_io.write_mem((uint32_t)st->game_pid,
                    st->game_base + FG_RT_CTRL_RVA,
@@ -457,17 +457,16 @@ void vt_bridge_poll(int timeout_ms) {
                 } else if ((edge & VT_PAD_DPAD_UP) && (now - g_last_shortcut_ms >= 800u)) {
                     g_last_shortcut_ms = now;
                     if (g_st.fg_reg_state != 0u && g_st.cfg.fg != 0u) {
-                        g_st.cfg.fg_mode = g_st.cfg.fg_mode ? 0u : 1u;
+                        static const char *const mnames[3] = { "Low-Latency 2x", "Smooth 2x", "Smooth 3x" };
+                        g_st.cfg.fg_mode = (g_st.cfg.fg_mode + 1u) % 3u;
                         if (!g_pause_120_active)
                             push_fg_ctrl_to_game(&g_st);
                         g_cfg_save_dirty  = 1;
                         g_cfg_save_due_ms = now + 500u;
                         if (g_io.log_fn)
-                            g_io.log_fn("INFO", "shortcuts: L1+R1+Up -> FG mode %s",
-                                        g_st.cfg.fg_mode ? "Smooth" : "Low-Latency");
+                            g_io.log_fn("INFO", "shortcuts: L1+R1+Up -> FG mode %s", mnames[g_st.cfg.fg_mode]);
                         if (g_io.notify_fn)
-                            g_io.notify_fn("ViceTuner: FrameGen -> %s",
-                                           g_st.cfg.fg_mode ? "Smooth" : "Low-Latency");
+                            g_io.notify_fn("ViceTuner: FrameGen -> %s", mnames[g_st.cfg.fg_mode]);
                     } else if (g_io.notify_fn) {
                         g_io.notify_fn("ViceTuner: FrameGen is OFF\nEnable in Web UI before launch");
                     }
@@ -524,7 +523,7 @@ void vt_bridge_poll(int timeout_ms) {
                             memset(&ctrl, 0, sizeof(ctrl));
                             ctrl.fg_paused    = 1u;
                             ctrl.atw_disabled = g_st.cfg.atw ? 0u : 1u;
-                            ctrl.fg_mode      = g_st.cfg.fg_mode ? 1u : 0u;
+                            ctrl.fg_mode      = (g_st.cfg.fg_mode <= 2u) ? g_st.cfg.fg_mode : 1u;
                             ctrl.pp_flags     = pack_fg_pp_flags(&g_st.cfg);
                             g_io.write_mem((uint32_t)g_st.game_pid, g_st.game_base + FG_RT_CTRL_RVA,
                                            (const uint8_t *)&ctrl, sizeof(ctrl));

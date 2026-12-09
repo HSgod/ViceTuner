@@ -260,62 +260,64 @@ static void *fg_pace_thread(void *arg) {
                 }
             }
 
-            /* Only submit N-0.5 (buf[2]) when GPU finished frame N, queue is empty (qNum == 0),
-             * not flushing for Pause/Options, and ring isn't backed up. */
-            int fg_shown = 0;
-            uint32_t cur_q = 1u;
-            uint32_t flushing = __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE);
-            uint32_t backlog = __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head;
-            if (gpu_ready && !flushing && backlog <= 2u) {
-                uint64_t st0[16];
-                if (poll_fst(get_fst, vo_h, st0) == 0)
-                    cur_q = (uint32_t)(st0[6] >> 32);
-            }
-            if (gpu_ready && !flushing && backlog <= 2u && cur_q == 0u &&
-                fg_ctrl()->fg_paused == 0u &&
-                (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED) &&
-                vo_h == __atomic_load_n(&c->vo_handle, __ATOMIC_RELAXED)) {
-                uint32_t seq = dispatch_fg_compute(s, c, sched, cur_idx, 1u);
-                if (seq != 0u) {
-                    uint32_t spins = 0u;
-                    while (*fence < seq && spins++ < 60u)
-                        do_usleep(100u);
-                    __atomic_store_n(&c->gpu_done_seq, *fence, __ATOMIC_RELAXED);
-                    if (*fence >= seq) {
-                        int64_t fg_arg = (farg > 0) ? (farg - 1) : 0;
-                        int32_t rc1 = sub_flip(vo_h, 2, fmode, fg_arg);
-                        __atomic_store_n(&c->test_flip_rc, rc1, __ATOMIC_RELAXED);
-                        if (rc1 == 0) {
-                            __atomic_fetch_add(&c->fg_flip_cnt, 1u, __ATOMIC_RELAXED);
-                            fg_shown = 1;
+            /* Only submit intermediate frame(s) into buf[2] when GPU finished frame N,
+             * queue is empty (qNum == 0), not flushing for Pause/Options, and ring isn't backed up.
+             * Smooth 2x (fg_mode==1): 1 pass at t=0.5. Smooth 3x (fg_mode==2, 120 Hz): 2 passes at t=0.333, 0.667. */
+            uint32_t base_frame_us = target_frame_us(s, c);
+            int32_t flip_rate = __atomic_load_n(&c->game_flip_rate, __ATOMIC_RELAXED);
+            int is_60hz = ((flip_rate == 1 || flip_rate == 3) && base_frame_us > 28000u);
+            int passes = (fg_ctrl()->fg_mode == 2u && !is_60hz) ? 2 : 1;
+            int pass;
+            for (pass = 0; pass < passes; pass++) {
+                int fg_shown = 0;
+                uint32_t cur_q = 1u;
+                uint32_t flushing = __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE);
+                uint32_t backlog = __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head;
+                if (gpu_ready && !flushing && backlog <= 2u) {
+                    uint64_t st0[16];
+                    if (poll_fst(get_fst, vo_h, st0) == 0)
+                        cur_q = (uint32_t)(st0[6] >> 32);
+                }
+                if (gpu_ready && !flushing && backlog <= 2u && cur_q == 0u &&
+                    fg_ctrl()->fg_paused == 0u &&
+                    (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED) &&
+                    vo_h == __atomic_load_n(&c->vo_handle, __ATOMIC_RELAXED)) {
+                    uint32_t bmode = (passes == 2) ? (uint32_t)(2 + pass) : 1u;
+                    uint32_t seq = dispatch_fg_compute(s, c, sched, cur_idx, bmode);
+                    if (seq != 0u) {
+                        uint32_t spins = 0u;
+                        while (*fence < seq && spins++ < 60u)
+                            do_usleep(100u);
+                        __atomic_store_n(&c->gpu_done_seq, *fence, __ATOMIC_RELAXED);
+                        if (*fence >= seq) {
+                            int64_t sub_off = (int64_t)(passes - pass);
+                            int64_t fg_arg = (farg >= sub_off) ? (farg - sub_off) : 0;
+                            int32_t rc1 = sub_flip(vo_h, 2, fmode, fg_arg);
+                            __atomic_store_n(&c->test_flip_rc, rc1, __ATOMIC_RELAXED);
+                            if (rc1 == 0) {
+                                __atomic_fetch_add(&c->fg_flip_cnt, 1u, __ATOMIC_RELAXED);
+                                fg_shown = 1;
+                            } else {
+                                __atomic_fetch_add(&sched->skip_rc, 1u, __ATOMIC_RELAXED);
+                                __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
+                            }
                         } else {
-                            __atomic_fetch_add(&sched->skip_rc, 1u, __ATOMIC_RELAXED);
+                            __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
                             __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
                         }
-                    } else {
-                        __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
-                        __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
                     }
+                } else if (!flushing) {
+                    if (!gpu_ready)
+                        __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
+                    else if (cur_q != 0u)
+                        __atomic_fetch_add(&sched->skip_pend, 1u, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
+                    break;
                 }
-            } else if (!flushing) {
-                if (!gpu_ready)
-                    __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
-                else if (cur_q != 0u)
-                    __atomic_fetch_add(&sched->skip_pend, 1u, __ATOMIC_RELAXED);
-                __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
-            }
 
-            if (fg_shown && __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) == 0u) {
-                /* 30->60 uses hardware SetFlipRate(1) (exact 16.67 ms per VSync flip),
-                 * so queueing cur_idx right after buf[2] spaces them 16.67 ms apart with
-                 * zero missed VBlanks. At 40->80 (120 Hz VRR), sleep half_dt - 1200 us
-                 * undisturbed (ring buffer absorbs N+1 without cutting sleep short!). */
-                uint32_t base_frame_us = target_frame_us(s, c);
-                int32_t flip_rate = __atomic_load_n(&c->game_flip_rate, __ATOMIC_RELAXED);
-                int is_60hz = ((flip_rate == 1 || flip_rate == 3) && base_frame_us > 28000u);
-                if (!is_60hz) {
-                    uint32_t half_dt = base_frame_us >> 1;
-                    uint32_t wait_us = (half_dt > 1200u) ? (half_dt - 1200u) : half_dt;
+                if (fg_shown && __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) == 0u && !is_60hz) {
+                    uint32_t step_us = (passes == 2) ? (base_frame_us / 3u) : (base_frame_us >> 1);
+                    uint32_t wait_us = (step_us > 1200u) ? (step_us - 1200u) : step_us;
                     uint64_t t_end = get_time() + (uint64_t)wait_us;
                     while (get_time() < t_end) {
                         if (__atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u ||
@@ -641,9 +643,9 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
             dt[50] = bidi_mode ? 0u : atw_dy_bits;
             {
                 uint32_t pp = __atomic_load_n(&fg_ctrl()->pp_flags, __ATOMIC_RELAXED);
-                /* +0xcc: bit0=bidi_mode, [15:8]=rcas_sharp (0..100),
-                 *        [17:16]=depth_fx (0=off, 1=fg_rcas, 2=dof), [31:24]=dof_focus (0..100) */
-                dt[51] = (bidi_mode & 1u)
+                /* +0xcc: bits[1:0]=bidi_mode (0=LowLat, 1=Smooth2x, 2=Smooth3x t=1/3, 3=Smooth3x t=2/3),
+                 *        [15:8]=rcas_sharp (0..100), [17:16]=depth_fx, [31:24]=dof_focus */
+                dt[51] = (bidi_mode & 3u)
                        | ((pp & 0xffu) << 8)
                        | (((pp >> 8) & 0x3u) << 16)
                        | (((pp >> 16) & 0xffu) << 24);

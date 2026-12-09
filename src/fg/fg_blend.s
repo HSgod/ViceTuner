@@ -228,11 +228,11 @@ fg_blend_main:
     v_cndmask_b32 v8, v8, v14, vcc
     v_cndmask_b32 v9, v9, v14, vcc
 
-    /* Mode selector at desc_va+0xcc: bit0 = 0 (Low-Latency) / 1 (Smooth);
-     * bits[15:8] = RCAS sharpness (0..100), bits[17:16] = depth_fx (0..2), bits[31:24] = dof_focus (0..100). */
+    /* Mode selector at desc_va+0xcc: bits[1:0] = 0 (Low-Latency), 1 (Smooth 2x t=0.5),
+     * 2 (Smooth 3x t=0.333), 3 (Smooth 3x t=0.667); bits[15:8]=RCAS, [17:16]=depth_fx, [31:24]=dof_focus. */
     s_load_dword s41, s[0:1], 0xcc
     s_waitcnt lgkmcnt(0)
-    s_and_b32 s41, s41, 1
+    s_and_b32 s41, s41, 3
     s_cmp_eq_u32 s41, 0
     s_cbranch_scc0 .Lbidi_path
 
@@ -525,12 +525,27 @@ fg_blend_main:
     v_cmp_le_f32 vcc, s40, v28          /* vcc = 1 where |dx|+|dy| >= 0.25 */
     s_cbranch_vccz .Lbidi_static        /* static / HUD wave -> keep crisp curr(p) */
 
-    /* Subpixel q_curr = clamp(p - d, 0, [max_x, max_y]): (xc, yc) in (v12, v13), (fxc, fyc) in (v14, v30).
-     * Keep v6, v7 (half_out/vel) and v8, v9 (dx, dy) intact for Guard A below. */
+    /* Parameterized bidirectional scales from s41 (1: t=0.5, 2: t=0.333, 3: t=0.667):
+     *   d = 0.5*MV => q_curr = p - scale_c * d, q_prev = p + scale_p * d
+     *   Keep v6, v7 (half_out/vel) and v8, v9 (dx, dy) intact for Guard A below. */
+    s_mov_b32 s46, 0x3f800000           /* 1.0f (scale_curr for t=0.5) */
+    s_mov_b32 s47, 0x3f800000           /* 1.0f (scale_prev for t=0.5) */
+    s_mov_b32 s40, 0x3faaaaab           /* 4/3 = 1.333333f */
+    s_mov_b32 s43, 0x3f2aaaab           /* 2/3 = 0.666667f */
+    s_cmp_eq_u32 s41, 2
+    s_cselect_b32 s46, s40, s46
+    s_cselect_b32 s47, s43, s47
+    s_cmp_eq_u32 s41, 3
+    s_cselect_b32 s46, s43, s46
+    s_cselect_b32 s47, s40, s47
+
+    /* Subpixel q_curr = clamp(p - scale_curr * d, 0, [max_x, max_y]) */
     v_cvt_f32_u32 v26, s39              /* float(max_x) */
     v_cvt_f32_u32 v27, s52              /* float(max_y) */
-    v_sub_f32 v12, v4, v8
-    v_sub_f32 v13, v5, v9
+    v_mul_f32 v28, s46, v8
+    v_mul_f32 v29, s46, v9
+    v_sub_f32 v12, v4, v28
+    v_sub_f32 v13, v5, v29
     v_max_f32 v12, 0.0, v12
     v_max_f32 v13, 0.0, v13
     v_min_f32 v12, v26, v12
@@ -542,9 +557,11 @@ fg_blend_main:
     v_cvt_u32_f32 v12, v28              /* xc */
     v_cvt_u32_f32 v13, v29              /* yc */
 
-    /* Subpixel q_prev = clamp(p + d, 0, [max_x, max_y]): (xp, yp) in (v10, v11), (fxp, fyp) in (v4, v5) */
-    v_add_f32 v10, v4, v8
-    v_add_f32 v11, v5, v9
+    /* Subpixel q_prev = clamp(p + scale_prev * d, 0, [max_x, max_y]) */
+    v_mul_f32 v28, s47, v8
+    v_mul_f32 v29, s47, v9
+    v_add_f32 v10, v4, v28
+    v_add_f32 v11, v5, v29
     v_max_f32 v10, 0.0, v10
     v_max_f32 v11, 0.0, v11
     v_min_f32 v10, v26, v10
@@ -765,12 +782,20 @@ fg_blend_main:
     v_cmp_ge_f32_e64 s[46:47], s40, v28
     s_and_b64 s[46:47], s[46:47], s[50:51] /* also require prev(p+d) same depth layer (no character ghosting!) */
 
-    v_add_f32 v20, v20, v24
-    v_add_f32 v21, v21, v25
-    v_add_f32 v22, v22, v26
-    v_mul_f32 v20, 0.5, v20
-    v_mul_f32 v21, 0.5, v21
-    v_mul_f32 v22, 0.5, v22
+    /* Weighted temporal blend: prev_bi + t * (curr_bi - prev_bi), t = 0.5 / 0.333 / 0.667 */
+    s_mov_b32 s40, 0x3f000000           /* 0.5f */
+    s_mov_b32 s43, 0x3eaaaaab           /* 1/3 */
+    s_cmp_eq_u32 s41, 2
+    s_cselect_b32 s40, s43, s40
+    s_mov_b32 s43, 0x3f2aaaab           /* 2/3 */
+    s_cmp_eq_u32 s41, 3
+    s_cselect_b32 s40, s43, s40
+    v_sub_f32 v28, v24, v20
+    v_sub_f32 v29, v25, v21
+    v_sub_f32 v30, v26, v22
+    v_fma_f32 v20, s40, v28, v20
+    v_fma_f32 v21, s40, v29, v21
+    v_fma_f32 v22, s40, v30, v22
 
     v_cndmask_b32_e64 v24, v24, v20, s[46:47]
     v_cndmask_b32_e64 v25, v25, v21, s[46:47]

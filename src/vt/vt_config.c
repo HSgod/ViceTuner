@@ -96,7 +96,7 @@ void vt_config_clamp(struct vt_config *cfg) {
         cfg->fg  = 0u;
         cfg->lfc = 1u;
     }
-    cfg->fg_mode = cfg->fg_mode ? 1u : 0u;
+    if (cfg->fg_mode > 2u) cfg->fg_mode = 1u;
     if (cfg->fg_sharpness > 100u) cfg->fg_sharpness = 100u;
     if (cfg->fg_depth_fx > 2u)    cfg->fg_depth_fx = 0u;
     if (cfg->fg_dof_focus > 100u) cfg->fg_dof_focus = 100u;
