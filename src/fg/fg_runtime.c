@@ -76,7 +76,7 @@ static inline const volatile struct fg_rt_ctrl *fg_ctrl(void) {
     return (const volatile struct fg_rt_ctrl *)(fg_base() + (uint64_t)FG_RT_CTRL_RVA);
 }
 
-static inline struct fg_pace_ctl *fg_sched(const struct fg_rt_ctx *c) {
+static __attribute__((noinline)) struct fg_pace_ctl *fg_sched(const struct fg_rt_ctx *c) {
     uint64_t va = __atomic_load_n(&c->fg_buf_va, __ATOMIC_ACQUIRE);
     return va ? (struct fg_pace_ctl *)(uintptr_t)(va + FG_SCRATCH_OFF + FG_SCHED_OFF) : (struct fg_pace_ctl *)0;
 }
@@ -299,18 +299,15 @@ static void *fg_pace_thread(void *arg) {
                                 fg_shown = 1;
                             } else {
                                 __atomic_fetch_add(&sched->skip_rc, 1u, __ATOMIC_RELAXED);
-                                __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
                             }
                         } else {
                             __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
-                            __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
                         }
                     }
+                    if (!fg_shown)
+                        __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
                 } else if (!flushing) {
-                    if (!gpu_ready)
-                        __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
-                    else if (cur_q != 0u)
-                        __atomic_fetch_add(&sched->skip_pend, 1u, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(!gpu_ready ? &sched->skip_fence : &sched->skip_pend, 1u, __ATOMIC_RELAXED);
                     __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
                     break;
                 }
@@ -782,6 +779,21 @@ int32_t fg_hook_reg_bufs2(int32_t handle, int32_t set_idx, int32_t start_idx,
     struct fg_rt_ctx *c = fg_ctx();
     fn_reg_bufs2_t orig = (fn_reg_bufs2_t)(uintptr_t)s->fn_reg_bufs2;
     __atomic_fetch_or(&c->reg_state, 0x10u, __ATOMIC_RELAXED);
+
+    /* Fallback 120 Hz negotiation (#82): if sceVideoOutOpen missed the hook on slow/12.70
+     * boots, negotiate 120 Hz right before RegisterBuffers2 creates the swapchain. */
+    {
+        volatile uint32_t *f120_st = (volatile uint32_t *)(uintptr_t)(s->base + FORCE120_STATUS_RVA);
+        if (handle >= 0 && *f120_st == 0u) {
+            const uint64_t *f120_sym = (const uint64_t *)(uintptr_t)(s->base + FORCE120_SYM_RVA);
+            if (f120_sym[1] && f120_sym[2]) {
+                typedef int32_t (*fn_vo_cfg_t)(int32_t, int32_t, int32_t, int32_t, int32_t);
+                int32_t ok = (((fn_vo_cfg_t)(uintptr_t)f120_sym[1])(handle, 15, 0, 0, 0) > 0 &&
+                              ((fn_vo_cfg_t)(uintptr_t)f120_sym[2])(handle, 15, 0, 0, 0) >= 0);
+                *f120_st = ok ? 1u : 2u;
+            }
+        }
+    }
 
     if (set_idx == 0 && start_idx == 0 && num == 2 && bufs) {
         const uint64_t *b = (const uint64_t *)bufs;

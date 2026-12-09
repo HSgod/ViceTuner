@@ -25,6 +25,10 @@ close_fix=1
 weather_fix=0
 fg=0
 fg_mode=1
+fg_sharpness=0
+fg_depth_fx=0
+fg_dof_focus=50
+reflex=0
 atw=1
 lfc=0
 preset=0
@@ -50,7 +54,11 @@ no_lens_dist=0
 | **`output_res`** | `0` / `1440` / `1080` | `0` | *(Experimental)* Changes output resolution (`0` = 4K, `1440` = 1440p, `1080` = 1080p) instead of upscaling to 4K. |
 | **`motion_blur`** | `0` / `1` | `1` | `[LIVE]` `1` = stock; `0` = disables motion blur for sharper motion (recommended with `fg=1` or `res_pct=50`). |
 | **`fg`** | `0` / `1` | `0` | `1` = native PS5 GPU **Frame Generation** (~32 MB RAM, auto HDR & SDR) doubling `30 -> 60` or `40 -> 80 FPS`. **Must be enabled (`fg=1`) before launching GTAVI** so ViceTuner can reserve 32 MB from the Main Pool and register the 3rd swapchain buffer at boot; once launched with `fg=1`, pausing/resuming FG and switching modes apply live in Web UI (**Performance -> Frame Generation**). |
-| **`fg_mode`** | `0` / `1` | `1` | `[LIVE]` Frame Generation mode: `1` = **Smooth** *(default)* (bidirectional `N-1 <-> N` using game MV + Depth, cleanest image & reduced ghosting for `30 -> 60` & `40 -> 80 FPS`); `0` = **Low-Latency** (forward `N+0.5` + DualSense ATW, 0 ms holdback for `40 -> 80 FPS`). Some ghosting can still occur in both modes (less in Smooth). |
+| **`fg_mode`** | `0` / `1` / `2` | `1` | `[LIVE]` Frame Generation mode: `1` = **Smooth 2x** *(default, bidirectional `N-1 <-> N`, cleanest for `30 -> 60` & `40 -> 80 FPS`)*; `0` = **Low-Latency 2x** *(forward `N+0.5` + DualSense ATW, 0 ms holdback)*; `2` = **Smooth 3x** *(experimental `40 -> 120 FPS` on 120 Hz, falls back to 2x on 60 Hz)*. |
+| **`fg_sharpness`** | `0`–`100` | `0` | `[LIVE]` Native PS5 Oberon (`gfx1013`) **RCAS Contrast Adaptive Sharpening** on generated frames (`0` = OFF, `35`–`50` recommended to counter bilinear softness at `res_pct=50`). |
+| **`fg_depth_fx`** | `0` / `1` / `2` | `0` | `[LIVE]` Depth-Based PS5 GPU Effects using GTA VI's live `R32_FLOAT` reversed-Z depth buffer: `0` = OFF, `1` = **Foreground-Only RCAS** (sharpens character/vehicles without distant sky/foliage shimmer), `2` = **Depth DoF** (cinematic photo-mode background bokeh). |
+| **`fg_dof_focus`** | `0`–`100` | `50` | `[LIVE]` Reversed-Z focal plane distance for `fg_depth_fx=2` (`20` = Very Near close-up, `50` = Balanced, `80` = Far). |
+| **`reflex`** | `0` / `1` | `0` | `[LIVE]` **PS5 Reflex / Anti-Lag**: caps the CPU render queue to 1 frame via GTA VI's GPU EOP fence (`-15` to `-25 ms` input lag with zero GPU bubble). |
 | **`atw`** | `0` / `1` | `1` | `[LIVE]` DualSense right-stick Depth-Aware Asynchronous Timewarp (ATW) on generated frames (`-8` to `12.5 ms` camera turn latency). |
 | **`lfc`** | `0` / `1` | `0` | `[LIVE]` **VRR LFC** for 120 Hz VRR displays (`refresh_hz=auto` / `120`): repeats real frames via flip rate so VRR stays smooth down to ~22 FPS (zero artifacts, no GPU cost or extra RAM). Automatically guarded by live PS5 HDMI VRR detection (`libSceRegMgr`) and inactive while FrameGen (`fg=1`) is running. (`fg=2` from a v2.0.0 config is read as `lfc=1`.) |
 
@@ -109,7 +117,10 @@ All options below default to **`0`** and require loading the payload **before** 
 | **`no_lens_dist`** | `0` / `1` | `0` | `[LIVE]` ReShade PostFX: disables subtle fish-eye edge lens distortion (great with high Camera FOV). |
 | **`web_port`** | `1024`–`65535` | `6160` | TCP port for the built-in ViceTuner Web UI (`http://<PS5-IP>:<web_port>`). |
 
-> **DualSense Shortcut (`L1 + R1 + D-Pad Down`):** Press in-game at any time to toggle **Minigame Mode (30 FPS)** on/off with a PS5 toast notification — works across FrameGen, VRR LFC, and native modes without opening the Web UI.
+> **DualSense In-Game Shortcuts (`L1 + R1 + D-Pad`):** Works across FrameGen, VRR LFC, and native modes (60 Hz & 120 Hz) without opening the Web UI:
+> * **`L1 + R1 + D-Pad Down`:** Toggle **Minigame Mode (30 FPS)** on/off.
+> * **`L1 + R1 + D-Pad Left / Right`:** Cycle all **16 ReShade presets** live.
+> * **`L1 + R1 + D-Pad Up`:** Cycle **FrameGen Mode** (`Low-Latency 2x -> Smooth 2x -> Smooth 3x`) live.
 
 ### Anti-Downgrade field notes (PS5 Pro, 13.60)
 

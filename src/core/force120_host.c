@@ -24,29 +24,14 @@ int region_clean_or_matches(const uint8_t *cur, const uint8_t *want, size_t len)
 
 static int patch_videoout_got(uint32_t pid, uint64_t base,
                               uint64_t fn_open, uint64_t cave_va, int *already) {
-    uint64_t val = 0, readback = 0;
+    uint64_t readback = 0;
     uint64_t page[512];
     uint32_t off;
     size_t i;
     int patched = 0;
 
-    if (!proc_read(pid, base + FORCE120_GOT_RVA, (uint8_t *)&val, 8)) {
-        if (val == cave_va) {
-            *already = 1;
-            return 1;
-        }
-        if (val == fn_open) {
-            if (!proc_write(pid, base + FORCE120_GOT_RVA, (const uint8_t *)&cave_va, 8) &&
-                !proc_read(pid, base + FORCE120_GOT_RVA, (uint8_t *)&readback, 8) &&
-                readback == cave_va) {
-                logmsg("OK", "force120hz: hooked GOT slot 0x%x -> 0x%llx",
-                       FORCE120_GOT_RVA, (unsigned long long)cave_va);
-                return 1;
-            }
-            return -1;
-        }
-    }
-
+    /* Scan the full 16 KB GOT window (0xa3e9000..0xa3ed000) so ALL sceVideoOutOpen
+     * GOT slots are hooked, not just the first one (#82). */
     for (off = FORCE120_GOT_START; off < FORCE120_GOT_END; off += (uint32_t)sizeof(page)) {
         if (proc_read(pid, base + off, (uint8_t *)page, (uint32_t)sizeof(page)))
             continue;
@@ -58,14 +43,14 @@ static int patch_videoout_got(uint32_t pid, uint64_t base,
             } else if (page[i] == fn_open) {
                 if (!proc_write(pid, slot_va, (const uint8_t *)&cave_va, 8) &&
                     !proc_read(pid, slot_va, (uint8_t *)&readback, 8) &&
-                    readback == cave_va)
+                    readback == cave_va) {
+                    logmsg("OK", "force120hz: hooked GOT slot 0x%x -> 0x%llx",
+                           off + (uint32_t)(i * 8u), (unsigned long long)cave_va);
                     patched++;
+                }
             }
         }
     }
-    if (patched > 0 && !*already)
-        logmsg("OK", "force120hz: hooked %d GOT slot(s) via scan -> 0x%llx",
-               patched, (unsigned long long)cave_va);
     return patched;
 }
 

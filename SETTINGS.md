@@ -22,7 +22,7 @@ low_volumetric=1
 fg=1
 fg_mode=1
 ```
-* **Best FrameGen experience on base PS5 (120 Hz VRR):** locks a rock-solid **`40.00 FPS`** base (`25.0 ms`) at **`1920×1080` → `TAA2U` 4K** and doubles output to **`80 FPS`**. Uses **Smooth (`fg_mode=1`, default)** for the cleanest image with reduced ghosting; switch to **Low-Latency (`fg_mode=0`)** live in the Web UI if you prefer 0 ms holdback + DualSense ATW. *(Enable `fg=1` before launching GTAVI to reserve the 32 MB buffer.)*
+* **Best FrameGen experience on base PS5 (120 Hz VRR):** locks a rock-solid **`40.00 FPS`** base (`25.0 ms`) at **`1920×1080` → `TAA2U` 4K** and doubles output to **`80 FPS`**. Uses **Smooth 2x (`fg_mode=1`, default)** for the cleanest image with reduced ghosting; switch live in the Web UI (or via `L1 + R1 + D-Pad Up`) to **Low-Latency 2x (`fg_mode=0`)** for 0 ms holdback + DualSense ATW, or **Smooth 3x (`fg_mode=2`)** for experimental `40 → 120 FPS` on 120 Hz. Optional live add-ons: **`reflex=1`** (PS5 Reflex / Anti-Lag) and **`fg_sharpness=35`** (native PS5 GPU RCAS sharpening). *(Enable `fg=1` before launching GTAVI to reserve the 32 MB buffer.)*
 * Light visual cuts (`low_shadows=1`, `low_reflections=1`, `low_volumetric=1`, `lod_scale=80`) keep GPU headroom free so dense city scenes don't drop below 40 FPS or starve the FG shader.
 
 ### 2. Smooth 60 FPS via Frame Generation (`30 → 60 FPS`, 60 Hz TVs)
@@ -77,7 +77,7 @@ motion_blur=0
 fg=1
 fg_mode=1
 ```
-* Locks a rock-solid **`40.00 FPS`** base at **`2304×1296` → PSSR 4K** and doubles output to **`80 FPS`** natively on the GPU (`fg=1`, enable before launching GTAVI). Uses **Smooth (`fg_mode=1`, default)** for the cleanest image; switch live to **Low-Latency (`fg_mode=0`)** for 0 ms holdback + DualSense ATW. On **60 Hz TVs**, set `fps=30` and `fg_mode=1` (`30 → 60` Smooth).
+* Locks a rock-solid **`40.00 FPS`** base at **`2304×1296` → PSSR 4K** and doubles output to **`80 FPS`** natively on the GPU (`fg=1`, enable before launching GTAVI). Uses **Smooth 2x (`fg_mode=1`, default)** for the cleanest image; switch live (Web UI or `L1 + R1 + D-Pad Up`) to **Low-Latency 2x (`fg_mode=0`)** or experimental **Smooth 3x (`fg_mode=2`, `40 → 120 FPS` on 120 Hz)**, and optionally enable **`reflex=1`** / **`fg_sharpness=35`**. On **60 Hz TVs**, set `fps=30` and `fg_mode=1` (`30 → 60` Smooth).
 
 ### 2. Locked 40 FPS on 120 Hz Displays *(Recommended — Native, No FG)*
 ```ini

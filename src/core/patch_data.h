@@ -236,7 +236,7 @@ static const uint32_t POOL_RVAS[10] = {
 #define FORCE120_SYM_TRIES  800u       /* 800 * 5 ms = 4 s wait for ld-elf / libSceVideoOut */
 #define FORCE120_SYM_USEC   5000u
 #define FORCE120_GOT_GRACE  60u        /* 300 ms grace if known GOT slot stays 0 */
-#define FORCE120_WAIT_TRIES 300u       /* 300 * 50 ms = 15 s wait for sceVideoOutOpen */
+#define FORCE120_WAIT_TRIES 600u       /* 600 * 50 ms = 30 s wait for sceVideoOutOpen (#82) */
 #define FORCE120_WAIT_USEC  50000u
 
 struct force120_syms {
