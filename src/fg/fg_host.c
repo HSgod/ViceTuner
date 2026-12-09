@@ -381,12 +381,12 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
     }
     {
 #include "fg_shader_blob.h"
-        if (sizeof(FG_SHADER_BLOB) <= sizeof(syms.shader_code)) {
-            syms.shader_size = (uint32_t)sizeof(FG_SHADER_BLOB);
-            memcpy(syms.shader_code, FG_SHADER_BLOB, sizeof(FG_SHADER_BLOB));
-            logmsg("OK", "fg_rt: loaded PS5 Oberon gfx1013 MCFG shader (%u B, %ux%u)",
-                   (unsigned)syms.shader_size, out_w, out_h);
-        }
+        _Static_assert(sizeof(FG_SHADER_BLOB) <= sizeof(syms.shader_code),
+                       "FG_SHADER_BLOB exceeds fg_rt_syms.shader_code");
+        syms.shader_size = (uint32_t)sizeof(FG_SHADER_BLOB);
+        memcpy(syms.shader_code, FG_SHADER_BLOB, sizeof(FG_SHADER_BLOB));
+        logmsg("OK", "fg_rt: loaded PS5 Oberon gfx1013 MCFG shader (%u B, %ux%u)",
+               (unsigned)syms.shader_size, out_w, out_h);
     }
     logmsg("INFO", "fg_rt: syms alloc=0x%llx map=0x%llx dsz=0x%llx time=0x%llx agc=0x%llx blob=%u B",
            (unsigned long long)syms.fn_alloc_dmem, (unsigned long long)syms.fn_map_dmem,

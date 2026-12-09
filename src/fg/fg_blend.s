@@ -119,8 +119,35 @@ fg_blend_main:
     v_cndmask_b32 v10, v10, v26, vcc
     v_cndmask_b32 v11, v11, v27, vcc
     v_cmp_gt_f32 vcc, v31, v20
+    v_cndmask_b32 v20, v20, v31, vcc
     v_cndmask_b32 v10, v10, v28, vcc
     v_cndmask_b32 v11, v11, v29, vcc
+    /* Full 3x3 diagonal taps (ul, ur, dl, dr) to catch diagonal character/hair/pillar silhouettes */
+    v_mov_b32 v13, v27                  /* v[12:13] = (x_l, y_u) */
+    v_mov_b32 v26, v14                  /* v[26:27] = (x_r, y_u) */
+    v_mov_b32 v28, v12                  /* v[28:29] = (x_l, y_d) */
+    v_mov_b32 v8,  v14                  /* v[8:9]   = (x_r, y_d) */
+    v_mov_b32 v9,  v29
+    image_load v21, v[12:13], s[20:27] dmask:0x1 dim:SQ_RSRC_IMG_2D /* d_ul */
+    image_load v22, v[26:27], s[20:27] dmask:0x1 dim:SQ_RSRC_IMG_2D /* d_ur */
+    image_load v23, v[28:29], s[20:27] dmask:0x1 dim:SQ_RSRC_IMG_2D /* d_dl */
+    image_load v31, v[8:9],   s[20:27] dmask:0x1 dim:SQ_RSRC_IMG_2D /* d_dr */
+    s_waitcnt vmcnt(0)
+    v_cmp_gt_f32 vcc, v21, v20
+    v_cndmask_b32 v20, v20, v21, vcc
+    v_cndmask_b32 v10, v10, v12, vcc
+    v_cndmask_b32 v11, v11, v13, vcc
+    v_cmp_gt_f32 vcc, v22, v20
+    v_cndmask_b32 v20, v20, v22, vcc
+    v_cndmask_b32 v10, v10, v26, vcc
+    v_cndmask_b32 v11, v11, v27, vcc
+    v_cmp_gt_f32 vcc, v23, v20
+    v_cndmask_b32 v20, v20, v23, vcc
+    v_cndmask_b32 v10, v10, v28, vcc
+    v_cndmask_b32 v11, v11, v29, vcc
+    v_cmp_gt_f32 vcc, v31, v20
+    v_cndmask_b32 v10, v10, v8,  vcc
+    v_cndmask_b32 v11, v11, v9,  vcc
     v_mov_b32 v27, v30                  /* restore diff_p in v27 */
 .Lno_depth:
 
@@ -287,9 +314,9 @@ fg_blend_main:
     s_load_dwordx8 s[20:27], s[0:1], 0x40 /* restore T# out asynchronously */
     v_max_f32 v24, v15, v31
     v_min_f32 v25, v15, v31
-    s_mov_b32 s40, 0x3faccccd           /* 1.35 (rejects foreground silhouettes without cutting angled cars) */
+    s_mov_b32 s40, 0x3f9c28f6           /* 1.22 (tighter foreground silhouette anti-ghosting) */
     v_mul_f32 v25, s40, v25
-    s_mov_b32 s40, 0x3a03126f           /* 0.0005 epsilon for far sky/horizon */
+    s_mov_b32 s40, 0x399d4952           /* 0.0003 epsilon for far sky/horizon */
     v_add_f32 v25, s40, v25
     v_cmp_ge_f32_e64 s[46:47], v25, v24
     s_and_b64 vcc, vcc, s[46:47]
@@ -593,26 +620,34 @@ fg_blend_main:
     v_cmp_ge_f32_e64 s[46:47], v27, v20
     s_and_b64 vcc, vcc, s[46:47]
 
-    /* Depth Disocclusion Guard (reversed-Z):
+    /* Depth Disocclusion Guard (reversed-Z, tighter 1.22 ratio + cross-check):
      * 1) depth(q_curr) vs depth(p) -> vcc (rejects curr disocclusion -> curr(p))
-     * 2) depth(q_prev) vs depth(p) -> s[50:51] (blocks blending foreground character from prev onto background!) */
+     * 2) depth(q_prev) vs depth(p) AND depth(q_curr) -> s[50:51] (blocks silhouette ghosting!) */
     s_cmp_eq_u32 s42, 0
     s_cbranch_scc1 .Lbidi_no_dep_chk
     v_max_f32 v28, v15, v31
     v_min_f32 v29, v15, v31
-    s_mov_b32 s40, 0x3faccccd           /* 1.35 */
+    s_mov_b32 s40, 0x3f9c28f6           /* 1.22 */
     v_mul_f32 v29, s40, v29
-    s_mov_b32 s40, 0x3a03126f           /* 0.0005 */
+    s_mov_b32 s40, 0x399d4952           /* 0.0003 */
     v_add_f32 v29, s40, v29
     v_cmp_ge_f32_e64 s[46:47], v29, v28
     s_and_b64 vcc, vcc, s[46:47]
     v_max_f32 v28, v15, v23
     v_min_f32 v29, v15, v23
-    s_mov_b32 s40, 0x3faccccd           /* 1.35 */
+    s_mov_b32 s40, 0x3f9c28f6           /* 1.22 */
     v_mul_f32 v29, s40, v29
-    s_mov_b32 s40, 0x3a03126f           /* 0.0005 */
+    s_mov_b32 s40, 0x399d4952           /* 0.0003 */
     v_add_f32 v29, s40, v29
-    v_cmp_ge_f32_e64 s[50:51], v29, v28 /* s[50:51] = 1 only if prev(p+d) is same depth layer */
+    v_cmp_ge_f32_e64 s[50:51], v29, v28 /* prev(p+d) same depth layer as p */
+    v_max_f32 v28, v31, v23
+    v_min_f32 v29, v31, v23
+    s_mov_b32 s40, 0x3f9c28f6           /* 1.22 */
+    v_mul_f32 v29, s40, v29
+    s_mov_b32 s40, 0x399d4952           /* 0.0003 */
+    v_add_f32 v29, s40, v29
+    v_cmp_ge_f32_e64 s[46:47], v29, v28 /* prev(p+d) same depth layer as curr(p-d) */
+    s_and_b64 s[50:51], s[50:51], s[46:47]
 .Lbidi_no_dep_chk:
     s_cbranch_vccz .Lstore              /* early out: clean curr(p) if wave rejected */
 
@@ -726,7 +761,7 @@ fg_blend_main:
     v_and_b32 v30, s44, v30
     v_add_f32 v28, v28, v29
     v_add_f32 v28, v28, v30             /* |prev_bi - curr_bi| */
-    s_mov_b32 s40, 0x3e6147ae           /* 0.22 midpoint consistency */
+    s_mov_b32 s40, 0x3e23d70a           /* 0.16 tighter midpoint consistency (cuts character double-edge) */
     v_cmp_ge_f32_e64 s[46:47], s40, v28
     s_and_b64 s[46:47], s[46:47], s[50:51] /* also require prev(p+d) same depth layer (no character ghosting!) */
 
