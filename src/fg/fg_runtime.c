@@ -85,6 +85,11 @@ static __attribute__((noinline)) int valid_va(uint64_t va) {
     return (va - 0x100000ull) < 0x7ffffff00000ull && (va & 3ull) == 0ull;
 }
 
+static __attribute__((noinline)) uint32_t td_dim(const volatile uint32_t *td, uint32_t *out_h) {
+    *out_h = ((td[2] >> 14) & 0x3fffu) + 1u;
+    return (((td[2] & 0xfffu) << 2) | ((td[1] >> 30) & 3u)) + 1u;
+}
+
 static inline void emit_release_mem(volatile uint32_t *p, uint64_t addr, uint32_t val) {
     p[0] = 0xc0064900u; /* PKT3_RELEASE_MEM, count=6 (8 dwords) */
     p[1] = 0x06000528u; /* EOP_TS + TC_WB/INV (exact GTAVI MEC template) */
@@ -285,8 +290,7 @@ static void *fg_pace_thread(void *arg) {
                     }
                     if (gpu_ready && !flushing && backlog <= 2u && cur_q == 0u &&
                         fg_ctrl()->fg_paused == 0u &&
-                        (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED) &&
-                        vo_h == __atomic_load_n(&c->vo_handle, __ATOMIC_RELAXED)) {
+                        (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED)) {
                         uint32_t bmode = (passes == 2) ? (uint32_t)(2 + pass) : 1u;
                         uint32_t seq = dispatch_fg_compute(s, c, sched, cur_idx, bmode);
                         if (seq != 0u) {
@@ -348,14 +352,7 @@ static void *fg_pace_thread(void *arg) {
             !(__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED)) {
             if (sched && (fg_ctrl()->fg_paused != 0u || fg_ctrl()->fg_mode != 0u))
                 last_rf = rf;
-            if (fg_ctrl()->fg_paused != 0u) {
-                idle_spins = 10u;
-                do_usleep(5000u);
-            } else if (++idle_spins >= 10u) {
-                do_usleep(1500u);
-            } else {
-                do_usleep(200u);
-            }
+            do_usleep(fg_ctrl()->fg_paused ? 5000u : (++idle_spins >= 10u ? 1500u : 200u));
             continue;
         }
         idle_spins = 0u;
@@ -575,8 +572,7 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
             fill_swap_tsharp(dt + bi * 8, bva[bi], out_w, out_h, img_fmt);
         copy8(dt + 24, vel_td);
         if (vel_td[0] != 0u) {
-            uint32_t w = (((vel_td[2] & 0xfffu) << 2) | ((vel_td[1] >> 30) & 3u)) + 1u;
-            uint32_t h = ((vel_td[2] >> 14) & 0x3fffu) + 1u;
+            uint32_t h, w = td_dim(vel_td, &h);
             if (w >= 640u && w <= 3840u && h >= 360u && h <= 2160u) {
                 vel_w = w;
                 vel_h = h;
@@ -594,8 +590,8 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
          * by diff_p/diff_q < 0.025 (v1.32 proven threshold) without frozen corner squares. */
         dt[36] = out_h - 1u;
         dt[37] = 0u;
-        dt[38] = (out_w * 700u) / 3840u;
-        dt[39] = (out_h * 1620u) / 2160u;
+        dt[38] = (out_w * 7u) / 38u;
+        dt[39] = (out_h * 3u) >> 2;
         /* +0xa0: IEEE-754 bits of 1/out_w, 1/out_h, 0.5*out_w, 0.5*out_h */
         dt[40] = inv_w;
         dt[41] = inv_h;
@@ -614,8 +610,7 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
                 return 0u;
             copy8(dt + 56, dep_td);
             if (vel_ok && dep_td[0] != 0u) {
-                uint32_t dw = (((dep_td[2] & 0xfffu) << 2) | ((dep_td[1] >> 30) & 3u)) + 1u;
-                uint32_t dh = ((dep_td[2] >> 14) & 0x3fffu) + 1u;
+                uint32_t dh, dw = td_dim(dep_td, &dh);
                 if (dw == vel_w && dh == vel_h)
                     dep_ok = 1u;
             }
@@ -729,8 +724,7 @@ static __attribute__((noinline)) void *run_upscaler_frame(uint32_t mode, void *o
             volatile uint32_t *vd = (volatile uint32_t *)(uintptr_t)(c->fg_buf_va + FG_SCRATCH_OFF + FG_VEL_TD_OFF);
             copy8(vd, td);
             v_base = td[0];
-            vw = (((td[2] & 0xfffu) << 2) | ((td[1] >> 30) & 3u)) + 1u;
-            vh = ((td[2] >> 14) & 0x3fffu) + 1u;
+            vw = td_dim(td, &vh);
         }
         /* Auto-discover matching-dimension R32_FLOAT/D32_FLOAT Depth T# in params[0..7] */
         if (vw >= 640u && vh >= 360u) {
@@ -739,8 +733,7 @@ static __attribute__((noinline)) void *run_upscaler_frame(uint32_t mode, void *o
                 if (k == 5) continue;
                 td = get_param_td(params, k);
                 if (!td) continue;
-                uint32_t dw = (((td[2] & 0xfffu) << 2) | ((td[1] >> 30) & 3u)) + 1u;
-                uint32_t dh = ((td[2] >> 14) & 0x3fffu) + 1u;
+                uint32_t dh, dw = td_dim(td, &dh);
                 uint32_t fmt = (td[1] >> 20) & 0x1ffu;
                 /* GFX10 IMG_FORMAT_32_FLOAT == 0x16 (22) */
                 if (dw == vw && dh == vh && td[0] != v_base && fmt == 0x16u) {
@@ -806,19 +799,14 @@ int32_t fg_hook_reg_bufs2(int32_t handle, int32_t set_idx, int32_t start_idx,
         __atomic_store_n(&c->swap_bufs[1], b[4], __ATOMIC_RELEASE); /* sizeof(SceVideoOutBuffers) == 32 bytes */
         /* Infer actual swapchain resolution from swap[0]/swap[1] stride (no attr deref):
          * 4K = ~31.9 MB (0x01fe0000), 1440p = ~14.2 MB, 1080p = ~8.0 MB */
-        uint16_t inf_w = 3840u, inf_h = 2160u;
+        uint16_t inf_w = 3840u;
         if (b[0] && b[4]) {
             uint64_t mb = ((b[4] > b[0]) ? (b[4] - b[0]) : (b[0] - b[4])) >> 20;
-            if (mb >= 4u && mb < 12u) {
-                inf_w = 1920u;
-                inf_h = 1080u;
-            } else if (mb >= 12u && mb < 24u) {
-                inf_w = 2560u;
-                inf_h = 1440u;
-            }
+            if (mb >= 4u && mb < 24u)
+                inf_w = (mb < 12u) ? 1920u : 2560u;
         }
         __atomic_store_n(&c->swap_w, inf_w, __ATOMIC_RELEASE);
-        __atomic_store_n(&c->swap_h, inf_h, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->swap_h, (uint16_t)((inf_w * 9u) >> 4), __ATOMIC_RELEASE);
         __atomic_fetch_or(&c->reg_state, 1u, __ATOMIC_RELAXED);
 
         if (c->fg_buf_va) {
@@ -927,7 +915,7 @@ int32_t fg_hook_get_flip_status(int32_t handle, void *status_ptr) {
     return rc;
 }
 
-static inline void record_pad_stick(int32_t handle, const void *data) {
+static __attribute__((noinline)) void record_pad_stick(int32_t handle, const void *data) {
     struct fg_pace_ctl *sched = fg_sched(fg_ctx());
     if (data) {
         const uint8_t *b = (const uint8_t *)data;
