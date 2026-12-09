@@ -186,7 +186,6 @@ static void *fg_pace_thread(void *arg) {
     volatile uint32_t *fence = (volatile uint32_t *)(uintptr_t)(c->fg_buf_va + FG_SCRATCH_OFF + FG_FENCE_OFF);
     struct fg_pace_ctl *sched = fg_sched(c);
     uint32_t last_rf = sched ? __atomic_load_n(&sched->real_flips, __ATOMIC_ACQUIRE) : 0u;
-    uint32_t last_held_seq = sched ? __atomic_load_n(&sched->held_seq, __ATOMIC_ACQUIRE) : 0u;
     uint32_t armed_stall = 0u;
     uint64_t last_fg_flip_us = 0ull;
     (void)arg;
@@ -217,40 +216,35 @@ static void *fg_pace_thread(void *arg) {
                 }
             }
         }
-        /* Mode 2 (Smooth Bidirectional N-1 <-> N): handle a held frame N from
-         * sceAgcDcbSetFlip -> sceAgcDriverSubmitDcb. Waits for GPU EOP completion of
-         * swap[cur_idx], computes N-0.5 into buf[2], flips buf[2] FIRST, waits half
-         * a frame, and ALWAYS flips swap[cur_idx] SECOND with its real flipArg. */
-        uint32_t hs = sched ? __atomic_load_n(&sched->held_seq, __ATOMIC_ACQUIRE) : 0u;
-        if (sched && hs == last_held_seq &&
-            __atomic_load_n(&sched->held_armed, __ATOMIC_ACQUIRE) != 0u) {
-            /* Failsafe: if a held frame was armed without a matching SubmitDcb
-             * within ~6 ms (e.g. loading-to-gameplay transition), wake anyway so
-             * real flipArg N is NEVER orphaned. */
-            if (++armed_stall >= 30u &&
-                __atomic_exchange_n(&sched->held_armed, 0u, __ATOMIC_ACQ_REL)) {
-                hs = __atomic_add_fetch(&sched->held_seq, 1u, __ATOMIC_RELEASE);
-                armed_stall = 0u;
+        /* Mode 2 (Smooth Bidirectional N-1 <-> N): zero-stall 4-slot FIFO consumer.
+         * Drains held_q[head & 3] strictly in order without stalling GTA VI's render
+         * thread during normal gameplay. */
+        uint32_t q_head = sched ? __atomic_load_n(&sched->held_head, __ATOMIC_RELAXED) : 0u;
+        uint32_t q_tail = sched ? __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) : 0u;
+        if (sched && q_head != q_tail && vo_h > 0) {
+            volatile struct fg_held_slot *slot = &sched->held_q[q_head & 3u];
+            if (__atomic_load_n(&slot->ready, __ATOMIC_ACQUIRE) == 0u &&
+                __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) == 0u) {
+                /* Wait briefly for SubmitDcb to mark slot ready (~6 ms failsafe) */
+                if (++armed_stall < 30u) {
+                    do_usleep(200u);
+                    continue;
+                }
             }
-        } else {
             armed_stall = 0u;
-        }
-        if (sched && hs != last_held_seq && vo_h > 0) {
-            last_held_seq = hs;
-            uint32_t cur_idx = sched->held_buf & 1u;
-            int32_t  fmode   = (int32_t)sched->held_mode;
-            int64_t  farg    = (int64_t)sched->held_arg;
 
-            /* Wait until DCB #2 submits IT_RELEASE_MEM (eop_val != 0) AND the GPU
-             * finishes rendering real frame N into swap[cur_idx] (*eop_p >= eval).
-             * Cap at 12 ms (or 8 ms if next frame already requested flush) so we
-             * always release held_in_flight well inside fg_hook_dcb_set_flip's timeout. */
+            uint32_t cur_idx = slot->buf & 1u;
+            int32_t  fmode   = (int32_t)slot->mode;
+            int64_t  farg    = (int64_t)slot->arg;
+
+            /* Wait until DCB #2 populates slot->eop_val AND GPU finishes rendering frame N
+             * into swap[cur_idx] (*eop_p >= eval). Cap at 16 ms (4 ms if Pause/flush). */
             int gpu_ready = 0;
             {
                 uint32_t spins = 0u;
-                while (spins++ < 60u) {
-                    uint32_t eval = __atomic_load_n(&sched->eop_val, __ATOMIC_ACQUIRE);
-                    uint64_t eva  = sched->eop_va;
+                while (spins++ < 80u) {
+                    uint32_t eval = __atomic_load_n(&slot->eop_val, __ATOMIC_ACQUIRE);
+                    uint64_t eva  = slot->eop_va;
                     if (eval != 0u && eva >= 0x100000ull && eva < 0x800000000000ull && (eva & 3ull) == 0ull) {
                         const volatile uint32_t *eop_p = (const volatile uint32_t *)(uintptr_t)eva;
                         if ((int32_t)(*eop_p - eval) >= 0) {
@@ -258,23 +252,24 @@ static void *fg_pace_thread(void *arg) {
                             break;
                         }
                     }
-                    if (spins >= 40u && __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u)
+                    if (spins >= 20u && __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u)
                         break;
                     do_usleep(200u);
                 }
             }
 
-            /* Only submit N-0.5 (buf[2]) when frame N finished rendering on GPU (gpu_ready)
-             * and the hardware flip queue is empty (qNum == 0), so real frame N ALWAYS has
-             * a guaranteed queue slot. */
+            /* Only submit N-0.5 (buf[2]) when GPU finished frame N, queue is empty (qNum == 0),
+             * not flushing for Pause/Options, and ring isn't backed up. */
             int fg_shown = 0;
             uint32_t cur_q = 1u;
-            if (gpu_ready) {
+            uint32_t flushing = __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE);
+            uint32_t backlog = __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head;
+            if (gpu_ready && !flushing && backlog <= 2u) {
                 uint64_t st0[16];
                 if (poll_fst(get_fst, vo_h, st0) == 0)
                     cur_q = (uint32_t)(st0[6] >> 32);
             }
-            if (gpu_ready && cur_q == 0u &&
+            if (gpu_ready && !flushing && backlog <= 2u && cur_q == 0u &&
                 fg_ctrl()->fg_paused == 0u &&
                 (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED) &&
                 vo_h == __atomic_load_n(&c->vo_handle, __ATOMIC_RELAXED)) {
@@ -300,36 +295,36 @@ static void *fg_pace_thread(void *arg) {
                         __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
                     }
                 }
-            } else if (!gpu_ready) {
-                __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
-                __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
-            } else if (cur_q != 0u) {
-                __atomic_fetch_add(&sched->skip_pend, 1u, __ATOMIC_RELAXED);
+            } else if (!flushing) {
+                if (!gpu_ready)
+                    __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
+                else if (cur_q != 0u)
+                    __atomic_fetch_add(&sched->skip_pend, 1u, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
             }
 
-            if (fg_shown) {
+            if (fg_shown && __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) == 0u) {
                 /* 30->60 uses hardware SetFlipRate(1) (exact 16.67 ms per VSync flip),
-                 * so queueing cur_idx immediately after buf[2] spaces them 16.67 ms apart
-                 * with ZERO missed VBlanks. At 40->80 (120 Hz VRR), sleep half_dt - 2000 us. */
+                 * so queueing cur_idx right after buf[2] spaces them 16.67 ms apart with
+                 * zero missed VBlanks. At 40->80 (120 Hz VRR), sleep half_dt - 1200 us
+                 * undisturbed (ring buffer absorbs N+1 without cutting sleep short!). */
                 uint32_t base_frame_us = target_frame_us(s, c);
                 int32_t flip_rate = __atomic_load_n(&c->game_flip_rate, __ATOMIC_RELAXED);
                 int is_60hz = ((flip_rate == 1 || flip_rate == 3) && base_frame_us > 28000u);
                 if (!is_60hz) {
                     uint32_t half_dt = base_frame_us >> 1;
-                    uint32_t wait_us = (half_dt > 2000u) ? (half_dt - 2000u) : half_dt;
+                    uint32_t wait_us = (half_dt > 1200u) ? (half_dt - 1200u) : half_dt;
                     uint64_t t_end = get_time() + (uint64_t)wait_us;
                     while (get_time() < t_end) {
                         if (__atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u ||
-                            __atomic_load_n(&sched->held_seq, __ATOMIC_ACQUIRE) != hs)
+                            (__atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head) >= 3u)
                             break;
                         do_usleep(250u);
                     }
                 }
             }
 
-            /* ALWAYS flip real frame N so GTA VI never stalls waiting on farg
-             * (retry on SCE_VIDEO_OUT_ERROR_FLIP_QUEUE_FULL during SetFlipRate transitions) */
+            /* ALWAYS flip real frame N so GTA VI never stalls waiting on farg */
             {
                 uint32_t tries = 0u;
                 int32_t rcn = sub_flip(vo_h, (int32_t)cur_idx, fmode, farg);
@@ -338,11 +333,11 @@ static void *fg_pace_thread(void *arg) {
                     rcn = sub_flip(vo_h, (int32_t)cur_idx, fmode, farg);
                 }
             }
-            __atomic_store_n(&sched->held_done, hs, __ATOMIC_RELEASE);
-            __atomic_store_n(&sched->held_in_flight, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&sched->held_head, q_head + 1u, __ATOMIC_RELEASE);
             last_rf = __atomic_load_n(&sched->real_flips, __ATOMIC_ACQUIRE);
             continue;
         }
+        armed_stall = 0u;
 
         uint32_t rf = sched ? __atomic_load_n(&sched->real_flips, __ATOMIC_ACQUIRE) : 0u;
         if (!sched || rf == last_rf || vo_h <= 0 || fg_ctrl()->fg_paused != 0u ||
@@ -350,7 +345,7 @@ static void *fg_pace_thread(void *arg) {
             !(__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED)) {
             if (sched && (fg_ctrl()->fg_paused != 0u || fg_ctrl()->fg_mode != 0u))
                 last_rf = rf;
-            do_usleep(200u);
+            do_usleep(fg_ctrl()->fg_paused != 0u ? 5000u : 200u);
             continue;
         }
         last_rf = rf;
@@ -951,13 +946,13 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
     struct fg_pace_ctl *sched = fg_sched(c);
     if (sched)
         __atomic_fetch_add(&sched->dcb_calls, 1u, __ATOMIC_RELAXED);
-    /* Mode 2 (Smooth): whenever a held frame is in flight or armed, extract the GPU EOP
-     * IT_RELEASE_MEM (0xc0064900) label & target fence from the 2-hop IB tail (even if
-     * DCB #1 already cleared held_armed, DCB #2 still populates eop_val!), submit the DCB,
-     * and wake fg_pace_thread via held_seq. */
-    uint32_t armed = sched ? __atomic_load_n(&sched->held_armed, __ATOMIC_ACQUIRE) : 0u;
-    uint32_t in_fl = sched ? __atomic_load_n(&sched->held_in_flight, __ATOMIC_ACQUIRE) : 0u;
-    if ((armed || in_fl) && a0 >= 0x100000ull && a0 < 0x800000000000ull) {
+    /* Mode 2 (Smooth): populate EOP fence (eop_va/eop_val) for the latest queued
+     * ring slot (tail - 1) and mark it ready after submitting the DCB to GPU. */
+    uint32_t q_head = sched ? __atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE) : 0u;
+    uint32_t q_tail = sched ? __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) : 0u;
+    volatile struct fg_held_slot *slot = (sched && q_head != q_tail)
+        ? &sched->held_q[(q_tail - 1u) & 3u] : (volatile struct fg_held_slot *)0;
+    if (slot && a0 >= 0x100000ull && a0 < 0x800000000000ull) {
         const volatile uint64_t *qw = (const volatile uint64_t *)(uintptr_t)a0;
         uint64_t cur_va = qw[0];
         uint32_t cur_dw = (uint32_t)(qw[1] & 0xffffffffull);
@@ -980,14 +975,14 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
             const volatile uint32_t *dw = (const volatile uint32_t *)(uintptr_t)cur_va;
             if (cur_dw >= 6u && dw[0] == 0xc0064900u) {
                 uint64_t eva = (uint64_t)dw[3] | ((uint64_t)dw[4] << 32);
-                sched->eop_va = eva;
-                __atomic_store_n(&sched->eop_val, dw[5], __ATOMIC_RELEASE);
+                slot->eop_va = eva;
+                __atomic_store_n(&slot->eop_val, dw[5], __ATOMIC_RELEASE);
             }
         }
     }
     int64_t rc = ((fn_submit_dcb_t)(uintptr_t)s->fn_submit_dcb)(a0, a1, a2, a3, a4, a5);
-    if (armed && __atomic_exchange_n(&sched->held_armed, 0u, __ATOMIC_ACQ_REL))
-        __atomic_fetch_add(&sched->held_seq, 1u, __ATOMIC_RELEASE);
+    if (slot)
+        __atomic_store_n(&slot->ready, 1u, __ATOMIC_RELEASE);
     return rc;
 }
 
@@ -995,9 +990,9 @@ typedef uint32_t *(*fn_dcb_set_flip_t)(void *, uint32_t, int32_t, uint32_t, int6
 
 /* Hook for libSceAgc sceAgcDcbSetFlip(dcb, vo_handle, buf_idx, flip_mode, flip_arg).
  * Mode 1 (Low-Latency, fg_mode==0): pass-through untouched (0 ms holdback).
- * Mode 2 (Smooth, fg_mode==1): replace the returned PM4 Type-3 flip packet with an
- * equal-length IT_NOP (0xc0001000 | cnt<<16) and hand (buf_idx, flip_mode, flip_arg)
- * to fg_pace_thread so N-0.5 (buf[2]) flips FIRST and real frame N flips SECOND. */
+ * Mode 2 (Smooth, fg_mode==1): pushes active 3D gameplay frames into a 4-slot
+ * lock-free FIFO ring with 0 ms CPU stall, and instantly bypasses + drains on
+ * Pause/Options/Map/2D frames (where TAA2U/PSSR exec_count stopped ticking). */
 __attribute__((used, visibility("hidden")))
 uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
                                uint32_t flip_mode, int64_t flip_arg) {
@@ -1009,44 +1004,47 @@ uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
         fn = sched->fn_dcb_set_flip;
     if (!fn)
         return (uint32_t *)0;
-    /* Guarantee strict monotonic flip ordering: if previous held frame N has not
-     * submitted its real flip yet, wake fg_pace_thread immediately and wait until
-     * frame N flips BEFORE allowing frame N+1 (whether held or native pass-through). */
-    if (sched && __atomic_load_n(&sched->held_in_flight, __ATOMIC_ACQUIRE) != 0u) {
-        __atomic_store_n(&sched->held_flush, 1u, __ATOMIC_RELEASE);
-        if (s->fn_usleep) {
-            fn_usleep_t do_usleep = (fn_usleep_t)(uintptr_t)s->fn_usleep;
-            uint32_t w = 0u;
-            while (__atomic_load_n(&sched->held_in_flight, __ATOMIC_ACQUIRE) != 0u && w++ < 1000u)
-                do_usleep(100u);
-        }
-    }
+
     if (sched) {
         __atomic_fetch_add(&sched->sf_calls, 1u, __ATOMIC_RELAXED);
-        sched->sf_buf  = (uint32_t)buf_idx;
-        sched->sf_mode = flip_mode;
-        sched->sf_arg  = (uint64_t)flip_arg;
-        /* Mode 2 (Smooth): skip orig sceAgcDcbSetFlip completely so libSceAgc does NOT
-         * submit a duplicate real flip; fg_pace_thread submits buf[2] (N-0.5) FIRST and
-         * swap[buf_idx] (real frame N) SECOND in strict N-1 -> N-0.5 -> N order. */
-        if (fg_ctrl()->fg_mode != 0u && fg_ctrl()->fg_paused == 0u &&
-            c->exec_count >= 350u &&
+        uint32_t exec_now = __atomic_load_n(&c->exec_count, __ATOMIC_RELAXED);
+        int is_3d = (exec_now >= 350u && exec_now != sched->last_sf_exec);
+        sched->last_sf_exec = exec_now;
+
+        uint32_t q_head = __atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE);
+        uint32_t q_tail = __atomic_load_n(&sched->held_tail, __ATOMIC_RELAXED);
+        if (is_3d && fg_ctrl()->fg_mode != 0u && fg_ctrl()->fg_paused == 0u &&
             __atomic_load_n(&c->pace_started, __ATOMIC_ACQUIRE) == 1u &&
             (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED) &&
-            __atomic_load_n(&sched->held_armed, __ATOMIC_ACQUIRE) == 0u &&
-            __atomic_load_n(&sched->held_in_flight, __ATOMIC_ACQUIRE) == 0u &&
+            (q_tail - q_head) < 3u &&
             (buf_idx == 0 || buf_idx == 1)) {
-            sched->held_buf  = (uint32_t)buf_idx;
-            sched->held_mode = flip_mode;
-            sched->held_arg  = (uint64_t)flip_arg;
-            sched->sf_pkt0   = 0x534d5448u; /* "SMTH" = Smooth holdback active */
-            __atomic_store_n(&sched->eop_val, 0u, __ATOMIC_RELEASE);
+            volatile struct fg_held_slot *slot = &sched->held_q[q_tail & 3u];
+            slot->buf     = (uint32_t)buf_idx;
+            slot->mode    = flip_mode;
+            slot->arg     = (uint64_t)flip_arg;
+            slot->eop_va  = 0ull;
+            slot->eop_val = 0u;
+            slot->ready   = 0u;
+            sched->sf_pkt0 = 0x534d5448u; /* "SMTH" = Smooth holdback active */
             __atomic_store_n(&sched->held_flush, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&sched->held_in_flight, 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&sched->held_armed, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&sched->held_tail, q_tail + 1u, __ATOMIC_RELEASE);
             if (dcb && (uintptr_t)dcb >= 0x100000ull && (uintptr_t)dcb < 0x800000000000ull)
                 return *(uint32_t **)dcb;
             return (uint32_t *)0;
+        }
+
+        /* Non-3D frame (Options/Pause/Map/loading) or FG paused/Low-Latency:
+         * drain any queued Smooth frames cleanly BEFORE native pass-through so
+         * flipArgs are never submitted out of order. */
+        if (q_head != q_tail) {
+            __atomic_store_n(&sched->held_flush, 1u, __ATOMIC_RELEASE);
+            if (s->fn_usleep) {
+                fn_usleep_t do_usleep = (fn_usleep_t)(uintptr_t)s->fn_usleep;
+                uint32_t w = 0u;
+                while (__atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE) != q_tail && w++ < 1000u)
+                    do_usleep(100u);
+            }
+            __atomic_store_n(&sched->held_flush, 0u, __ATOMIC_RELEASE);
         }
     }
     uint32_t *pkt = ((fn_dcb_set_flip_t)(uintptr_t)fn)(
