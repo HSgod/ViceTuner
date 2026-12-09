@@ -229,9 +229,9 @@ static const uint32_t POOL_RVAS[10] = {
  *   - 4-byte status in .bss (0xdc86600): 0 = pending, 1 = 120 Hz active, 2 = 60 Hz fallback */
 /* FORCE120_CAVE_RVA, FORCE120_SYM_RVA, FORCE120_STATUS_RVA are centralized in offsets.h. */
 #define FORCE120_CAVE_START 0x8f6b500u /* fallback scan range inside .text tail     */
-#define FORCE120_CAVE_END   0x8f6c000u
+#define FORCE120_CAVE_END   0x8f6b700u /* stay below VI-Patch 0x8f6b700+ caves      */
 #define FORCE120_GOT_RVA    0xa3eaa00u /* known sceVideoOutOpen GOT slot (01.002.001) */
-#define FORCE120_GOT_START  0x9ecc000u /* fallback scan range (.data.rel.ro / GOT)    */
+#define FORCE120_GOT_START  0xa3e9000u /* real GOT scan window (16 KB, covers all slots) */
 #define FORCE120_GOT_END    0xa3ed000u
 #define FORCE120_SYM_TRIES  800u       /* 800 * 5 ms = 4 s wait for ld-elf / libSceVideoOut */
 #define FORCE120_SYM_USEC   5000u

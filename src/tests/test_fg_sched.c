@@ -107,6 +107,15 @@ int main(void) {
         /* Within deadzone (|drx| <= 6): nudge stays 0. */
         fg_atw_compute_nudge_bits(&ctl, 4, -3, &dx_bits, &dy_bits);
         assert(dx_bits == 0u && dy_bits == 0u);
+        /* Vertical-only calibration must work independently of X axis. */
+        fg_sched_reset(&ctl);
+        for (i = 0; i < 12; i++)
+            fg_atw_update_calib(&ctl, 0, 64, 0, -16 * 256);
+        assert(ctl.atw_calib_n == 0u && ctl.atw_calib_y >= 8u && ctl.atw_sens_y_q8 == -32 * 256);
+        ctl.game_rx = 0;
+        ctl.game_ry = 0;
+        fg_atw_compute_nudge_bits(&ctl, 64, 64, &dx_bits, &dy_bits);
+        assert(dx_bits == 0u && dy_bits == 0xc1000000u); /* -8.0 px */
     }
 
     puts("all FG pacing scheduler checks passed");

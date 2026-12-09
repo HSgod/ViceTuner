@@ -37,8 +37,8 @@ int write_main_pool(uint32_t pid, uint64_t base, uint64_t pool_new, const char *
     for (i = 0; i < 10; i++) {
         if (proc_write(pid, base + POOL_RVAS[i], q, 8) ||
             proc_read(pid, base + POOL_RVAS[i], cur, 8) || memcmp(cur, q, 8)) {
-            logmsg("WARN", "%s: main pool write %u failed (rolling back %u slot(s))", tag, i, i);
-            for (j = 0; j < i; j++)
+            logmsg("WARN", "%s: main pool write %u failed (rolling back %u slot(s))", tag, i, i + 1u);
+            for (j = 0; j <= i; j++)
                 proc_write(pid, base + POOL_RVAS[j], orig[j], 8);
             return 0;
         }
@@ -239,6 +239,8 @@ int apply_base_highres_heap(uint32_t pid, uint64_t base, uint32_t base_highres,
  *   Mailbox @ WFIX_MAILBOX_RVA: { uint32_t pending, set_hash, cycle_hash }.
  *   When pending != 0, game thread locks 0xe6b6f10, calls 0x53bacd0(set, cyc), unlocks. */
 
+static uint32_t s_weather_hook_pid = 0;
+
 int apply_weather_cycle_fix(uint32_t pid, uint64_t base, int *already) {
     static const uint8_t cave72[72] = {
         0x83,0x3d,0x89,0xc9,0x85,0x05,0x00,             /* cmp dword [0xe7c7f00], 0 */
@@ -258,11 +260,15 @@ int apply_weather_cycle_fix(uint32_t pid, uint64_t base, int *already) {
     static const uint8_t patch7[7] = { 0xe9,0x46,0xf6,0xa4,0x07,0xcc,0xcc };
     uint8_t cur7[7], cur_cave[72], zeros[12];
 
+    if (s_weather_hook_pid == pid)
+        s_weather_hook_pid = 0;
+
     if (proc_read(pid, base + WFIX_SITE_RVA, cur7, sizeof(cur7)))
         return 0;
     if (!memcmp(cur7, patch7, sizeof(patch7))) {
         if (!proc_read(pid, base + WFIX_CAVE_RVA, cur_cave, sizeof(cur_cave)) &&
             !memcmp(cur_cave, cave72, sizeof(cave72))) {
+            s_weather_hook_pid = pid;
             if (already) *already = 1;
             return 1;
         }
@@ -286,6 +292,7 @@ int apply_weather_cycle_fix(uint32_t pid, uint64_t base, int *already) {
         logmsg("WARN", "weather_fix: mailbox hook write/verify failed");
         return 0;
     }
+    s_weather_hook_pid = pid;
     logmsg("OK", "weather_fix: hybrid chapter hook installed at 0x%llx (cave 0x%llx, 72 B)",
            (unsigned long long)(base + WFIX_SITE_RVA),
            (unsigned long long)(base + WFIX_CAVE_RVA));
@@ -312,6 +319,8 @@ void weather_chapter_tick(uint32_t pid, uint64_t base, uint32_t mode) {
     static uint32_t s_last_mode = 0;
     static uint32_t s_last_cyc = 0;
     static uint32_t s_retries = 0;
+    if (pid == 0u || pid != s_weather_hook_pid)
+        return; /* never touch WFIX_MAILBOX_RVA unless our hook owns 0x151bf25 */
     if (pid != s_last_pid) {
         s_last_pid = pid;
         s_last_mode = 0;

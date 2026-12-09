@@ -187,6 +187,7 @@ static void *fg_pace_thread(void *arg) {
     struct fg_pace_ctl *sched = fg_sched(c);
     uint32_t last_rf = sched ? __atomic_load_n(&sched->real_flips, __ATOMIC_ACQUIRE) : 0u;
     uint32_t armed_stall = 0u;
+    uint32_t idle_spins = 0u;
     uint64_t last_fg_flip_us = 0ull;
     (void)arg;
 
@@ -222,6 +223,7 @@ static void *fg_pace_thread(void *arg) {
         uint32_t q_head = sched ? __atomic_load_n(&sched->held_head, __ATOMIC_RELAXED) : 0u;
         uint32_t q_tail = sched ? __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) : 0u;
         if (sched && q_head != q_tail && vo_h > 0) {
+            idle_spins = 0u;
             volatile struct fg_held_slot *slot = &sched->held_q[q_head & 3u];
             if (__atomic_load_n(&slot->ready, __ATOMIC_ACQUIRE) == 0u &&
                 __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) == 0u) {
@@ -345,9 +347,17 @@ static void *fg_pace_thread(void *arg) {
             !(__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED)) {
             if (sched && (fg_ctrl()->fg_paused != 0u || fg_ctrl()->fg_mode != 0u))
                 last_rf = rf;
-            do_usleep(fg_ctrl()->fg_paused != 0u ? 5000u : 200u);
+            if (fg_ctrl()->fg_paused != 0u) {
+                idle_spins = 10u;
+                do_usleep(5000u);
+            } else if (++idle_spins >= 10u) {
+                do_usleep(1500u);
+            } else {
+                do_usleep(200u);
+            }
             continue;
         }
+        idle_spins = 0u;
         last_rf = rf;
 
         /* Real frame N JUST landed on HDMI! All 4 GPU buffers (curr, prev, T# vel,
@@ -952,7 +962,8 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
     uint32_t q_tail = sched ? __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) : 0u;
     volatile struct fg_held_slot *slot = (sched && q_head != q_tail)
         ? &sched->held_q[(q_tail - 1u) & 3u] : (volatile struct fg_held_slot *)0;
-    if (slot && a0 >= 0x100000ull && a0 < 0x800000000000ull) {
+    if (slot && __atomic_load_n(&slot->eop_val, __ATOMIC_RELAXED) == 0u &&
+        a0 >= 0x100000ull && a0 < 0x800000000000ull) {
         const volatile uint64_t *qw = (const volatile uint64_t *)(uintptr_t)a0;
         uint64_t cur_va = qw[0];
         uint32_t cur_dw = (uint32_t)(qw[1] & 0xffffffffull);

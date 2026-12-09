@@ -58,6 +58,13 @@ void ps5_log_open(const char *log_dir, const char *log_path) {
     g_log = fopen(log_path, "w");
 }
 
+void ps5_log_flush(void) {
+    if (g_log) {
+        fflush(g_log);
+        fsync(fileno(g_log));
+    }
+}
+
 void ps5_sys_cleanup(void) {
     if (g_lock >= 0) {
         close(g_lock);

@@ -72,8 +72,13 @@ void vt_web_stop(int srv_fd) {
 
 static void send_all(int fd, const char *data, size_t len) {
     size_t sent = 0;
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
     while (sent < len) {
-        ssize_t n = send(fd, data + sent, len - sent, 0);
+        ssize_t n = send(fd, data + sent, len - sent, flags);
         if (n <= 0) break;
         sent += (size_t)n;
     }

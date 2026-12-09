@@ -30,12 +30,19 @@ static int                 g_drs_low_streak = 0;
 static int                 g_drs_high_streak = 0;
 static int                 g_pause_120_active = 0;
 static int                 g_minigame_30_active = 0;
-static int                 g_pad_combo_held = 0;
+static uint32_t            g_pad_combo_held = 0;
 static int                 g_pad_shortcut_hooked = 0;
-static unsigned long       g_last_minigame_ms = 0;
+static unsigned long       g_last_shortcut_ms = 0;
+static int                 g_cfg_save_dirty = 0;
+static unsigned long       g_cfg_save_due_ms = 0;
 
-/* DualSense L1 (0x0400) + R1 (0x0800) + D-Pad Down (0x0040) */
-#define VT_MINIGAME_COMBO_MASK 0x00000c40u
+/* DualSense L1 (0x0400) + R1 (0x0800) + D-Pad directions */
+#define VT_PAD_L1_R1_MASK      0x00000c00u
+#define VT_PAD_DPAD_UP         0x00000010u
+#define VT_PAD_DPAD_RIGHT      0x00000020u
+#define VT_PAD_DPAD_DOWN       0x00000040u
+#define VT_PAD_DPAD_LEFT       0x00000080u
+#define VT_PAD_DPAD_MASK       0x000000f0u
 
 static unsigned long now_ms(void) {
     struct timespec t;
@@ -127,32 +134,51 @@ static void install_camera_hooks(struct vt_state *st) {
     uint8_t cur[8];
     uint32_t pid = (uint32_t)st->game_pid;
     uint64_t base = st->game_base;
+    int fov_ok = 0, asp_ok = 0;
     if (!g_io.read_mem || !g_io.write_mem) return;
     push_camera_to_game(st);
-    if (!g_io.read_mem(pid, base + VT_CAM_FOV_RVA, cur, 8) &&
-        memcmp(cur, VT_CAM_FOV_ORIG, 8) == 0) {
-        if (vt_cave_clean_or_ours(pid, base + VT_CAM_FOV_CAVE_RVA, VT_CAM_FOV_CAVE, sizeof(VT_CAM_FOV_CAVE))) {
-            g_io.write_mem(pid, base + VT_CAM_FOV_CAVE_RVA, VT_CAM_FOV_CAVE, sizeof(VT_CAM_FOV_CAVE));
-            g_io.write_mem(pid, base + VT_CAM_FOV_RVA, VT_CAM_FOV_PATCH, 8);
+    if (!g_io.read_mem(pid, base + VT_CAM_FOV_RVA, cur, 8)) {
+        if (memcmp(cur, VT_CAM_FOV_PATCH, 8) == 0) {
+            fov_ok = 1;
+        } else if (memcmp(cur, VT_CAM_FOV_ORIG, 8) == 0) {
+            if (vt_cave_clean_or_ours(pid, base + VT_CAM_FOV_CAVE_RVA, VT_CAM_FOV_CAVE, sizeof(VT_CAM_FOV_CAVE))) {
+                g_io.write_mem(pid, base + VT_CAM_FOV_CAVE_RVA, VT_CAM_FOV_CAVE, sizeof(VT_CAM_FOV_CAVE));
+                g_io.write_mem(pid, base + VT_CAM_FOV_RVA, VT_CAM_FOV_PATCH, 8);
+                fov_ok = 1;
+            } else if (g_io.log_fn) {
+                g_io.log_fn("WARN", "vt: camera FOV cave 0x%x busy, skipping", VT_CAM_FOV_CAVE_RVA);
+            }
         } else if (g_io.log_fn) {
-            g_io.log_fn("WARN", "vt: camera FOV cave 0x%x busy, skipping", VT_CAM_FOV_CAVE_RVA);
+            g_io.log_fn("WARN", "vt: camera FOV site 0x%x bytes mismatch (another patch active), skipping", VT_CAM_FOV_RVA);
         }
     }
-    if (!g_io.read_mem(pid, base + VT_CAM_ASP_RVA, cur, 8) &&
-        memcmp(cur, VT_CAM_ASP_ORIG, 8) == 0) {
-        if (vt_cave_clean_or_ours(pid, base + VT_CAM_ASP_CAVE_RVA, VT_CAM_ASP_CAVE, sizeof(VT_CAM_ASP_CAVE))) {
-            g_io.write_mem(pid, base + VT_CAM_ASP_CAVE_RVA, VT_CAM_ASP_CAVE, sizeof(VT_CAM_ASP_CAVE));
-            g_io.write_mem(pid, base + VT_CAM_ASP_RVA, VT_CAM_ASP_PATCH, 8);
+    if (!g_io.read_mem(pid, base + VT_CAM_ASP_RVA, cur, 8)) {
+        if (memcmp(cur, VT_CAM_ASP_PATCH, 8) == 0) {
+            asp_ok = 1;
+        } else if (memcmp(cur, VT_CAM_ASP_ORIG, 8) == 0) {
+            if (vt_cave_clean_or_ours(pid, base + VT_CAM_ASP_CAVE_RVA, VT_CAM_ASP_CAVE, sizeof(VT_CAM_ASP_CAVE))) {
+                g_io.write_mem(pid, base + VT_CAM_ASP_CAVE_RVA, VT_CAM_ASP_CAVE, sizeof(VT_CAM_ASP_CAVE));
+                g_io.write_mem(pid, base + VT_CAM_ASP_RVA, VT_CAM_ASP_PATCH, 8);
+                asp_ok = 1;
+            } else if (g_io.log_fn) {
+                g_io.log_fn("WARN", "vt: camera aspect cave 0x%x busy, skipping", VT_CAM_ASP_CAVE_RVA);
+            }
         } else if (g_io.log_fn) {
-            g_io.log_fn("WARN", "vt: camera aspect cave 0x%x busy, skipping", VT_CAM_ASP_CAVE_RVA);
+            g_io.log_fn("WARN", "vt: camera aspect site 0x%x bytes mismatch (another patch active), skipping", VT_CAM_ASP_RVA);
         }
     }
-    if (g_io.log_fn) g_io.log_fn("OK", "vt: camera FOV/Aspect hooks installed");
+    if (g_io.log_fn && (fov_ok || asp_ok)) {
+        g_io.log_fn("OK", "vt: camera hooks installed (%s%s%s)",
+                    fov_ok ? "FOV" : "", (fov_ok && asp_ok) ? "/" : "", asp_ok ? "Aspect" : "");
+    }
 }
 
 static void on_live_update_cb(struct vt_state *st) {
-    vt_config_save(&st->cfg, VT_CONFIG_PATH);
+    /* Push SHM immediately for 60 FPS live preview; debounce config fsync by 350 ms
+     * so dragging sliders does not stall the bridge thread on storage flushes. */
     push_shm_to_game(st);
+    g_cfg_save_dirty  = 1;
+    g_cfg_save_due_ms = now_ms() + 350u;
 }
 
 static void on_camera_update_cb(struct vt_state *st) {
@@ -196,6 +222,8 @@ static void push_drs_scale_to_game(struct vt_state *st, uint32_t pct) {
 }
 
 static void on_config_save_cb(struct vt_state *st) {
+    g_cfg_save_dirty = 0;
+    g_minigame_30_active = 0;
     vt_config_save(&st->cfg, VT_CONFIG_PATH);
     push_fg_ctrl_to_game(st);
     if (st->cfg.drs == 0u && st->drs_max_pct > 0u && st->drs_pct != st->drs_max_pct) {
@@ -302,9 +330,9 @@ void vt_bridge_attach(uint32_t pid, uint64_t base) {
     g_low_streak       = 0;
     g_high_streak      = 0;
     g_minigame_30_active  = 0;
-    g_pad_combo_held      = 0;
+    g_pad_combo_held      = 0u;
     g_pad_shortcut_hooked = 0;
-    g_last_minigame_ms    = 0;
+    g_last_shortcut_ms    = 0;
     g_last_fps_ms      = now_ms();
     install_timecycle_hook(&g_st);
     install_camera_hooks(&g_st);
@@ -334,18 +362,19 @@ void vt_bridge_detach(void) {
     g_low_streak       = 0;
     g_high_streak      = 0;
     g_minigame_30_active  = 0;
-    g_pad_combo_held      = 0;
+    g_pad_combo_held      = 0u;
     g_pad_shortcut_hooked = 0;
-    g_last_minigame_ms    = 0;
+    g_last_shortcut_ms    = 0;
     g_pause_120_active    = 0;
-    g_minigame_30_active  = 0;
-    g_pad_combo_held      = 0;
-    g_pad_shortcut_hooked = 0;
 }
 
 void vt_bridge_poll(int timeout_ms) {
     vt_web_poll(g_srv_fd, &g_st, timeout_ms);
     unsigned long now = now_ms();
+    if (g_cfg_save_dirty && now >= g_cfg_save_due_ms) {
+        g_cfg_save_dirty = 0;
+        vt_config_save(&g_st.cfg, VT_CONFIG_PATH);
+    }
     if (g_io.read_temps && (g_last_temp_ms == 0 || now - g_last_temp_ms >= 1000u)) {
         g_last_temp_ms = now;
         g_io.read_temps(&g_st.cpu_temp_c, &g_st.soc_temp_c);
@@ -357,37 +386,86 @@ void vt_bridge_poll(int timeout_ms) {
     }
     if (!g_st.game_attached || !g_io.read_mem) return;
 
-    /* DualSense L1 + R1 + D-Pad Down quick-toggle for 30 FPS Minigame Mode */
-    if (g_io.write_mem && g_st.cfg.fps > 30u) {
+    /* DualSense L1 + R1 + D-Pad in-game shortcuts:
+     *   Down       : toggle 30 FPS Minigame Mode (when fps > 30)
+     *   Left/Right : cycle the 16 ReShade presets live
+     *   Up         : toggle FrameGen Smooth <-> Low-Latency live */
+    if (g_io.write_mem) {
         uint32_t btns = 0u;
         if (g_io.read_mem((uint32_t)g_st.game_pid, g_st.game_base + VT_PAD_BTN_RVA,
                           (uint8_t *)&btns, sizeof(btns)) == 0) {
-            int held = ((btns & VT_MINIGAME_COMBO_MASK) == VT_MINIGAME_COMBO_MASK);
-            if (held && !g_pad_combo_held && (now - g_last_minigame_ms >= 1000u)) {
-                uint8_t auto_lock = 0xffu;
-                g_last_minigame_ms = now;
-                g_minigame_30_active = !g_minigame_30_active;
-                if (!g_pause_120_active) {
-                    uint32_t tgt_fps = g_minigame_30_active ? 30u : g_st.cfg.fps;
-                    uint32_t ft_us = 1000000u / tgt_fps;
-                    g_io.write_mem((uint32_t)g_st.game_pid, g_st.game_base + FG_TARGET_FT_US_RVA,
-                                   (const uint8_t *)&ft_us, 4u);
-                    g_io.write_mem((uint32_t)g_st.game_pid, g_st.game_base + VT_REQ_FRAMELOCK_RVA,
-                                   &auto_lock, 1u);
-                }
-                if (g_minigame_30_active) {
+            uint32_t dpad = ((btns & VT_PAD_L1_R1_MASK) == VT_PAD_L1_R1_MASK)
+                            ? (btns & VT_PAD_DPAD_MASK) : 0u;
+            uint32_t edge = dpad & ~g_pad_combo_held;
+            if (edge != 0u) {
+                if ((edge & VT_PAD_DPAD_DOWN) && g_st.cfg.fps > 30u &&
+                    (now - g_last_shortcut_ms >= 800u)) {
+                    uint8_t auto_lock = 0xffu;
+                    g_last_shortcut_ms = now;
+                    g_minigame_30_active = !g_minigame_30_active;
+                    if (!g_pause_120_active) {
+                        uint32_t tgt_fps = g_minigame_30_active ? 30u : g_st.cfg.fps;
+                        uint32_t ft_us = 1000000u / tgt_fps;
+                        g_io.write_mem((uint32_t)g_st.game_pid, g_st.game_base + FG_TARGET_FT_US_RVA,
+                                       (const uint8_t *)&ft_us, 4u);
+                        g_io.write_mem((uint32_t)g_st.game_pid, g_st.game_base + VT_REQ_FRAMELOCK_RVA,
+                                       &auto_lock, 1u);
+                    }
+                    if (g_minigame_30_active) {
+                        if (g_io.log_fn)
+                            g_io.log_fn("INFO", "minigame30: L1+R1+Down -> 30 FPS");
+                        if (g_io.notify_fn)
+                            g_io.notify_fn("ViceTuner: Minigame Mode (30 FPS)\nPress L1+R1+Down to restore");
+                    } else {
+                        if (g_io.log_fn)
+                            g_io.log_fn("INFO", "minigame30: L1+R1+Down -> restored %u FPS", g_st.cfg.fps);
+                        if (g_io.notify_fn)
+                            g_io.notify_fn("ViceTuner: Restored %u FPS", g_st.cfg.fps);
+                    }
+                } else if ((edge & (VT_PAD_DPAD_LEFT | VT_PAD_DPAD_RIGHT)) &&
+                           (now - g_last_shortcut_ms >= 350u)) {
+                    uint32_t next_p = (edge & VT_PAD_DPAD_RIGHT)
+                        ? ((g_st.cfg.preset + 1u) % VT_PRESET_COUNT)
+                        : ((g_st.cfg.preset + VT_PRESET_COUNT - 1u) % VT_PRESET_COUNT);
+                    g_last_shortcut_ms = now;
+                    g_st.cfg.preset = next_p;
+                    vt_sliders_from_preset(&g_st.sliders, next_p);
+                    g_st.cfg.sliders_custom = 0u;
+                    g_st.cfg.no_vignette    = g_st.sliders.no_vignette ? 1u : 0u;
+                    g_st.cfg.no_grain       = g_st.sliders.no_grain ? 1u : 0u;
+                    g_st.cfg.no_ca          = g_st.sliders.no_ca ? 1u : 0u;
+                    g_st.cfg.no_lens_dist   = g_st.sliders.no_lens_dist ? 1u : 0u;
+                    vt_build_shm(&g_st.shm, g_st.cfg.preset, &g_st.sliders, g_st.auto_lod);
+                    push_shm_to_game(&g_st);
+                    g_cfg_save_dirty  = 1;
+                    g_cfg_save_due_ms = now + 500u;
                     if (g_io.log_fn)
-                        g_io.log_fn("INFO", "minigame30: L1+R1+Down -> 30 FPS");
+                        g_io.log_fn("INFO", "shortcuts: L1+R1+%s -> preset %u (%s)",
+                                    (edge & VT_PAD_DPAD_RIGHT) ? "Right" : "Left",
+                                    next_p, vt_preset_name(next_p));
                     if (g_io.notify_fn)
-                        g_io.notify_fn("ViceTuner: Minigame Mode (30 FPS)\nPress L1+R1+Down to restore");
-                } else {
-                    if (g_io.log_fn)
-                        g_io.log_fn("INFO", "minigame30: L1+R1+Down -> restored %u FPS", g_st.cfg.fps);
-                    if (g_io.notify_fn)
-                        g_io.notify_fn("ViceTuner: Restored %u FPS", g_st.cfg.fps);
+                        g_io.notify_fn("ViceTuner: Preset %u/%u\n%s",
+                                       next_p + 1u, VT_PRESET_COUNT, vt_preset_name(next_p));
+                } else if ((edge & VT_PAD_DPAD_UP) && (now - g_last_shortcut_ms >= 800u)) {
+                    g_last_shortcut_ms = now;
+                    if (g_st.fg_reg_state != 0u && g_st.cfg.fg != 0u) {
+                        g_st.cfg.fg_mode = g_st.cfg.fg_mode ? 0u : 1u;
+                        if (!g_pause_120_active)
+                            push_fg_ctrl_to_game(&g_st);
+                        g_cfg_save_dirty  = 1;
+                        g_cfg_save_due_ms = now + 500u;
+                        if (g_io.log_fn)
+                            g_io.log_fn("INFO", "shortcuts: L1+R1+Up -> FG mode %s",
+                                        g_st.cfg.fg_mode ? "Smooth" : "Low-Latency");
+                        if (g_io.notify_fn)
+                            g_io.notify_fn("ViceTuner: FrameGen -> %s",
+                                           g_st.cfg.fg_mode ? "Smooth" : "Low-Latency");
+                    } else if (g_io.notify_fn) {
+                        g_io.notify_fn("ViceTuner: FrameGen is OFF\nEnable in Web UI before launch");
+                    }
                 }
             }
-            g_pad_combo_held = held;
+            g_pad_combo_held = dpad;
         }
     }
 
@@ -456,7 +534,7 @@ void vt_bridge_poll(int timeout_ms) {
                                        &auto_lock, 1u);
                         if (g_st.fg_reg_state != 0u)
                             push_fg_ctrl_to_game(&g_st);
-                        if (g_st.cfg.lfc && !g_st.cfg.fg) {
+                        if (g_st.lfc_rate >= 0 || (g_st.cfg.lfc && !g_st.cfg.fg)) {
                             uint32_t lfc_on = 0u;
                             g_io.write_mem((uint32_t)g_st.game_pid, g_st.game_base + LFC_RT_CTX_RVA,
                                            (const uint8_t *)&lfc_on, sizeof(lfc_on));
@@ -466,11 +544,12 @@ void vt_bridge_poll(int timeout_ms) {
                                         restore_fps, (unsigned)exec_dt);
                     }
                 }
-                if (!g_pad_shortcut_hooked && exec_now >= 10u && g_io.hook_pad_fn)
-                    g_pad_shortcut_hooked = g_io.hook_pad_fn((uint32_t)g_st.game_pid, g_st.game_base);
                 g_last_exec_cnt = exec_now;
             }
         }
+        /* Hook DualSense shortcuts when FG is OFF (works on both 60 Hz and 120 Hz, any FPS) */
+        if (!g_pad_shortcut_hooked && g_st.fg_reg_state == 0u && fc >= 60u && g_io.hook_pad_fn)
+            g_pad_shortcut_hooked = g_io.hook_pad_fn((uint32_t)g_st.game_pid, g_st.game_base);
         if (g_st.cfg.auto_fps == 40u || g_st.cfg.auto_fps == 60u) {
             float target = (float)g_st.cfg.auto_fps;
             if (g_st.live_fps < target - 3.0f) {

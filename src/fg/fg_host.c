@@ -439,29 +439,29 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
         return 0;
     }
 
-    if (cur_reg == syms.fn_reg_bufs2) {
-        if (proc_write(pid, base + VO_REG_BUFS2_GOT_RVA, (const uint8_t *)&hook_reg, 8) ||
-            proc_read(pid, base + VO_REG_BUFS2_GOT_RVA, (uint8_t *)&rb, 8) || rb != hook_reg) {
-            logmsg("WARN", "fg_rt: RegisterBuffers2 GOT hook failed");
-            return 0;
-        }
-        logmsg("OK", "fg_rt: hooked RegisterBuffers2 -> 0x%llx", (unsigned long long)hook_reg);
-    } else {
-        logmsg("WARN", "fg_rt: RegisterBuffers2 GOT mismatch (0x%llx != 0x%llx)",
-               (unsigned long long)cur_reg, (unsigned long long)syms.fn_reg_bufs2);
+    if (cur_reg != syms.fn_reg_bufs2 || cur_flip != syms.fn_submit_flip) {
+        logmsg("WARN", "fg_rt: GOT mismatch before hook (reg=0x%llx exp=0x%llx, flip=0x%llx exp=0x%llx)",
+               (unsigned long long)cur_reg, (unsigned long long)syms.fn_reg_bufs2,
+               (unsigned long long)cur_flip, (unsigned long long)syms.fn_submit_flip);
+        return 0;
     }
 
-    if (cur_flip == syms.fn_submit_flip) {
-        if (proc_write(pid, base + VO_SUBMIT_FLIP_GOT_RVA, (const uint8_t *)&hook_flip, 8) ||
-            proc_read(pid, base + VO_SUBMIT_FLIP_GOT_RVA, (uint8_t *)&rb, 8) || rb != hook_flip) {
-            logmsg("WARN", "fg_rt: SubmitFlip GOT hook failed");
-            return 0;
-        }
-        logmsg("OK", "fg_rt: hooked SubmitFlip -> 0x%llx", (unsigned long long)hook_flip);
-    } else {
-        logmsg("WARN", "fg_rt: SubmitFlip GOT mismatch (0x%llx != 0x%llx)",
-               (unsigned long long)cur_flip, (unsigned long long)syms.fn_submit_flip);
+    if (proc_write(pid, base + VO_REG_BUFS2_GOT_RVA, (const uint8_t *)&hook_reg, 8) ||
+        proc_read(pid, base + VO_REG_BUFS2_GOT_RVA, (uint8_t *)&rb, 8) || rb != hook_reg) {
+        proc_write(pid, base + VO_REG_BUFS2_GOT_RVA, (const uint8_t *)&syms.fn_reg_bufs2, 8);
+        logmsg("WARN", "fg_rt: RegisterBuffers2 GOT hook failed");
+        return 0;
     }
+    logmsg("OK", "fg_rt: hooked RegisterBuffers2 -> 0x%llx", (unsigned long long)hook_reg);
+
+    if (proc_write(pid, base + VO_SUBMIT_FLIP_GOT_RVA, (const uint8_t *)&hook_flip, 8) ||
+        proc_read(pid, base + VO_SUBMIT_FLIP_GOT_RVA, (uint8_t *)&rb, 8) || rb != hook_flip) {
+        proc_write(pid, base + VO_SUBMIT_FLIP_GOT_RVA, (const uint8_t *)&syms.fn_submit_flip, 8);
+        proc_write(pid, base + VO_REG_BUFS2_GOT_RVA, (const uint8_t *)&syms.fn_reg_bufs2, 8);
+        logmsg("WARN", "fg_rt: SubmitFlip GOT hook failed (rolled back RegisterBuffers2)");
+        return 0;
+    }
+    logmsg("OK", "fg_rt: hooked SubmitFlip -> 0x%llx", (unsigned long long)hook_flip);
 
     if (syms.fn_set_flip_rate) {
         uint64_t cur_sfr = 0;
@@ -587,14 +587,17 @@ static int try_hook_pad_atw(uint32_t pid, uint64_t base) {
             }
             if (target_fn) {
                 uint64_t slot = base + rva + (uint64_t)i * 8u;
-                proc_write(pid, base + FG_RT_SYMS_RVA + offsetof(struct fg_rt_syms, fn_pad_read_state),
-                           (const uint8_t *)&target_fn, 8);
-                if (!proc_write(pid, slot, (const uint8_t *)&hook_va, 8) &&
+                uint64_t sym_va = base + FG_RT_SYMS_RVA + offsetof(struct fg_rt_syms, fn_pad_read_state);
+                uint64_t prev_fn = 0;
+                proc_read(pid, sym_va, (uint8_t *)&prev_fn, 8);
+                if (!proc_write(pid, sym_va, (const uint8_t *)&target_fn, 8) &&
+                    !proc_write(pid, slot, (const uint8_t *)&hook_va, 8) &&
                     !proc_read(pid, slot, (uint8_t *)&rb, 8) && rb == hook_va) {
                     logmsg("OK", "fg_rt: hooked %s GOT 0x%x -> 0x%llx (ATW)",
                            name, rva + i * 8u, (unsigned long long)hook_va);
                     return 1;
                 }
+                proc_write(pid, sym_va, (const uint8_t *)&prev_fn, 8);
             }
         }
     }
@@ -620,14 +623,25 @@ static void build_pad_btn_stub(uint8_t out[48], uint64_t orig_va, uint64_t btn_v
 }
 
 int try_hook_pad_shortcut(uint32_t pid, uint64_t base) {
+    static uint32_t s_last_pid = 0;
+    static unsigned s_tries = 0;
     uint32_t pad_h = 0;
     uint64_t fn_rs = 0, rb = 0;
     uint64_t page[512];
     uint32_t rva;
     uint8_t stub[48], cur_cave[48];
 
+    if (pid != s_last_pid) {
+        s_last_pid = pid;
+        s_tries = 0;
+    }
     if (g_fg_cave_va)
         return 1; /* FG runtime already hooks scePadReadState and writes VT_PAD_BTN_RVA */
+    if (++s_tries > 10u) {
+        if (s_tries == 11u)
+            logmsg("INFO", "shortcuts: scePadReadState GOT slot not found after 10 tries, stopping scan");
+        return 1;
+    }
     if (kernel_dynlib_handle((pid_t)pid, "libScePad.sprx", &pad_h) != 0 || pad_h == 0)
         return 0;
     fn_rs = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, pad_h, "scePadReadState");
@@ -651,7 +665,7 @@ int try_hook_pad_shortcut(uint32_t pid, uint64_t base) {
                 uint64_t slot = base + rva + (uint64_t)i * 8u;
                 if (!proc_write(pid, slot, (const uint8_t *)&hook_va, 8) &&
                     !proc_read(pid, slot, (uint8_t *)&rb, 8) && rb == hook_va) {
-                    logmsg("OK", "minigame30: hooked scePadReadState GOT 0x%x -> 0x%llx",
+                    logmsg("OK", "shortcuts: hooked scePadReadState GOT 0x%x -> 0x%llx",
                            rva + i * 8u, (unsigned long long)hook_va);
                     return 1;
                 }
@@ -774,7 +788,7 @@ static int try_hook_dcb_set_flip(uint32_t pid, uint64_t base, uint64_t fg_buf_va
 
 void wait_and_dump_fg_runtime(uint32_t pid, uint64_t base, uint32_t weather_fix) {
     struct fg_rt_ctx ctx;
-    unsigned t;
+    unsigned t, pad_tries = 0, sf_tries = 0;
     int exited = 0, pad_hooked = 0, sf_hooked = 0;
 
     memset(&ctx, 0, sizeof(ctx));
@@ -784,10 +798,21 @@ void wait_and_dump_fg_runtime(uint32_t pid, uint64_t base, uint32_t weather_fix)
             break;
         }
         if (!proc_read(pid, base + FG_RT_CTX_RVA, (uint8_t *)&ctx, (uint32_t)sizeof(ctx))) {
-            if (!pad_hooked && ctx.exec_count >= 10u && (t & 3u) == 0u)
+            /* 500 ms gate (25 * 20 ms) + 10-try cap on late GOT scans */
+            if (!pad_hooked && ctx.exec_count >= 10u && (t % 25u) == 0u) {
                 pad_hooked = try_hook_pad_atw(pid, base);
-            if (!sf_hooked && ctx.exec_count >= 10u && ctx.fg_buf_va != 0ull && (t & 3u) == 0u)
+                if (!pad_hooked && ++pad_tries >= 10u) {
+                    logmsg("INFO", "fg_rt: scePadReadState GOT not found after 10 tries, stopping scan");
+                    pad_hooked = 1;
+                }
+            }
+            if (!sf_hooked && ctx.exec_count >= 10u && ctx.fg_buf_va != 0ull && (t % 25u) == 0u) {
                 sf_hooked = try_hook_dcb_set_flip(pid, base, ctx.fg_buf_va);
+                if (!sf_hooked && ++sf_tries >= 10u) {
+                    logmsg("INFO", "fg_rt: sceAgcDcbSetFlip GOT not found after 10 tries, stopping scan");
+                    sf_hooked = 1;
+                }
+            }
             if (ctx.exec_count >= 920u)
                 break;
         }

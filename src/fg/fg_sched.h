@@ -41,7 +41,8 @@ struct fg_pace_ctl {
     int32_t  pad_ry;          /* latest right-stick Y (-128..+127) */
     int32_t  game_rx;         /* right-stick X at previous frame submit */
     int32_t  game_ry;         /* right-stick Y at previous frame submit */
-    uint32_t atw_calib_n;     /* auto-calibration sample count */
+    uint32_t atw_calib_n;     /* auto-calibration X sample count */
+    uint32_t atw_calib_y;     /* auto-calibration Y sample count */
     int32_t  atw_sens_x_q8;   /* Q8 half-frame px per full right-stick X (256 = 1.0 px) */
     int32_t  atw_sens_y_q8;   /* Q8 half-frame px per full right-stick Y (256 = 1.0 px) */
     /* Skip reason telemetry (diagnoses why FG skipped a generated flip) */
@@ -217,8 +218,9 @@ static inline void fg_atw_update_calib(struct fg_pace_ctl *s,
     if (ady > (3 * 256) && ady < (250 * 256) && (ry > 24 || ry < -24)) {
         int32_t est_y = fg_atw_clampi((int32_t)(((int64_t)mv_dy_q8 * 128) / ry),
                                       -90 * 256, 90 * 256);
-        s->atw_sens_y_q8 = (s->atw_calib_n <= 1u)
+        s->atw_sens_y_q8 = (s->atw_calib_y == 0u)
             ? est_y : ((s->atw_sens_y_q8 * 15 + est_y) / 16);
+        s->atw_calib_y++;
     }
 }
 
@@ -230,10 +232,12 @@ static inline void fg_atw_compute_nudge_bits(const struct fg_pace_ctl *s,
     int32_t dx_q8 = 0, dy_q8 = 0;
     if (s->atw_calib_n >= 8u) {
         int32_t drx = live_rx - s->game_rx;
-        int32_t dry = live_ry - s->game_ry;
         if (drx > 6 || drx < -6)
             dx_q8 = fg_atw_clampi((int32_t)(((int64_t)drx * s->atw_sens_x_q8) / 256),
                                   -24 * 256, 24 * 256);
+    }
+    if (s->atw_calib_y >= 8u) {
+        int32_t dry = live_ry - s->game_ry;
         if (dry > 6 || dry < -6)
             dy_q8 = fg_atw_clampi((int32_t)(((int64_t)dry * s->atw_sens_y_q8) / 256),
                                   -18 * 256, 18 * 256);

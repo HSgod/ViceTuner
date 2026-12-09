@@ -1201,6 +1201,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     vt_bridge_attach(pid, base);
 #endif
     logmsg("OK", "boot patches applied in %lu ms", elapsed_ms() - found_ms);
+    ps5_log_flush();
 
 #ifndef HOST_TEST
     if (*frozen) {
@@ -1277,6 +1278,7 @@ int main(void) {
     int first_session = 1, replaced = 0;
 
     ps5_sys_init_clock();
+    signal(SIGPIPE, SIG_IGN);
 #ifndef HOST_TEST
     syscall(SYS_thr_set_name, -1, PROC_NAME);
 #endif
