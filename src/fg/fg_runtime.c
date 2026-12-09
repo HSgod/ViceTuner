@@ -72,10 +72,6 @@ static inline struct fg_rt_ctx *fg_ctx(void) {
     return (struct fg_rt_ctx *)(fg_base() + (uint64_t)FG_RT_CTX_RVA);
 }
 
-static inline const volatile struct fg_rt_ctrl *fg_ctrl(void) {
-    return (const volatile struct fg_rt_ctrl *)(fg_base() + (uint64_t)FG_RT_CTRL_RVA);
-}
-
 static __attribute__((noinline)) struct fg_pace_ctl *fg_sched(const struct fg_rt_ctx *c) {
     uint64_t va = __atomic_load_n(&c->fg_buf_va, __ATOMIC_ACQUIRE);
     return va ? (struct fg_pace_ctl *)(uintptr_t)(va + FG_SCRATCH_OFF + FG_SCHED_OFF) : (struct fg_pace_ctl *)0;
@@ -198,7 +194,8 @@ static __attribute__((noinline)) void smooth_pace_wait(fn_proc_time_us_t get_tim
 
 static void *fg_pace_thread(void *arg) {
     const struct fg_rt_syms *s = fg_syms();
-    struct fg_rt_ctx *c = fg_ctx();
+    struct fg_rt_ctx *c = (struct fg_rt_ctx *)(uintptr_t)(s->base + FG_RT_CTX_RVA);
+    const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
     fn_usleep_t do_usleep = (fn_usleep_t)(uintptr_t)s->fn_usleep;
     fn_proc_time_us_t get_time = (fn_proc_time_us_t)(uintptr_t)s->fn_proc_time_us;
     fn_get_flip_st_t get_fst = (fn_get_flip_st_t)(uintptr_t)s->fn_get_flip_st;
@@ -264,7 +261,7 @@ static void *fg_pace_thread(void *arg) {
             uint32_t base_frame_us = target_frame_us(s, c);
             int32_t flip_rate = __atomic_load_n(&c->game_flip_rate, __ATOMIC_RELAXED);
             int is_60hz = ((flip_rate == 1 || flip_rate == 3) && base_frame_us > 28000u);
-            int passes = (!skip_fg && fg_ctrl()->fg_mode == 2u && !is_60hz) ? 2 : 1;
+            int passes = (!skip_fg && ctrl->fg_mode == 2u && !is_60hz) ? 2 : 1;
             uint32_t pace_us = (passes == 2) ? 6500u : ((base_frame_us >> 1) - 2700u);
             int pass;
             if (!skip_fg) {
@@ -289,7 +286,7 @@ static void *fg_pace_thread(void *arg) {
                         } while (--qw);
                     }
                     if (gpu_ready && !flushing && backlog <= 2u && cur_q == 0u &&
-                        fg_ctrl()->fg_paused == 0u &&
+                        ctrl->fg_paused == 0u &&
                         (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED)) {
                         uint32_t bmode = (passes == 2) ? (uint32_t)(2 + pass) : 1u;
                         uint32_t seq = dispatch_fg_compute(s, c, sched, cur_idx, bmode);
@@ -346,13 +343,14 @@ static void *fg_pace_thread(void *arg) {
         }
         armed_stall = 0u;
 
+        uint32_t paused = ctrl->fg_paused;
+        uint32_t fmode_cfg = ctrl->fg_mode;
         uint32_t rf = sched ? __atomic_load_n(&sched->real_flips, __ATOMIC_ACQUIRE) : 0u;
-        if (!sched || rf == last_rf || vo_h <= 0 || fg_ctrl()->fg_paused != 0u ||
-            fg_ctrl()->fg_mode != 0u ||
+        if (!sched || rf == last_rf || vo_h <= 0 || paused != 0u || fmode_cfg != 0u ||
             !(__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED)) {
-            if (sched && (fg_ctrl()->fg_paused != 0u || fg_ctrl()->fg_mode != 0u))
+            if (sched && (paused != 0u || fmode_cfg != 0u))
                 last_rf = rf;
-            do_usleep(fg_ctrl()->fg_paused ? 5000u : (++idle_spins >= 10u ? 1500u : 200u));
+            do_usleep(paused ? 5000u : (++idle_spins >= 10u ? 1500u : 200u));
             continue;
         }
         idle_spins = 0u;
@@ -602,6 +600,7 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
         dt[45] = out_h;
         dt[46] = (out_w >> 1) - 24u;
         dt[47] = (out_h >> 1) - 24u;
+        const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
         /* +0xc0: atw_dx, +0xc4: depth_ok, +0xc8: atw_dy, +0xe0..+0xff: T# depth */
         {
             const volatile uint32_t *dep_td = (const volatile uint32_t *)(uintptr_t)(scratch_va + FG_DEP_TD_OFF);
@@ -627,7 +626,7 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
                  * scePadReadState and scePadRead without an extra syscall). */
                 int32_t live_rx = __atomic_load_n(&sched->pad_rx, __ATOMIC_RELAXED);
                 int32_t live_ry = __atomic_load_n(&sched->pad_ry, __ATOMIC_RELAXED);
-                if (fg_ctrl()->atw_disabled == 0u)
+                if (ctrl->atw_disabled == 0u)
                     fg_atw_compute_nudge_bits(sched, live_rx, live_ry, &atw_dx_bits, &atw_dy_bits);
                 sched->game_rx = live_rx;
                 sched->game_ry = live_ry;
@@ -636,7 +635,7 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
             dt[49] = dep_ok;
             dt[50] = bidi_mode ? 0u : atw_dy_bits;
             {
-                uint32_t pp = __atomic_load_n(&fg_ctrl()->pp_flags, __ATOMIC_RELAXED);
+                uint32_t pp = __atomic_load_n(&ctrl->pp_flags, __ATOMIC_RELAXED);
                 /* +0xcc: bits[1:0]=bidi_mode (0=LowLat, 1=Smooth2x, 2=Smooth3x t=1/3, 3=Smooth3x t=2/3),
                  *        [15:8]=rcas_sharp (0..100), [17:16]=depth_fx, [31:24]=dof_focus */
                 dt[51] = (bidi_mode & 3u)
@@ -964,7 +963,8 @@ __attribute__((used, visibility("hidden")))
 int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
                            uint64_t a3, uint64_t a4, uint64_t a5) {
     const struct fg_rt_syms *s = fg_syms();
-    struct fg_rt_ctx *c = fg_ctx();
+    struct fg_rt_ctx *c = (struct fg_rt_ctx *)(uintptr_t)(s->base + FG_RT_CTX_RVA);
+    const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
     struct fg_pace_ctl *sched = fg_sched(c);
     if (sched)
         __atomic_fetch_add(&sched->dcb_calls, 1u, __ATOMIC_RELAXED);
@@ -974,7 +974,7 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
     uint32_t q_tail = sched ? __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) : 0u;
     volatile struct fg_held_slot *slot = (sched && q_head != q_tail)
         ? &sched->held_q[(q_tail - 1u) & 3u] : (volatile struct fg_held_slot *)0;
-    uint32_t reflex_on = (sched && (__atomic_load_n(&fg_ctrl()->pp_flags, __ATOMIC_RELAXED) & (1u << 24))) ? 1u : 0u;
+    uint32_t reflex_on = (sched && (__atomic_load_n(&ctrl->pp_flags, __ATOMIC_RELAXED) & (1u << 24))) ? 1u : 0u;
     int need_eop = (slot && __atomic_load_n(&slot->eop_val, __ATOMIC_RELAXED) == 0u) || reflex_on;
     int got_new_eop = 0;
     if (need_eop && valid_va(a0)) {
@@ -1039,7 +1039,8 @@ __attribute__((used, visibility("hidden")))
 uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
                                uint32_t flip_mode, int64_t flip_arg) {
     const struct fg_rt_syms *s = fg_syms();
-    struct fg_rt_ctx *c = fg_ctx();
+    struct fg_rt_ctx *c = (struct fg_rt_ctx *)(uintptr_t)(s->base + FG_RT_CTX_RVA);
+    const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
     struct fg_pace_ctl *sched = fg_sched(c);
     uint64_t fn = s->fn_dcb_set_flip;
     if (!fn && sched)
@@ -1055,7 +1056,7 @@ uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
 
         uint32_t q_head = __atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE);
         uint32_t q_tail = __atomic_load_n(&sched->held_tail, __ATOMIC_RELAXED);
-        int want_smooth = (is_3d && fg_ctrl()->fg_mode != 0u && fg_ctrl()->fg_paused == 0u &&
+        int want_smooth = (is_3d && ctrl->fg_mode != 0u && ctrl->fg_paused == 0u &&
                            __atomic_load_n(&c->pace_started, __ATOMIC_ACQUIRE) == 1u &&
                            (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED));
         /* Once Smooth has taken over flipping via CPU sceVideoOutSubmitFlip, NEVER mix
