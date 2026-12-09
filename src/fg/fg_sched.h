@@ -69,6 +69,10 @@ struct fg_pace_ctl {
     uint32_t held_tail;       /* producer index (fg_hook_dcb_set_flip) */
     uint32_t held_flush;      /* 1 = Pause/mode-change drain requested */
     uint32_t held_pad;
+    /* PS5 Reflex / Anti-Lag: sync CPU to Frame N-1 EOP fence after submitting Frame N */
+    uint64_t reflex_eop_va;
+    uint32_t reflex_eop_val;
+    uint32_t reflex_prev_val;
 };
 
 static inline uint32_t fg_sched_median3(uint32_t a, uint32_t b, uint32_t c) {

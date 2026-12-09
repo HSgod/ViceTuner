@@ -970,8 +970,10 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
     uint32_t q_tail = sched ? __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) : 0u;
     volatile struct fg_held_slot *slot = (sched && q_head != q_tail)
         ? &sched->held_q[(q_tail - 1u) & 3u] : (volatile struct fg_held_slot *)0;
-    if (slot && __atomic_load_n(&slot->eop_val, __ATOMIC_RELAXED) == 0u &&
-        a0 >= 0x100000ull && a0 < 0x800000000000ull) {
+    uint32_t reflex_on = (sched && (__atomic_load_n(&fg_ctrl()->pp_flags, __ATOMIC_RELAXED) & (1u << 24))) ? 1u : 0u;
+    int need_eop = (slot && __atomic_load_n(&slot->eop_val, __ATOMIC_RELAXED) == 0u) || reflex_on;
+    int got_new_eop = 0;
+    if (need_eop && a0 >= 0x100000ull && a0 < 0x800000000000ull) {
         const volatile uint64_t *qw = (const volatile uint64_t *)(uintptr_t)a0;
         uint64_t cur_va = qw[0];
         uint32_t cur_dw = (uint32_t)(qw[1] & 0xffffffffull);
@@ -994,14 +996,34 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
             const volatile uint32_t *dw = (const volatile uint32_t *)(uintptr_t)cur_va;
             if (cur_dw >= 6u && dw[0] == 0xc0064900u) {
                 uint64_t eva = (uint64_t)dw[3] | ((uint64_t)dw[4] << 32);
-                slot->eop_va = eva;
-                __atomic_store_n(&slot->eop_val, dw[5], __ATOMIC_RELEASE);
+                uint32_t eval = dw[5];
+                if (slot && __atomic_load_n(&slot->eop_val, __ATOMIC_RELAXED) == 0u) {
+                    slot->eop_va = eva;
+                    __atomic_store_n(&slot->eop_val, eval, __ATOMIC_RELEASE);
+                }
+                if (reflex_on && eva >= 0x100000ull && eva < 0x800000000000ull &&
+                    (eva & 3ull) == 0ull && eval != 0u && eval != sched->reflex_eop_val) {
+                    sched->reflex_prev_val = sched->reflex_eop_val;
+                    sched->reflex_eop_va   = eva;
+                    sched->reflex_eop_val  = eval;
+                    got_new_eop = 1;
+                }
             }
         }
     }
     int64_t rc = ((fn_submit_dcb_t)(uintptr_t)s->fn_submit_dcb)(a0, a1, a2, a3, a4, a5);
     if (slot)
         __atomic_store_n(&slot->ready, 1u, __ATOMIC_RELEASE);
+    /* PS5 Reflex / Anti-Lag: Frame N is now running on GPU (zero GPU bubble).
+     * Wait briefly (12 ms cap) for Frame N-1 EOP fence so CPU never queues >1 frame ahead. */
+    if (reflex_on && got_new_eop && sched->reflex_prev_val != 0u && s->fn_usleep) {
+        const volatile uint32_t *eop_p = (const volatile uint32_t *)(uintptr_t)sched->reflex_eop_va;
+        uint32_t target = sched->reflex_prev_val;
+        fn_usleep_t do_usleep = (fn_usleep_t)(uintptr_t)s->fn_usleep;
+        uint32_t spins = 0u;
+        while ((int32_t)(*eop_p - target) < 0 && spins++ < 120u)
+            do_usleep(100u);
+    }
     return rc;
 }
 

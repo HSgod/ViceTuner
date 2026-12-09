@@ -35,6 +35,7 @@ struct vt_config {
     uint32_t fg_sharpness;    /* 0..100: Native PS5 GPU RCAS sharpening on generated frames */
     uint32_t fg_depth_fx;     /* 0 = off, 1 = foreground-only RCAS, 2 = depth-aware Photo DoF */
     uint32_t fg_dof_focus;    /* 0..100: reversed-Z focal plane distance for Depth DoF (default 50) */
+    uint32_t reflex;          /* 0/1: PS5 Reflex / Anti-Lag GPU EOP queue cap (default 0) */
     uint32_t atw;             /* 0/1: DualSense Depth-Aware ATW on generated frames (default 1) */
     uint32_t lfc;             /* 0/1: VRR LFC by flip rate on 120 Hz VRR; steps aside for FrameGen */
 
