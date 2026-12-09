@@ -32,7 +32,7 @@ fg_runtime_blob.h: fg/fg_runtime.c fg/fg_runtime.h fg/fg_sched.h fg/fg_runtime.l
 	$(CC) $(FG_CFLAGS) -c fg/fg_runtime.c -o fg_runtime.o
 	$(LD) -T fg/fg_runtime.ld --build-id=none -o fg_runtime.elf fg_runtime.o
 	$(OBJCOPY) -O binary -j .text fg_runtime.elf fg_runtime.bin
-	@sz=$$(wc -c < fg_runtime.bin); echo "FG_RUNTIME_BLOB size: $$sz / 16384 B (private PRX cave; eboot fallback <= 5696 B)"; test $$sz -le 16384
+	@sz=$$(wc -c < fg_runtime.bin); echo "FG_RUNTIME_BLOB size: $$sz / 9232 B (libc.prx tail)"; test $$sz -le 9232
 	{ echo '/* Auto-generated from fg/fg_runtime.c */'; \
 	  echo 'static const uint8_t FG_RUNTIME_BLOB[] = {'; \
 	  od -An -tx1 -v fg_runtime.bin | awk '{ for (i=1; i<=NF; i++) printf "0x%s,", $$i; printf "\n"; }'; \

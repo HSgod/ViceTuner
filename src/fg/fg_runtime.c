@@ -81,6 +81,10 @@ static __attribute__((noinline)) struct fg_pace_ctl *fg_sched(const struct fg_rt
     return va ? (struct fg_pace_ctl *)(uintptr_t)(va + FG_SCRATCH_OFF + FG_SCHED_OFF) : (struct fg_pace_ctl *)0;
 }
 
+static __attribute__((noinline)) int valid_va(uint64_t va) {
+    return (va - 0x100000ull) < 0x7ffffff00000ull && (va & 3ull) == 0ull;
+}
+
 static inline void emit_release_mem(volatile uint32_t *p, uint64_t addr, uint32_t val) {
     p[0] = 0xc0064900u; /* PKT3_RELEASE_MEM, count=6 (8 dwords) */
     p[1] = 0x06000528u; /* EOP_TS + TC_WB/INV (exact GTAVI MEC template) */
@@ -205,31 +209,7 @@ static void *fg_pace_thread(void *arg) {
 
     for (;;) {
         int32_t vo_h = __atomic_load_n(&c->vo_handle, __ATOMIC_RELAXED);
-        if (sched && vo_h > 0 && !sched->vrr_probed) {
-            sched->vrr_probed = 1u;
-            sched->vrr_on = -1;
-            if (s->fn_get_out_vrr) {
-                volatile uint32_t vbuf[32];
-                unsigned vi;
-                for (vi = 0u; vi < 32u; vi++)
-                    vbuf[vi] = 0u;
-                int32_t vrc = ((fn_get_flip_st_t)(uintptr_t)s->fn_get_out_vrr)(vo_h, (void *)(uintptr_t)vbuf);
-                sched->vrr_rc = (uint32_t)vrc;
-                if (vrc == 0) {
-                    uint32_t fl = vbuf[4];
-                    uint32_t w12 = vbuf[12];
-                    uint16_t a = (uint16_t)(w12 & 0xffffu);
-                    uint16_t b = (uint16_t)(w12 >> 16);
-                    sched->vrr_flags = fl;
-                    sched->vrr_on = (fl & 0x10u) ? 1 : 0;
-                    if (a >= 24u && a <= 120u && b >= a && b <= 240u) {
-                        sched->vrr_min_hz = a;
-                        sched->vrr_max_hz = b;
-                    }
-                }
-            }
-        }
-        /* Mode 2 (Smooth Bidirectional N-1 <-> N): zero-stall 4-slot FIFO consumer.
+        /* Mode 2/3 (Smooth Bidirectional N-1 <-> N): zero-stall 4-slot FIFO consumer.
          * Drains held_q[head & 3] strictly in order without stalling GTA VI's render
          * thread during normal gameplay. */
         uint32_t q_head = sched ? __atomic_load_n(&sched->held_head, __ATOMIC_RELAXED) : 0u;
@@ -261,7 +241,7 @@ static void *fg_pace_thread(void *arg) {
                 while (spins++ < 80u) {
                     uint32_t eval = __atomic_load_n(&slot->eop_val, __ATOMIC_ACQUIRE);
                     uint64_t eva  = slot->eop_va;
-                    if (eval != 0u && eva >= 0x100000ull && eva < 0x800000000000ull && (eva & 3ull) == 0ull) {
+                    if (eval != 0u && valid_va(eva)) {
                         const volatile uint32_t *eop_p = (const volatile uint32_t *)(uintptr_t)eva;
                         if ((int32_t)(*eop_p - eval) >= 0) {
                             gpu_ready = 1;
@@ -1004,12 +984,11 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
     uint32_t reflex_on = (sched && (__atomic_load_n(&fg_ctrl()->pp_flags, __ATOMIC_RELAXED) & (1u << 24))) ? 1u : 0u;
     int need_eop = (slot && __atomic_load_n(&slot->eop_val, __ATOMIC_RELAXED) == 0u) || reflex_on;
     int got_new_eop = 0;
-    if (need_eop && a0 >= 0x100000ull && a0 < 0x800000000000ull) {
+    if (need_eop && valid_va(a0)) {
         const volatile uint64_t *qw = (const volatile uint64_t *)(uintptr_t)a0;
         uint64_t cur_va = qw[0];
         uint32_t cur_dw = (uint32_t)(qw[1] & 0xffffffffull);
-        if (cur_va >= 0x100000ull && cur_va < 0x800000000000ull && (cur_va & 3ull) == 0ull &&
-            cur_dw >= 4u && cur_dw <= 0x100000u) {
+        if (valid_va(cur_va) && cur_dw >= 4u && cur_dw <= 0x100000u) {
             uint32_t hop;
             for (hop = 0u; hop < 2u && cur_dw >= 4u; hop++) {
                 const volatile uint32_t *t4 =
@@ -1018,8 +997,7 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
                     break;
                 uint64_t ib_va = (uint64_t)t4[1] | ((uint64_t)t4[2] << 32);
                 uint32_t ib_dw = t4[3] & 0xfffffu;
-                if (ib_va < 0x100000ull || ib_va >= 0x800000000000ull ||
-                    (ib_va & 3ull) != 0ull || ib_dw < 6u || ib_dw > 0x100000u)
+                if (!valid_va(ib_va) || ib_dw < 6u || ib_dw > 0x100000u)
                     break;
                 cur_va = ib_va;
                 cur_dw = ib_dw;
@@ -1032,8 +1010,7 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
                     slot->eop_va = eva;
                     __atomic_store_n(&slot->eop_val, eval, __ATOMIC_RELEASE);
                 }
-                if (reflex_on && eva >= 0x100000ull && eva < 0x800000000000ull &&
-                    (eva & 3ull) == 0ull && eval != 0u && eval != sched->reflex_eop_val) {
+                if (reflex_on && valid_va(eva) && eval != 0u && eval != sched->reflex_eop_val) {
                     sched->reflex_prev_val = sched->reflex_eop_val;
                     sched->reflex_eop_va   = eva;
                     sched->reflex_eop_val  = eval;
@@ -1111,14 +1088,14 @@ uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
             sched->sf_pkt0 = 0x534d5448u; /* "SMTH" = Smooth CPU flip path active */
             __atomic_store_n(&sched->held_flush, want_smooth ? 0u : 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&sched->held_tail, q_tail + 1u, __ATOMIC_RELEASE);
-            if (dcb && (uintptr_t)dcb >= 0x100000ull && (uintptr_t)dcb < 0x800000000000ull)
+            if (valid_va((uint64_t)(uintptr_t)dcb))
                 return *(uint32_t **)dcb;
             return (uint32_t *)0;
         }
     }
     uint32_t *pkt = ((fn_dcb_set_flip_t)(uintptr_t)fn)(
         dcb, vo_handle, buf_idx, flip_mode, flip_arg);
-    if (sched && pkt && (uintptr_t)pkt >= 0x100000ull && (uintptr_t)pkt < 0x800000000000ull)
+    if (sched && valid_va((uint64_t)(uintptr_t)pkt))
         sched->sf_pkt0 = pkt[0];
     return pkt;
 }
