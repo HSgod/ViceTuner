@@ -639,7 +639,15 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
             dt[48] = bidi_mode ? 0u : atw_dx_bits;
             dt[49] = dep_ok;
             dt[50] = bidi_mode ? 0u : atw_dy_bits;
-            dt[51] = bidi_mode; /* +0xcc: 0 = Mode 1 Low-Latency, 1 = Mode 2 Smooth Bidirectional */
+            {
+                uint32_t pp = __atomic_load_n(&fg_ctrl()->pp_flags, __ATOMIC_RELAXED);
+                /* +0xcc: bit0=bidi_mode, [15:8]=rcas_sharp (0..100),
+                 *        [17:16]=depth_fx (0=off, 1=fg_rcas, 2=dof), [31:24]=dof_focus (0..100) */
+                dt[51] = (bidi_mode & 1u)
+                       | ((pp & 0xffu) << 8)
+                       | (((pp >> 8) & 0x3u) << 16)
+                       | (((pp >> 16) & 0xffu) << 24);
+            }
         }
 
         /* COMPUTE_PGM_LO / HI (sh_off 0x20c) */

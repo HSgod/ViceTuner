@@ -30,6 +30,9 @@ void vt_config_defaults(struct vt_config *cfg) {
     cfg->weather_fix     = 0u;
     cfg->fg              = 0u;
     cfg->fg_mode         = 1u; /* default: Smooth bidirectional N-1 <-> N */
+    cfg->fg_sharpness    = 0u; /* default: OFF */
+    cfg->fg_depth_fx     = 0u; /* default: OFF */
+    cfg->fg_dof_focus    = 50u;
     cfg->atw             = 1u;
     cfg->lfc             = 0u;
     cfg->web_port        = VT_DEFAULT_PORT;
@@ -93,6 +96,9 @@ void vt_config_clamp(struct vt_config *cfg) {
         cfg->lfc = 1u;
     }
     cfg->fg_mode = cfg->fg_mode ? 1u : 0u;
+    if (cfg->fg_sharpness > 100u) cfg->fg_sharpness = 100u;
+    if (cfg->fg_depth_fx > 2u)    cfg->fg_depth_fx = 0u;
+    if (cfg->fg_dof_focus > 100u) cfg->fg_dof_focus = 100u;
     cfg->atw = cfg->atw ? 1u : 0u;
     cfg->lfc = cfg->lfc ? 1u : 0u;
 
@@ -203,6 +209,9 @@ int vt_config_set_kv(struct vt_config *cfg, const char *key, const char *val) {
     else if (strcmp(key, "weather_fix") == 0)     cfg->weather_fix = v;
     else if (strcmp(key, "fg") == 0 || strcmp(key, "fg_probe") == 0) cfg->fg = v;
     else if (strcmp(key, "fg_mode") == 0)         cfg->fg_mode = v;
+    else if (strcmp(key, "fg_sharpness") == 0)    cfg->fg_sharpness = v;
+    else if (strcmp(key, "fg_depth_fx") == 0)     cfg->fg_depth_fx = v;
+    else if (strcmp(key, "fg_dof_focus") == 0)    cfg->fg_dof_focus = v;
     else if (strcmp(key, "atw") == 0)             cfg->atw = v;
     else if (strcmp(key, "lfc") == 0)             cfg->lfc = v;
     else if (strcmp(key, "web_port") == 0)        cfg->web_port = v;
@@ -287,6 +296,9 @@ int vt_config_save(const struct vt_config *cfg, const char *path) {
         "weather_fix=%u\n"
         "fg=%u\n"
         "fg_mode=%u\n"
+        "fg_sharpness=%u\n"
+        "fg_depth_fx=%u\n"
+        "fg_dof_focus=%u\n"
         "atw=%u\n"
         "lfc=%u\n"
         "web_port=%u\n"
@@ -304,7 +316,8 @@ int vt_config_save(const struct vt_config *cfg, const char *path) {
         cfg->motion_blur, cfg->pro_highres, cfg->pro_rt_half, cfg->pro_taa2u,
         cfg->low_shadows, cfg->low_reflections, cfg->low_volumetric,
         cfg->lod_scale, cfg->low_bvh, cfg->base_highres,
-        cfg->close_fix, cfg->weather_fix, cfg->fg, cfg->fg_mode, cfg->atw, cfg->lfc,
+        cfg->close_fix, cfg->weather_fix, cfg->fg, cfg->fg_mode,
+        cfg->fg_sharpness, cfg->fg_depth_fx, cfg->fg_dof_focus, cfg->atw, cfg->lfc,
         cfg->web_port, cfg->preset, cfg->auto_fps, cfg->drs,
         cfg->lod_lock, cfg->sky_fix, cfg->quality_lock,
         cfg->no_vignette, cfg->no_grain, cfg->no_ca, cfg->no_lens_dist);
@@ -344,7 +357,7 @@ int vt_config_to_json(const struct vt_config *cfg, char *buf, size_t cap) {
         "\"pro_highres\":%u,\"base_highres\":%u,\"pro_rt_half\":%u,\"pro_taa2u\":%u,"
         "\"low_shadows\":%u,\"low_reflections\":%u,\"low_volumetric\":%u,"
         "\"lod_scale\":%u,\"low_bvh\":%u,\"motion_blur\":%u,\"close_fix\":%u,"
-        "\"weather_fix\":%u,\"fg\":%u,\"fg_mode\":%u,\"atw\":%u,\"lfc\":%u,"
+        "\"weather_fix\":%u,\"fg\":%u,\"fg_mode\":%u,\"fg_sharpness\":%u,\"fg_depth_fx\":%u,\"fg_dof_focus\":%u,\"atw\":%u,\"lfc\":%u,"
         "\"web_port\":%u,\"preset\":%u,\"auto_fps\":%u,\"drs\":%u,"
         "\"lod_lock\":%u,\"sky_fix\":%u,\"quality_lock\":%u,"
         "\"no_vignette\":%u,\"no_grain\":%u,\"no_ca\":%u}",
@@ -352,7 +365,8 @@ int vt_config_to_json(const struct vt_config *cfg, char *buf, size_t cap) {
         cfg->pro_highres, cfg->base_highres, cfg->pro_rt_half, cfg->pro_taa2u,
         cfg->low_shadows, cfg->low_reflections, cfg->low_volumetric,
         cfg->lod_scale, cfg->low_bvh, cfg->motion_blur, cfg->close_fix,
-        cfg->weather_fix, cfg->fg, cfg->fg_mode, cfg->atw, cfg->lfc,
+        cfg->weather_fix, cfg->fg, cfg->fg_mode,
+        cfg->fg_sharpness, cfg->fg_depth_fx, cfg->fg_dof_focus, cfg->atw, cfg->lfc,
         cfg->web_port, cfg->preset, cfg->auto_fps, cfg->drs,
         cfg->lod_lock, cfg->sky_fix, cfg->quality_lock,
         cfg->no_vignette, cfg->no_grain, cfg->no_ca);

@@ -194,6 +194,12 @@ static void on_lod_lock_update_cb(struct vt_state *st) {
     apply_antidowngrade_to_game(st);
 }
 
+static uint32_t pack_fg_pp_flags(const struct vt_config *cfg) {
+    return (cfg->fg_sharpness & 0xffu)
+         | ((cfg->fg_depth_fx & 0xffu) << 8)
+         | ((cfg->fg_dof_focus & 0xffu) << 16);
+}
+
 static void push_fg_ctrl_to_game(struct vt_state *st) {
     struct fg_rt_ctrl ctrl;
     if (!st->game_attached || !g_io.write_mem) return;
@@ -201,6 +207,7 @@ static void push_fg_ctrl_to_game(struct vt_state *st) {
     ctrl.fg_paused    = st->cfg.fg  ? 0u : 1u;
     ctrl.atw_disabled = st->cfg.atw ? 0u : 1u;
     ctrl.fg_mode      = st->cfg.fg_mode ? 1u : 0u;
+    ctrl.pp_flags     = pack_fg_pp_flags(&st->cfg);
     g_io.write_mem((uint32_t)st->game_pid,
                    st->game_base + FG_RT_CTRL_RVA,
                    (const uint8_t *)&ctrl, sizeof(ctrl));
@@ -517,6 +524,7 @@ void vt_bridge_poll(int timeout_ms) {
                             ctrl.fg_paused    = 1u;
                             ctrl.atw_disabled = g_st.cfg.atw ? 0u : 1u;
                             ctrl.fg_mode      = g_st.cfg.fg_mode ? 1u : 0u;
+                            ctrl.pp_flags     = pack_fg_pp_flags(&g_st.cfg);
                             g_io.write_mem((uint32_t)g_st.game_pid, g_st.game_base + FG_RT_CTRL_RVA,
                                            (const uint8_t *)&ctrl, sizeof(ctrl));
                         }

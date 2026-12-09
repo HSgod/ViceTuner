@@ -43,7 +43,7 @@ struct fg_rt_ctrl {
     uint32_t fg_paused;        /* +0x00: 0 = active, 1 = paused live (no restart) */
     uint32_t atw_disabled;     /* +0x04: 0 = ATW active (default), 1 = ATW off live */
     uint32_t fg_mode;          /* +0x08: 0 = Low-Latency (N+0.5), 1 = Smooth (N-1<->N) */
-    uint32_t reserved;         /* +0x0c */
+    uint32_t pp_flags;         /* +0x0c: [7:0]=sharp 0..100, [15:8]=depth_fx 0..2, [23:16]=dof_focus 0..100 */
 };
 _Static_assert(sizeof(struct fg_rt_ctrl) == 16, "fg_rt_ctrl must be 16 bytes");
 
