@@ -72,12 +72,18 @@ static inline struct fg_rt_ctx *fg_ctx(void) {
     return (struct fg_rt_ctx *)(fg_base() + (uint64_t)FG_RT_CTX_RVA);
 }
 
+/* Both live in eboot's mapping, ctrl just before ctx: derive it from c and
+ * skip reloading s->base in every hook (47 B of the 52 B needed). */
+#define FG_CTRL_OF(c) ((const volatile struct fg_rt_ctrl *)(uintptr_t) \
+    ((uintptr_t)(c) - (uintptr_t)(FG_RT_CTX_RVA - FG_RT_CTRL_RVA)))
+
 static __attribute__((noinline)) struct fg_pace_ctl *fg_sched(const struct fg_rt_ctx *c) {
     uint64_t va = __atomic_load_n(&c->fg_buf_va, __ATOMIC_ACQUIRE);
     return va ? (struct fg_pace_ctl *)(uintptr_t)(va + FG_SCRATCH_OFF + FG_SCHED_OFF) : (struct fg_pace_ctl *)0;
 }
 
-static inline int valid_va(uint64_t va) {
+/* Out-of-line: 8 inlined copies cost +37 B; a call per T# check is cheap. */
+static __attribute__((noinline)) int valid_va(uint64_t va) {
     return (va >> 20) != 0ull && (va >> 47) == 0ull && (va & 3ull) == 0ull;
 }
 
@@ -197,7 +203,7 @@ static __attribute__((noinline)) void smooth_pace_wait(fn_proc_time_us_t get_tim
 static void *fg_pace_thread(void *arg) {
     const struct fg_rt_syms *s = fg_syms();
     struct fg_rt_ctx *c = (struct fg_rt_ctx *)(uintptr_t)(s->base + FG_RT_CTX_RVA);
-    const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
+    const volatile struct fg_rt_ctrl *ctrl = FG_CTRL_OF(c);
     fn_usleep_t do_usleep = (fn_usleep_t)(uintptr_t)s->fn_usleep;
     fn_proc_time_us_t get_time = (fn_proc_time_us_t)(uintptr_t)s->fn_proc_time_us;
     fn_get_flip_st_t get_fst = (fn_get_flip_st_t)(uintptr_t)s->fn_get_flip_st;
@@ -600,7 +606,7 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
         dt[45] = out_h;
         dt[46] = (out_w >> 1) - 24u;
         dt[47] = (out_h >> 1) - 24u;
-        const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
+        const volatile struct fg_rt_ctrl *ctrl = FG_CTRL_OF(c);
         /* +0xc0: atw_dx, +0xc4: depth_ok, +0xc8: atw_dy, +0xe0..+0xff: T# depth */
         {
             const volatile uint32_t *dep_td = (const volatile uint32_t *)(uintptr_t)(scratch_va + FG_DEP_TD_OFF);
@@ -964,7 +970,7 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
                            uint64_t a3, uint64_t a4, uint64_t a5) {
     const struct fg_rt_syms *s = fg_syms();
     struct fg_rt_ctx *c = (struct fg_rt_ctx *)(uintptr_t)(s->base + FG_RT_CTX_RVA);
-    const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
+    const volatile struct fg_rt_ctrl *ctrl = FG_CTRL_OF(c);
     struct fg_pace_ctl *sched = fg_sched(c);
     if (sched)
         __atomic_fetch_add(&sched->dcb_calls, 1u, __ATOMIC_RELAXED);
@@ -1040,7 +1046,7 @@ uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
                                uint32_t flip_mode, int64_t flip_arg) {
     const struct fg_rt_syms *s = fg_syms();
     struct fg_rt_ctx *c = (struct fg_rt_ctx *)(uintptr_t)(s->base + FG_RT_CTX_RVA);
-    const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
+    const volatile struct fg_rt_ctrl *ctrl = FG_CTRL_OF(c);
     struct fg_pace_ctl *sched = fg_sched(c);
     uint64_t fn = s->fn_dcb_set_flip;
     if (!fn && sched)
