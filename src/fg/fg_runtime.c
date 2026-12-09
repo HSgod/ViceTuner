@@ -78,7 +78,7 @@ static __attribute__((noinline)) struct fg_pace_ctl *fg_sched(const struct fg_rt
 }
 
 static inline int valid_va(uint64_t va) {
-    return (va - 0x100000ull) < 0x7ffffff00000ull && (va & 3ull) == 0ull;
+    return (va >> 20) != 0ull && (va >> 47) == 0ull && (va & 3ull) == 0ull;
 }
 
 static __attribute__((noinline)) uint32_t td_dim(const volatile uint32_t *td, uint32_t *out_h) {
@@ -697,11 +697,11 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
 
 static __attribute__((noinline)) const uint32_t *get_param_td(const void *params, int k) {
     uint64_t pk = ((const uint64_t *)params)[k];
-    if ((pk - 0x100000000ull) >= 0x3f00000000ull || (pk & 7ull)) return 0;
+    if (!valid_va(pk)) return 0;
     uint64_t sub = *(const uint64_t *)(uintptr_t)(pk + 8u);
-    if ((sub - 0x100000000ull) >= 0x3f00000000ull || (sub & 7ull)) return 0;
+    if (!valid_va(sub)) return 0;
     uint64_t tptr = *(const uint64_t *)(uintptr_t)(sub + 0x78u);
-    if ((tptr - 0x100000000ull) >= 0x3f00000000ull || (tptr & 3ull)) return 0;
+    if (!valid_va(tptr)) return 0;
     return (const uint32_t *)(uintptr_t)tptr;
 }
 
