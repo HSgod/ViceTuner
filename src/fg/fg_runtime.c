@@ -77,7 +77,7 @@ static __attribute__((noinline)) struct fg_pace_ctl *fg_sched(const struct fg_rt
     return va ? (struct fg_pace_ctl *)(uintptr_t)(va + FG_SCRATCH_OFF + FG_SCHED_OFF) : (struct fg_pace_ctl *)0;
 }
 
-static __attribute__((noinline)) int valid_va(uint64_t va) {
+static inline int valid_va(uint64_t va) {
     return (va - 0x100000ull) < 0x7ffffff00000ull && (va & 3ull) == 0ull;
 }
 
@@ -113,12 +113,14 @@ static inline uint32_t target_frame_us(const struct fg_rt_syms *s, const struct 
 
 static inline int32_t poll_fst(fn_get_flip_st_t fn, int32_t h, uint64_t st[16]) {
     int k;
+#pragma clang loop unroll(disable)
     for (k = 0; k < 16; k++) st[k] = 0;
     return fn(h, st);
 }
 
 static inline void copy8(volatile uint32_t *dst, const volatile uint32_t *src) {
     int j;
+#pragma clang loop unroll(disable)
     for (j = 0; j < 8; j++) dst[j] = src[j];
 }
 
@@ -301,21 +303,21 @@ static void *fg_pace_thread(void *arg) {
                                 int32_t rc1 = sub_flip(vo_h, 2, fmode, fg_arg);
                                 __atomic_store_n(&c->test_flip_rc, rc1, __ATOMIC_RELAXED);
                                 if (rc1 == 0) {
-                                    __atomic_fetch_add(&c->fg_flip_cnt, 1u, __ATOMIC_RELAXED);
+                                    c->fg_flip_cnt++;
                                     last_smooth_flip_us = get_time();
                                     fg_shown = 1;
                                 } else {
-                                    __atomic_fetch_add(&sched->skip_rc, 1u, __ATOMIC_RELAXED);
+                                    sched->skip_rc++;
                                 }
                             } else {
-                                __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
+                                sched->skip_fence++;
                             }
                         }
                         if (!fg_shown)
-                            __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
+                            c->fg_skip_cnt++;
                     } else if (!flushing) {
-                        __atomic_fetch_add(!gpu_ready ? &sched->skip_fence : &sched->skip_pend, 1u, __ATOMIC_RELAXED);
-                        __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
+                        if (!gpu_ready) sched->skip_fence++; else sched->skip_pend++;
+                        c->fg_skip_cnt++;
                         break;
                     }
 
@@ -419,46 +421,43 @@ static void *fg_pace_thread(void *arg) {
                 __asm__ volatile("pause" ::: "memory");
         }
 
+        int ll_ok = 0;
         if (*fence >= seq && vo_h > 0 &&
             __atomic_load_n(&sched->real_flips, __ATOMIC_ACQUIRE) == rf) {
             uint64_t now_flip = get_time();
-            uint64_t min_gap = (uint64_t)(frame_us / 2u);
             if (last_fg_flip_us && now_flip > last_fg_flip_us &&
-                (now_flip - last_fg_flip_us) < min_gap) {
-                __atomic_fetch_add(&sched->skip_gap, 1u, __ATOMIC_RELAXED);
-                __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
-                continue;
-            }
-            uint64_t st[16];
-            if (poll_fst(get_fst, vo_h, st) == 0) {
-                int cb = (int)(st[7] & 0xffffffffu);
-                uint32_t pending = (uint32_t)(st[6] >> 32);
-                int late = ((cb == 0 || cb == 1) && base_real_ts && st[1] > base_real_ts);
-                uint32_t max_pending = is_60hz ? 0u : 1u;
-                if (!late && pending <= max_pending &&
-                    (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED) &&
-                    vo_h == __atomic_load_n(&c->vo_handle, __ATOMIC_RELAXED)) {
-                    int32_t rc = sub_flip(vo_h, 2, 1, flip_arg);
-                    __atomic_store_n(&c->test_flip_rc, rc, __ATOMIC_RELAXED);
-                    if (rc == 0) {
-                        __atomic_fetch_add(&c->fg_flip_cnt, 1u, __ATOMIC_RELAXED);
-                        last_fg_flip_us = now_flip;
-                    } else {
-                        __atomic_fetch_add(&sched->skip_rc, 1u, __ATOMIC_RELAXED);
-                        __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
+                (now_flip - last_fg_flip_us) < (uint64_t)(frame_us >> 1)) {
+                sched->skip_gap++;
+            } else {
+                uint64_t st[16];
+                if (poll_fst(get_fst, vo_h, st) == 0) {
+                    int cb = (int)(st[7] & 0xffffffffu);
+                    uint32_t pending = (uint32_t)(st[6] >> 32);
+                    int late = ((cb == 0 || cb == 1) && base_real_ts && st[1] > base_real_ts);
+                    uint32_t max_pending = is_60hz ? 0u : 1u;
+                    if (!late && pending <= max_pending &&
+                        (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED)) {
+                        int32_t rc = sub_flip(vo_h, 2, 1, flip_arg);
+                        c->test_flip_rc = rc;
+                        if (rc == 0) {
+                            c->fg_flip_cnt++;
+                            last_fg_flip_us = now_flip;
+                            ll_ok = 1;
+                        } else {
+                            sched->skip_rc++;
+                        }
+                    } else if (late) {
+                        sched->skip_late++;
+                    } else if (pending > max_pending) {
+                        sched->skip_pend++;
                     }
-                } else {
-                    if (late)
-                        __atomic_fetch_add(&sched->skip_late, 1u, __ATOMIC_RELAXED);
-                    else if (pending > max_pending)
-                        __atomic_fetch_add(&sched->skip_pend, 1u, __ATOMIC_RELAXED);
-                    __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
                 }
             }
         } else {
-            __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
+            sched->skip_fence++;
         }
+        if (!ll_ok)
+            c->fg_skip_cnt++;
     }
     return 0;
 }
@@ -566,6 +565,7 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
                            ? 0x03800000u : 0x03200000u; /* GFX10 8_8_8_8_UNORM (56) vs 2_10_10_10_UNORM (50) */
         uint64_t bva[3] = { c->swap_bufs[curr_idx], c->swap_bufs[curr_idx ^ 1u], dst };
         int bi;
+#pragma clang loop unroll(disable)
         for (bi = 0; bi < 3; bi++)
             fill_swap_tsharp(dt + bi * 8, bva[bi], out_w, out_h, img_fmt);
         copy8(dt + 24, vel_td);
