@@ -176,6 +176,17 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
                                     struct fg_pace_ctl *sched, uint32_t curr_idx,
                                     uint32_t bidi_mode);
 
+static __attribute__((noinline)) void smooth_pace_wait(fn_proc_time_us_t get_time, fn_usleep_t do_usleep,
+                                                       struct fg_pace_ctl *sched, uint32_t q_head,
+                                                       uint64_t t_end) {
+    while (get_time() < t_end) {
+        if (__atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u ||
+            (__atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head) >= 3u)
+            break;
+        do_usleep(250u);
+    }
+}
+
 static void *fg_pace_thread(void *arg) {
     const struct fg_rt_syms *s = fg_syms();
     struct fg_rt_ctx *c = fg_ctx();
@@ -189,6 +200,7 @@ static void *fg_pace_thread(void *arg) {
     uint32_t armed_stall = 0u;
     uint32_t idle_spins = 0u;
     uint64_t last_fg_flip_us = 0ull;
+    uint64_t last_smooth_flip_us = 0ull;
     (void)arg;
 
     for (;;) {
@@ -236,11 +248,13 @@ static void *fg_pace_thread(void *arg) {
             armed_stall = 0u;
 
             uint32_t cur_idx = slot->buf & 1u;
-            int32_t  fmode   = (int32_t)slot->mode;
+            uint32_t raw_mode = slot->mode;
+            int      skip_fg = (raw_mode & 0x80000000u) != 0u;
+            int32_t  fmode   = (int32_t)(raw_mode & 0x7fffffffu);
             int64_t  farg    = (int64_t)slot->arg;
 
             /* Wait until DCB #2 populates slot->eop_val AND GPU finishes rendering frame N
-             * into swap[cur_idx] (*eop_p >= eval). Cap at 16 ms (4 ms if Pause/flush). */
+             * into swap[cur_idx] (*eop_p >= eval). Cap at 16 ms (4 ms if Pause/skip_fg). */
             int gpu_ready = 0;
             {
                 uint32_t spins = 0u;
@@ -254,78 +268,79 @@ static void *fg_pace_thread(void *arg) {
                             break;
                         }
                     }
-                    if (spins >= 20u && __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u)
+                    if (spins >= 20u && (skip_fg || __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u))
                         break;
                     do_usleep(200u);
                 }
             }
 
-            /* Only submit intermediate frame(s) into buf[2] when GPU finished frame N,
-             * queue is empty (qNum == 0), not flushing for Pause/Options, and ring isn't backed up.
-             * Smooth 2x (fg_mode==1): 1 pass at t=0.5. Smooth 3x (fg_mode==2, 120 Hz): 2 passes at t=0.333, 0.667. */
+            /* Only submit intermediate frame(s) into buf[2] for active 3D gameplay frames
+             * when GPU finished frame N, queue is empty, and ring isn't backed up. */
             uint32_t base_frame_us = target_frame_us(s, c);
             int32_t flip_rate = __atomic_load_n(&c->game_flip_rate, __ATOMIC_RELAXED);
             int is_60hz = ((flip_rate == 1 || flip_rate == 3) && base_frame_us > 28000u);
-            int passes = (fg_ctrl()->fg_mode == 2u && !is_60hz) ? 2 : 1;
+            int passes = (!skip_fg && fg_ctrl()->fg_mode == 2u && !is_60hz) ? 2 : 1;
+            uint32_t step_us = (passes == 2) ? (base_frame_us / 3u) : (base_frame_us >> 1);
+            uint32_t pace_us = (step_us > 1200u) ? (step_us - 1200u) : step_us;
             int pass;
-            for (pass = 0; pass < passes; pass++) {
-                int fg_shown = 0;
-                uint32_t cur_q = 1u;
-                uint32_t flushing = __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE);
-                uint32_t backlog = __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head;
-                if (gpu_ready && !flushing && backlog <= 2u) {
-                    uint64_t st0[16];
-                    if (poll_fst(get_fst, vo_h, st0) == 0)
-                        cur_q = (uint32_t)(st0[6] >> 32);
-                }
-                if (gpu_ready && !flushing && backlog <= 2u && cur_q == 0u &&
-                    fg_ctrl()->fg_paused == 0u &&
-                    (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED) &&
-                    vo_h == __atomic_load_n(&c->vo_handle, __ATOMIC_RELAXED)) {
-                    uint32_t bmode = (passes == 2) ? (uint32_t)(2 + pass) : 1u;
-                    uint32_t seq = dispatch_fg_compute(s, c, sched, cur_idx, bmode);
-                    if (seq != 0u) {
-                        uint32_t spins = 0u;
-                        while (*fence < seq && spins++ < 60u)
-                            do_usleep(100u);
-                        __atomic_store_n(&c->gpu_done_seq, *fence, __ATOMIC_RELAXED);
-                        if (*fence >= seq) {
-                            int64_t sub_off = (int64_t)(passes - pass);
-                            int64_t fg_arg = (farg >= sub_off) ? (farg - sub_off) : 0;
-                            int32_t rc1 = sub_flip(vo_h, 2, fmode, fg_arg);
-                            __atomic_store_n(&c->test_flip_rc, rc1, __ATOMIC_RELAXED);
-                            if (rc1 == 0) {
-                                __atomic_fetch_add(&c->fg_flip_cnt, 1u, __ATOMIC_RELAXED);
-                                fg_shown = 1;
+            if (!skip_fg) {
+                /* Even metronome pacing: also honor half_dt after the previous real frame N-1
+                 * so N-1 -> N-0.5 -> N are evenly spaced (12.5 ms / 12.5 ms at 40->80 FPS). */
+                if (!is_60hz && last_smooth_flip_us != 0ull)
+                    smooth_pace_wait(get_time, do_usleep, sched, q_head, last_smooth_flip_us + (uint64_t)pace_us);
+                for (pass = 0; pass < passes; pass++) {
+                    int fg_shown = 0;
+                    uint32_t cur_q = 1u;
+                    uint32_t flushing = __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE);
+                    uint32_t backlog = __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head;
+                    if (gpu_ready && !flushing && backlog <= 2u) {
+                        uint64_t st0[16];
+                        if (poll_fst(get_fst, vo_h, st0) == 0)
+                            cur_q = (uint32_t)(st0[6] >> 32);
+                    }
+                    if (gpu_ready && !flushing && backlog <= 2u && cur_q == 0u &&
+                        fg_ctrl()->fg_paused == 0u &&
+                        (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED) &&
+                        vo_h == __atomic_load_n(&c->vo_handle, __ATOMIC_RELAXED)) {
+                        uint32_t bmode = (passes == 2) ? (uint32_t)(2 + pass) : 1u;
+                        uint32_t seq = dispatch_fg_compute(s, c, sched, cur_idx, bmode);
+                        if (seq != 0u) {
+                            uint32_t spins = 0u;
+                            while (*fence < seq && spins++ < 60u)
+                                do_usleep(100u);
+                            __atomic_store_n(&c->gpu_done_seq, *fence, __ATOMIC_RELAXED);
+                            if (*fence >= seq) {
+                                int64_t sub_off = (int64_t)(passes - pass);
+                                int64_t fg_arg = (farg >= sub_off) ? (farg - sub_off) : 0;
+                                int32_t rc1 = sub_flip(vo_h, 2, fmode, fg_arg);
+                                __atomic_store_n(&c->test_flip_rc, rc1, __ATOMIC_RELAXED);
+                                if (rc1 == 0) {
+                                    __atomic_fetch_add(&c->fg_flip_cnt, 1u, __ATOMIC_RELAXED);
+                                    last_smooth_flip_us = get_time();
+                                    fg_shown = 1;
+                                } else {
+                                    __atomic_fetch_add(&sched->skip_rc, 1u, __ATOMIC_RELAXED);
+                                }
                             } else {
-                                __atomic_fetch_add(&sched->skip_rc, 1u, __ATOMIC_RELAXED);
+                                __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
                             }
-                        } else {
-                            __atomic_fetch_add(&sched->skip_fence, 1u, __ATOMIC_RELAXED);
                         }
-                    }
-                    if (!fg_shown)
+                        if (!fg_shown)
+                            __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
+                    } else if (!flushing) {
+                        __atomic_fetch_add(!gpu_ready ? &sched->skip_fence : &sched->skip_pend, 1u, __ATOMIC_RELAXED);
                         __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
-                } else if (!flushing) {
-                    __atomic_fetch_add(!gpu_ready ? &sched->skip_fence : &sched->skip_pend, 1u, __ATOMIC_RELAXED);
-                    __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
-                    break;
-                }
-
-                if (fg_shown && __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) == 0u && !is_60hz) {
-                    uint32_t step_us = (passes == 2) ? (base_frame_us / 3u) : (base_frame_us >> 1);
-                    uint32_t wait_us = (step_us > 1200u) ? (step_us - 1200u) : step_us;
-                    uint64_t t_end = get_time() + (uint64_t)wait_us;
-                    while (get_time() < t_end) {
-                        if (__atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u ||
-                            (__atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head) >= 3u)
-                            break;
-                        do_usleep(250u);
+                        break;
                     }
+
+                    if (fg_shown && __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) == 0u && !is_60hz)
+                        smooth_pace_wait(get_time, do_usleep, sched, q_head, last_smooth_flip_us + (uint64_t)pace_us);
                 }
+            } else {
+                last_smooth_flip_us = 0ull;
             }
 
-            /* ALWAYS flip real frame N so GTA VI never stalls waiting on farg */
+            /* ALWAYS flip real frame N via CPU SubmitFlip (never mix back to GPU DCB flip!) */
             {
                 uint32_t tries = 0u;
                 int32_t rcn = sub_flip(vo_h, (int32_t)cur_idx, fmode, farg);
@@ -333,6 +348,8 @@ static void *fg_pace_thread(void *arg) {
                     do_usleep(250u);
                     rcn = sub_flip(vo_h, (int32_t)cur_idx, fmode, farg);
                 }
+                if (rcn == 0 && !skip_fg)
+                    last_smooth_flip_us = get_time();
             }
             __atomic_store_n(&sched->held_head, q_head + 1u, __ATOMIC_RELEASE);
             last_rf = __atomic_load_n(&sched->real_flips, __ATOMIC_ACQUIRE);
@@ -1068,38 +1085,35 @@ uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
 
         uint32_t q_head = __atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE);
         uint32_t q_tail = __atomic_load_n(&sched->held_tail, __ATOMIC_RELAXED);
-        if (is_3d && fg_ctrl()->fg_mode != 0u && fg_ctrl()->fg_paused == 0u &&
-            __atomic_load_n(&c->pace_started, __ATOMIC_ACQUIRE) == 1u &&
-            (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED) &&
-            (q_tail - q_head) < 3u &&
-            (buf_idx == 0 || buf_idx == 1)) {
+        int want_smooth = (is_3d && fg_ctrl()->fg_mode != 0u && fg_ctrl()->fg_paused == 0u &&
+                           __atomic_load_n(&c->pace_started, __ATOMIC_ACQUIRE) == 1u &&
+                           (__atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE) & FG_BUFFER_REGISTERED));
+        /* Once Smooth has taken over flipping via CPU sceVideoOutSubmitFlip, NEVER mix
+         * back to GPU DCB orig_sceAgcDcbSetFlip on Options/Pause/FG-OFF (prevents the
+         * PS5 AGC DCB flip deadlock / CE-108255-1!). Route non-3D/paused frames through
+         * the ring with skip_fg (0x80000000) so they flip immediately with 0 ms holdback. */
+        if ((want_smooth || sched->sf_taken_over != 0u) && (buf_idx == 0 || buf_idx == 1)) {
+            sched->sf_taken_over = 1u;
+            /* If ring is temporarily full (3 pending), wait briefly for consumer */
+            if ((q_tail - q_head) >= 3u && s->fn_usleep) {
+                fn_usleep_t do_usleep = (fn_usleep_t)(uintptr_t)s->fn_usleep;
+                uint32_t w = 0u;
+                while ((q_tail - __atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE)) >= 3u && w++ < 200u)
+                    do_usleep(100u);
+            }
             volatile struct fg_held_slot *slot = &sched->held_q[q_tail & 3u];
             slot->buf     = (uint32_t)buf_idx;
-            slot->mode    = flip_mode;
+            slot->mode    = (flip_mode & 0x7fffffffu) | (want_smooth ? 0u : 0x80000000u);
             slot->arg     = (uint64_t)flip_arg;
             slot->eop_va  = 0ull;
             slot->eop_val = 0u;
             slot->ready   = 0u;
-            sched->sf_pkt0 = 0x534d5448u; /* "SMTH" = Smooth holdback active */
-            __atomic_store_n(&sched->held_flush, 0u, __ATOMIC_RELEASE);
+            sched->sf_pkt0 = 0x534d5448u; /* "SMTH" = Smooth CPU flip path active */
+            __atomic_store_n(&sched->held_flush, want_smooth ? 0u : 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&sched->held_tail, q_tail + 1u, __ATOMIC_RELEASE);
             if (dcb && (uintptr_t)dcb >= 0x100000ull && (uintptr_t)dcb < 0x800000000000ull)
                 return *(uint32_t **)dcb;
             return (uint32_t *)0;
-        }
-
-        /* Non-3D frame (Options/Pause/Map/loading) or FG paused/Low-Latency:
-         * drain any queued Smooth frames cleanly BEFORE native pass-through so
-         * flipArgs are never submitted out of order. */
-        if (q_head != q_tail) {
-            __atomic_store_n(&sched->held_flush, 1u, __ATOMIC_RELEASE);
-            if (s->fn_usleep) {
-                fn_usleep_t do_usleep = (fn_usleep_t)(uintptr_t)s->fn_usleep;
-                uint32_t w = 0u;
-                while (__atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE) != q_tail && w++ < 1000u)
-                    do_usleep(100u);
-            }
-            __atomic_store_n(&sched->held_flush, 0u, __ATOMIC_RELEASE);
         }
     }
     uint32_t *pkt = ((fn_dcb_set_flip_t)(uintptr_t)fn)(

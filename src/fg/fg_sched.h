@@ -68,7 +68,7 @@ struct fg_pace_ctl {
     uint32_t held_head;       /* consumer index (fg_pace_thread) */
     uint32_t held_tail;       /* producer index (fg_hook_dcb_set_flip) */
     uint32_t held_flush;      /* 1 = Pause/mode-change drain requested */
-    uint32_t held_pad;
+    uint32_t sf_taken_over;   /* 1 = Smooth took over SetFlip; never mix back to GPU DCB flip */
     /* PS5 Reflex / Anti-Lag: sync CPU to Frame N-1 EOP fence after submitting Frame N */
     uint64_t reflex_eop_va;
     uint32_t reflex_eop_val;
