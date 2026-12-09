@@ -38,6 +38,8 @@ fg_blend_main:
     s_lshl_b32 s3, s3, 3
     v_add_nc_u32 v2, s2, v0
     v_add_nc_u32 v3, s3, v1
+    v_mov_b32 v0, v2                    /* v0 = source x for RCAS/DoF (updated if warped) */
+    v_mov_b32 v1, v3                    /* v1 = source y for RCAS/DoF (updated if warped) */
     v_cvt_f32_u32 v4, v2
     v_cvt_f32_u32 v5, v3
 
@@ -507,6 +509,8 @@ fg_blend_main:
     v_fma_f32 v22, v5, v29, v22         /* out.b */
 
     /* Crisp binary select: 100% warped or 100% curr(p) (zero double-image ghosting) */
+    v_cndmask_b32 v0,  v0,  v8,  vcc    /* track warped source (x0, y0) for RCAS/DoF */
+    v_cndmask_b32 v1,  v1,  v7,  vcc
     v_cndmask_b32 v16, v16, v20, vcc
     v_cndmask_b32 v17, v17, v21, vcc
     v_cndmask_b32 v18, v18, v22, vcc
@@ -690,6 +694,8 @@ fg_blend_main:
     s_cbranch_vccz .Lstore
 
     /* P2b: 4-tap bilinear of curr(q_curr) using c00 in v[24:26], (fxc, fyc) in (v14, v30) -> v[24:26] */
+    v_cndmask_b32 v0, v0, v12, vcc      /* track warped source (xc, yc) for RCAS/DoF */
+    v_cndmask_b32 v1, v1, v13, vcc
     v_add_nc_u32 v6, 1, v12
     v_min_u32 v6, s39, v6               /* xc1 */
     v_mov_b32 v7, v13                   /* yc0 */
@@ -868,21 +874,21 @@ fg_blend_main:
     v_mul_f32 v14, v14, v13
 
 .Lpp_rcas_sample:
-    /* 4 cardinal neighbor taps from T# curr (s[4:11], hot in L1/L2 cache) */
-    v_sub_nc_u32 v4, v2, 1
-    v_cmp_lt_u32 vcc, 0, v2
-    v_cndmask_b32 v4, 0, v4, vcc        /* x_l = max(px - 1, 0) */
-    v_mov_b32 v5, v3
-    v_add_nc_u32 v6, 1, v2
-    v_min_u32 v6, s39, v6               /* x_r = min(px + 1, max_x) */
-    v_mov_b32 v7, v3
-    v_mov_b32 v8, v2
-    v_sub_nc_u32 v9, v3, 1
-    v_cmp_lt_u32 vcc, 0, v3
-    v_cndmask_b32 v9, 0, v9, vcc        /* y_u = max(py - 1, 0) */
-    v_mov_b32 v10, v2
-    v_add_nc_u32 v11, 1, v3
-    v_min_u32 v11, s52, v11             /* y_d = min(py + 1, max_y) */
+    /* 4 cardinal neighbor taps around warped source (v0, v1) from T# curr (zero motion artifacts!) */
+    v_sub_nc_u32 v4, v0, 1
+    v_cmp_lt_u32 vcc, 0, v0
+    v_cndmask_b32 v4, 0, v4, vcc        /* x_l = max(sx - 1, 0) */
+    v_mov_b32 v5, v1
+    v_add_nc_u32 v6, 1, v0
+    v_min_u32 v6, s39, v6               /* x_r = min(sx + 1, max_x) */
+    v_mov_b32 v7, v1
+    v_mov_b32 v8, v0
+    v_sub_nc_u32 v9, v1, 1
+    v_cmp_lt_u32 vcc, 0, v1
+    v_cndmask_b32 v9, 0, v9, vcc        /* y_u = max(sy - 1, 0) */
+    v_mov_b32 v10, v0
+    v_add_nc_u32 v11, 1, v1
+    v_min_u32 v11, s52, v11             /* y_d = min(sy + 1, max_y) */
     image_load v[20:22], v[4:5],   s[4:11] dmask:0x7 dim:SQ_RSRC_IMG_2D /* left  */
     image_load v[23:25], v[6:7],   s[4:11] dmask:0x7 dim:SQ_RSRC_IMG_2D /* right */
     image_load v[26:28], v[8:9],   s[4:11] dmask:0x7 dim:SQ_RSRC_IMG_2D /* up    */
@@ -982,19 +988,19 @@ fg_blend_main:
     v_cmp_lt_f32 vcc, s40, v13
     s_cbranch_vccz .Lstore_final
 
-    /* Bokeh radius r = u32(1.0 + 4.0 * coc) in [1..5] px; 4 diagonal taps */
+    /* Bokeh radius r = u32(1.0 + 4.0 * coc) in [1..5] px; 4 diagonal taps around warped (v0, v1) */
     v_fma_f32 v12, 4.0, v13, 1.0
     v_cvt_u32_f32 v14, v12
-    v_sub_nc_u32 v4, v2, v14
-    v_cmp_ge_u32 vcc, v2, v14
-    v_cndmask_b32 v4, 0, v4, vcc        /* x_l = max(px - r, 0) */
-    v_add_nc_u32 v6, v2, v14
-    v_min_u32 v6, s39, v6               /* x_r = min(px + r, max_x) */
-    v_sub_nc_u32 v5, v3, v14
-    v_cmp_ge_u32 vcc, v3, v14
-    v_cndmask_b32 v5, 0, v5, vcc        /* y_u = max(py - r, 0) */
-    v_add_nc_u32 v9, v3, v14
-    v_min_u32 v9, s52, v9               /* y_d = min(py + r, max_y) */
+    v_sub_nc_u32 v4, v0, v14
+    v_cmp_ge_u32 vcc, v0, v14
+    v_cndmask_b32 v4, 0, v4, vcc        /* x_l = max(sx - r, 0) */
+    v_add_nc_u32 v6, v0, v14
+    v_min_u32 v6, s39, v6               /* x_r = min(sx + r, max_x) */
+    v_sub_nc_u32 v5, v1, v14
+    v_cmp_ge_u32 vcc, v1, v14
+    v_cndmask_b32 v5, 0, v5, vcc        /* y_u = max(sy - r, 0) */
+    v_add_nc_u32 v9, v1, v14
+    v_min_u32 v9, s52, v9               /* y_d = min(sy + r, max_y) */
     v_mov_b32 v7, v5                    /* (x_r, y_u) */
     v_mov_b32 v8, v4                    /* (x_l, y_d) */
     v_mov_b32 v10, v6                   /* (x_r, y_d) */

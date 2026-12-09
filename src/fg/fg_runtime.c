@@ -260,13 +260,13 @@ static void *fg_pace_thread(void *arg) {
             int32_t flip_rate = __atomic_load_n(&c->game_flip_rate, __ATOMIC_RELAXED);
             int is_60hz = ((flip_rate == 1 || flip_rate == 3) && base_frame_us > 28000u);
             int passes = (!skip_fg && fg_ctrl()->fg_mode == 2u && !is_60hz) ? 2 : 1;
-            uint32_t step_us = (passes == 2) ? (base_frame_us / 3u) : (base_frame_us >> 1);
-            uint32_t pace_us = (step_us > 1600u) ? (step_us - 1600u) : step_us;
+            uint32_t pace_us = (passes == 2) ? 6500u : ((base_frame_us >> 1) - 2700u);
             int pass;
             if (!skip_fg) {
-                /* Even metronome pacing: also honor half_dt after the previous real frame N-1
-                 * so N-1 -> N-0.5 -> N are evenly spaced (12.5 ms / 12.5 ms at 40->80 FPS). */
-                if (!is_60hz && last_smooth_flip_us != 0ull)
+                /* Even metronome pacing when queue is healthy (backlog < 2); skip wait if
+                 * backlog >= 2 so Smooth can NEVER throttle GTA VI's render thread down to 20 FPS! */
+                if (!is_60hz && last_smooth_flip_us != 0ull &&
+                    (__atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head) < 2u)
                     smooth_pace_wait(get_time, do_usleep, sched, q_head, last_smooth_flip_us + (uint64_t)pace_us);
                 for (pass = 0; pass < passes; pass++) {
                     int fg_shown = 0;
@@ -275,8 +275,13 @@ static void *fg_pace_thread(void *arg) {
                     uint32_t backlog = __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) - q_head;
                     if (gpu_ready && !flushing && backlog <= 2u) {
                         uint64_t st0[16];
-                        if (poll_fst(get_fst, vo_h, st0) == 0)
-                            cur_q = (uint32_t)(st0[6] >> 32);
+                        uint32_t qw = (pass > 0) ? 40u : 1u;
+                        do {
+                            if (poll_fst(get_fst, vo_h, st0) == 0 &&
+                                (cur_q = (uint32_t)(st0[6] >> 32)) == 0u)
+                                break;
+                            if (qw > 1u) do_usleep(100u);
+                        } while (--qw);
                     }
                     if (gpu_ready && !flushing && backlog <= 2u && cur_q == 0u &&
                         fg_ctrl()->fg_paused == 0u &&
