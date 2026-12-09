@@ -233,10 +233,10 @@ static void *fg_pace_thread(void *arg) {
             int32_t  fmode   = (int32_t)(raw_mode & 0x7fffffffu);
             int64_t  farg    = (int64_t)slot->arg;
 
-            /* Wait until DCB #2 populates slot->eop_val AND GPU finishes rendering frame N
-             * into swap[cur_idx] (*eop_p >= eval). Cap at 16 ms (4 ms if Pause/skip_fg). */
+            /* Wait for GPU EOP fence ONLY for active 3D Smooth frames (skip_fg == 0).
+             * Pause/Map/FG-OFF frames (skip_fg == 1) flip immediately -> full 120 FPS in Map! */
             int gpu_ready = 0;
-            {
+            if (!skip_fg) {
                 uint32_t spins = 0u;
                 while (spins++ < 80u) {
                     uint32_t eval = __atomic_load_n(&slot->eop_val, __ATOMIC_ACQUIRE);
@@ -248,7 +248,7 @@ static void *fg_pace_thread(void *arg) {
                             break;
                         }
                     }
-                    if (spins >= 20u && (skip_fg || __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u))
+                    if (spins >= 20u && __atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) != 0u)
                         break;
                     do_usleep(200u);
                 }
@@ -261,7 +261,7 @@ static void *fg_pace_thread(void *arg) {
             int is_60hz = ((flip_rate == 1 || flip_rate == 3) && base_frame_us > 28000u);
             int passes = (!skip_fg && fg_ctrl()->fg_mode == 2u && !is_60hz) ? 2 : 1;
             uint32_t step_us = (passes == 2) ? (base_frame_us / 3u) : (base_frame_us >> 1);
-            uint32_t pace_us = (step_us > 1200u) ? (step_us - 1200u) : step_us;
+            uint32_t pace_us = (step_us > 1600u) ? (step_us - 1600u) : step_us;
             int pass;
             if (!skip_fg) {
                 /* Even metronome pacing: also honor half_dt after the previous real frame N-1
@@ -1071,11 +1071,12 @@ uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
          * the ring with skip_fg (0x80000000) so they flip immediately with 0 ms holdback. */
         if ((want_smooth || sched->sf_taken_over != 0u) && (buf_idx == 0 || buf_idx == 1)) {
             sched->sf_taken_over = 1u;
-            /* If ring is temporarily full (3 pending), wait briefly for consumer */
+            /* If ring is temporarily full (3 pending), wait for consumer so we NEVER overwrite
+             * an active slot (prevents flipArg corruption / <20 FPS stall after Pause/Map). */
             if ((q_tail - q_head) >= 3u && s->fn_usleep) {
                 fn_usleep_t do_usleep = (fn_usleep_t)(uintptr_t)s->fn_usleep;
                 uint32_t w = 0u;
-                while ((q_tail - __atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE)) >= 3u && w++ < 200u)
+                while ((q_tail - __atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE)) >= 3u && w++ < 1000u)
                     do_usleep(100u);
             }
             volatile struct fg_held_slot *slot = &sched->held_q[q_tail & 3u];
