@@ -201,6 +201,7 @@ static void *fg_pace_thread(void *arg) {
             uint32_t seq = (!paused && fmode_cfg >= 1u)
                 ? dispatch_fg_compute(s, c, sched, cidx, is_3x ? 2u : 1u) : 0u;
             uint64_t t_mid = get_time();
+            int mid_ok = 0;
             if (seq != 0u) {
                 spins = 0u;
                 while (*fence < seq && spins++ < 120u)
@@ -213,6 +214,7 @@ static void *fg_pace_thread(void *arg) {
                         c->fg_flip_cnt++;
                         t_mid = get_time();
                         last_fg_flip_us = t_mid;
+                        mid_ok = 1;
                     } else {
                         sched->skip_rc++;
                         c->fg_skip_cnt++;
@@ -225,7 +227,7 @@ static void *fg_pace_thread(void *arg) {
             uint32_t base_us = target_frame_us(s, c);
             uint32_t avg_us = __atomic_load_n(&c->avg_dt_us, __ATOMIC_RELAXED);
             uint32_t f_us = (avg_us > base_us && avg_us < 40000u) ? avg_us : base_us;
-            if (is_3x && seq != 0u) {
+            if (is_3x && mid_ok && avg_us <= 35000u) {
                 uint32_t third_us = f_us / 3u;
                 uint64_t t_two = t_mid + (uint64_t)third_us;
                 uint32_t seq2 = dispatch_fg_compute(s, c, sched, cidx, 3u);
