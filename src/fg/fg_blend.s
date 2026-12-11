@@ -203,9 +203,9 @@ fg_blend_main:
     /* Lock static HUD/UI pixels (0.006 globally so smooth roads/sky keep interpolating,
      * and 0.025 in the bottom 25% py > hud_mm_y so semi-transparent subtitles, phone
      * notifications & street names stay 100% crisp without freezing corner roads) + HUD zones */
-    s_mov_b32 s45, 0x3bc49ba6           /* 0.006 global static threshold */
+    s_mov_b32 s45, 0x3c9374bc           /* 0.006 global static threshold */
     v_cmp_gt_f32 vcc, s45, v27
-    s_mov_b32 s40, 0x3ccccccd           /* 0.025 bottom subtitle/popup threshold */
+    s_mov_b32 s40, 0x3d3851ec           /* 0.025 bottom subtitle/popup threshold */
     v_cmp_gt_f32_e64 s[46:47], s40, v27 /* diff_p < 0.025 */
     v_cmp_lt_u32_e64 s[48:49], s55, v3  /* py > hud_mm_y */
     s_and_b64 s[46:47], s[46:47], s[48:49]
@@ -300,7 +300,7 @@ fg_blend_main:
     v_max_f32 v24, s40, v24
     v_cmp_ge_f32_e64 s[46:47], v24, v28 /* max(2.0, 0.14*|d_p|) >= |d_q - d_p| */
     v_mov_b32 v24, s45                  /* 0.006 global Guard B */
-    s_mov_b32 s40, 0x3ccccccd           /* 0.025 bottom subtitle/popup Guard B */
+    s_mov_b32 s40, 0x3d3851ec           /* 0.025 bottom subtitle/popup Guard B */
     v_cmp_lt_u32_e64 s[48:49], s55, v11 /* qy > hud_mm_y */
     v_cndmask_b32_e64 v24, v24, s40, s[48:49]
     v_cmp_le_f32 vcc, v24, v27          /* thresh <= diff_q */
@@ -692,7 +692,7 @@ fg_blend_main:
     v_add_f32 v20, v20, v21
     v_add_f32 v20, v20, v22             /* diff_q */
     v_mov_b32 v21, s45                  /* 0.006 global Guard B */
-    s_mov_b32 s40, 0x3ccccccd           /* 0.025 bottom subtitle/popup Guard B */
+    s_mov_b32 s40, 0x3d3851ec           /* 0.025 bottom subtitle/popup Guard B */
     v_cmp_lt_u32_e64 s[48:49], s55, v13 /* yc > hud_mm_y */
     v_cndmask_b32_e64 v21, v21, s40, s[48:49]
     v_cmp_le_f32_e64 s[46:47], v21, v20
