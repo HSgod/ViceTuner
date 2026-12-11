@@ -1088,7 +1088,8 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         } else if (!apply_base_highres_heap(pid, base, g_cfg.base_highres, g_cfg.res_pct, g_cfg.fg)) {
             logmsg("WARN", "base_highres heap expansion not applied; continuing with stock heap");
         }
-    } else if (g_cfg.fg) {
+    }
+    if (g_cfg.fg) {
         if (verify_main_pool(pid, base, "fg_rt")) {
             if (write_main_pool(pid, base, POOL_STOCK - 0x04000000ull, "fg_rt"))
                 logmsg("OK", "fg_rt: reserved 64 MB from main pool (%llu -> %llu MB)",

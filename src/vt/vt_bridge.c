@@ -537,7 +537,7 @@ void vt_bridge_poll(int timeout_ms) {
                               (uint8_t *)&exec_now, sizeof(exec_now)) == 0) {
                 if (g_last_exec_cnt > 0u && exec_now >= g_last_exec_cnt && exec_now > 60u) {
                     uint32_t exec_dt = exec_now - g_last_exec_cnt;
-                    if (!g_pause_120_active && exec_dt <= 2u) {
+                    if (!g_pause_120_active && exec_dt <= 2u && g_st.live_fps >= 15.0f) {
                         uint32_t ft120 = 8333u;
                         uint8_t auto_lock = 0xffu;
                         g_pause_120_active = 1;
