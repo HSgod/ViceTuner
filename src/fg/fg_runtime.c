@@ -971,6 +971,12 @@ uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
             }
         }
     }
+    if (sched && s->fn_usleep) {
+        uint32_t spins = 0u;
+        while (__atomic_load_n(&sched->held_head, __ATOMIC_ACQUIRE) !=
+               __atomic_load_n(&sched->held_tail, __ATOMIC_ACQUIRE) && spins++ < 200u)
+            ((fn_usleep_t)(uintptr_t)s->fn_usleep)(200u);
+    }
     return ((fn_dcb_set_flip_t)(uintptr_t)fn)(
         dcb, vo_handle, buf_idx, flip_mode, flip_arg);
 }
