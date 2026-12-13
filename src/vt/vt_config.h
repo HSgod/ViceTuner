@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VT_VERSION      "2.3.0"
+#define VT_VERSION      "2.3.1"
 #define VT_DATA_DIR     "/data/vicetuner"
 #define VT_CONFIG_PATH  "/data/vicetuner/config.txt"
 #define VT_LEGACY_PATH  "/data/gtavi-unlockfps/fps.txt"
@@ -38,6 +38,7 @@ struct vt_config {
     uint32_t reflex;          /* 0/1: PS5 Reflex / Anti-Lag GPU EOP queue cap (default 0) */
     uint32_t atw;             /* 0/1: DualSense Depth-Aware ATW on generated frames (default 1) */
     uint32_t lfc;             /* 0/1: VRR LFC by flip rate on 120 Hz VRR; steps aside for FrameGen */
+    uint32_t shortcuts;       /* 0/1: DualSense L1+R1+D-Pad live shortcuts (default 1) */
 
     /* ViceTuner Web UI & live tuner settings */
     uint32_t web_port;        /* 1024..65535 (default 6160) */

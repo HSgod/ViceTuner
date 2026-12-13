@@ -49,6 +49,9 @@ struct fg_rt_ctrl {
 _Static_assert(sizeof(struct fg_rt_ctrl) == 16, "fg_rt_ctrl must be 16 bytes");
 
 #define FG_CTX_MAGIC           0x47465647u /* 'GVFG' */
+#define FG_BUF_IDX_A           14      /* high VideoOut slot for FG mid frame (t=0.5 / 0.333) */
+#define FG_BUF_IDX_B           15      /* high VideoOut slot for FG 3x frame (t=0.667) */
+#define FG_BUF_SET_IDX         3       /* dedicated VideoOut buffer set (clear of game's 0..1) */
 
 #define FG_BUFFER_REGISTERED   0x08u
 #define FG_BUFFER_REREGISTERED 0x20u
@@ -84,7 +87,7 @@ struct fg_rt_syms {
     uint32_t tsc_khz;          /* +0x9c: CPU TSC frequency in kHz (for submit_tsc wait) */
     uint8_t  shader_code[5120];/* +0xa0..+0x149f: PS5 Oberon gfx1013 ISA binary */
     uint64_t fn_pad_read_state;/* +0x14a0: libScePad scePadReadState (for ATW) */
-    uint64_t fn_get_out_vrr;   /* +0x14a8: libSceVideoOut sceVideoOutGetOutputStatusWithVrr */
+    uint64_t fn_unreg_bufs;    /* +0x14a8: libSceVideoOut sceVideoOutUnregisterBuffers */
     uint64_t fn_submit_dcb;    /* +0x14b0: libSceAgcDriver sceAgcDriverSubmitDcb */
     uint64_t fn_dcb_set_flip;  /* +0x14b8: libSceAgc sceAgcDcbSetFlip */
 };

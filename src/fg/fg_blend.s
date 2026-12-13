@@ -200,14 +200,17 @@ fg_blend_main:
     v_cndmask_b32_e64 v9, v9, v11, s[46:47]
 .Lno_atw:
 
-    /* Lock static HUD/UI pixels (0.006 globally so smooth roads/sky keep interpolating,
-     * and 0.025 in the bottom 25% py > hud_mm_y so semi-transparent subtitles, phone
-     * notifications & street names stay 100% crisp without freezing corner roads) + HUD zones */
-    s_mov_b32 s45, 0x3bc49ba6           /* 0.006 global static threshold */
+    /* Lock static HUD/UI pixels (0.012 globally so smooth roads/sky keep interpolating,
+     * and 0.045 in both the top 25% py < top_y and bottom 25% py > hud_mm_y so translucent
+     * interaction prompts, subtitles, phone notifications & street names stay crisp) + HUD zones */
+    s_mov_b32 s45, 0x3c449ba6           /* 0.012 global static threshold */
     v_cmp_gt_f32 vcc, s45, v27
-    s_mov_b32 s40, 0x3ccccccd           /* 0.025 bottom subtitle/popup threshold */
-    v_cmp_gt_f32_e64 s[46:47], s40, v27 /* diff_p < 0.025 */
-    v_cmp_lt_u32_e64 s[48:49], s55, v3  /* py > hud_mm_y */
+    s_mov_b32 s40, 0x3d3851ec           /* 0.045 top/bottom translucent HUD/prompt/subtitle threshold */
+    s_sub_u32 s43, s52, s55             /* top_y = max_y - hud_mm_y (top 25% prompt/HUD band) */
+    v_cmp_gt_f32_e64 s[46:47], s40, v27 /* diff_p < 0.045 */
+    v_cmp_lt_u32_e64 s[48:49], s55, v3  /* py > hud_mm_y (bottom 25%) */
+    v_cmp_gt_u32_e64 s[50:51], s43, v3  /* py < top_y (top 25%) */
+    s_or_b64 s[48:49], s[48:49], s[50:51]
     s_and_b64 s[46:47], s[46:47], s[48:49]
     s_or_b64 vcc, vcc, s[46:47]
     v_cmp_gt_u32_e64 s[46:47], s53, v3  /* py < hud_top_y */
@@ -299,9 +302,12 @@ fg_blend_main:
     s_mov_b32 s40, 0x40000000           /* 2.0 px floor */
     v_max_f32 v24, s40, v24
     v_cmp_ge_f32_e64 s[46:47], v24, v28 /* max(2.0, 0.14*|d_p|) >= |d_q - d_p| */
-    v_mov_b32 v24, s45                  /* 0.006 global Guard B */
-    s_mov_b32 s40, 0x3ccccccd           /* 0.025 bottom subtitle/popup Guard B */
+    v_mov_b32 v24, s45                  /* 0.012 global Guard B */
+    s_mov_b32 s40, 0x3d3851ec           /* 0.045 top/bottom HUD/prompt/subtitle Guard B */
+    s_sub_u32 s43, s52, s55             /* top_y = max_y - hud_mm_y */
     v_cmp_lt_u32_e64 s[48:49], s55, v11 /* qy > hud_mm_y */
+    v_cmp_gt_u32_e64 s[50:51], s43, v11 /* qy < top_y */
+    s_or_b64 s[48:49], s[48:49], s[50:51]
     v_cndmask_b32_e64 v24, v24, s40, s[48:49]
     v_cmp_le_f32 vcc, v24, v27          /* thresh <= diff_q */
     s_and_b64 vcc, vcc, s[46:47]
@@ -691,9 +697,12 @@ fg_blend_main:
     v_and_b32 v22, s44, v22
     v_add_f32 v20, v20, v21
     v_add_f32 v20, v20, v22             /* diff_q */
-    v_mov_b32 v21, s45                  /* 0.006 global Guard B */
-    s_mov_b32 s40, 0x3ccccccd           /* 0.025 bottom subtitle/popup Guard B */
+    v_mov_b32 v21, s45                  /* 0.012 global Guard B */
+    s_mov_b32 s40, 0x3d3851ec           /* 0.045 top/bottom HUD/prompt/subtitle Guard B */
+    s_sub_u32 s43, s52, s55             /* top_y = max_y - hud_mm_y */
     v_cmp_lt_u32_e64 s[48:49], s55, v13 /* yc > hud_mm_y */
+    v_cmp_gt_u32_e64 s[46:47], s43, v13 /* yc < top_y */
+    s_or_b64 s[48:49], s[48:49], s[46:47]
     v_cndmask_b32_e64 v21, v21, s40, s[48:49]
     v_cmp_le_f32_e64 s[46:47], v21, v20
     s_and_b64 vcc, vcc, s[46:47]
@@ -738,7 +747,30 @@ fg_blend_main:
     v_fma_f32 v25, v30, v21, v25        /* curr_bi.g */
     v_fma_f32 v26, v30, v22, v26        /* curr_bi.b */
 
-    /* P2a: 4-tap bilinear of prev(q_prev) using (xp, yp) in (v10, v11), (fxp, fyp) in (v4, v5) -> v[20:22] */
+    /* Guard B on q_prev: block prev_bi blend if (xp, yp) lands on static HUD/prompts/subtitles (#88),
+     * while keeping p00 = prev(xp, yp) in v[20:22] for P2a bilinear below. */
+    image_load v[20:22], v[10:11], s[12:19] dmask:0x7 dim:SQ_RSRC_IMG_2D glc dlc /* p00 = prev(xp,yp) */
+    image_load v[27:29], v[10:11], s[4:11]  dmask:0x7 dim:SQ_RSRC_IMG_2D glc dlc /* curr(xp,yp) */
+    s_waitcnt vmcnt(0)
+    v_sub_f32 v6, v27, v20
+    v_sub_f32 v7, v28, v21
+    v_sub_f32 v8, v29, v22
+    v_and_b32 v6, s44, v6
+    v_and_b32 v7, s44, v7
+    v_and_b32 v8, s44, v8
+    v_add_f32 v6, v6, v7
+    v_add_f32 v6, v6, v8                /* diff_q_prev */
+    v_mov_b32 v7, s45                   /* 0.012 global Guard B */
+    s_mov_b32 s40, 0x3d3851ec           /* 0.045 top/bottom HUD/prompt/subtitle Guard B */
+    s_sub_u32 s43, s52, s55             /* top_y = max_y - hud_mm_y */
+    v_cmp_lt_u32_e64 s[46:47], s55, v11 /* yp > hud_mm_y */
+    v_cmp_gt_u32_e64 s[48:49], s43, v11 /* yp < top_y */
+    s_or_b64 s[46:47], s[46:47], s[48:49]
+    v_cndmask_b32_e64 v7, v7, s40, s[46:47]
+    v_cmp_le_f32_e64 s[46:47], v7, v6
+    s_and_b64 s[50:51], s[50:51], s[46:47]
+
+    /* P2a: 4-tap bilinear of prev(q_prev) using p00 in v[20:22], (xp, yp) in (v10, v11), (fxp, fyp) in (v4, v5) */
     v_add_nc_u32 v6, 1, v10
     v_min_u32 v6, s39, v6               /* xp1 */
     v_mov_b32 v7, v11                   /* yp0 */
@@ -747,7 +779,6 @@ fg_blend_main:
     v_min_u32 v9, s52, v9               /* yp1 */
     v_mov_b32 v12, v6                   /* xp1 */
     v_mov_b32 v13, v9                   /* yp1 */
-    image_load v[20:22], v[10:11], s[12:19] dmask:0x7 dim:SQ_RSRC_IMG_2D glc dlc /* p00 */
     image_load v[27:29], v[6:7],   s[12:19] dmask:0x7 dim:SQ_RSRC_IMG_2D glc dlc /* p10 */
     s_waitcnt vmcnt(0)
 

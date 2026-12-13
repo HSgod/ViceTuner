@@ -54,7 +54,7 @@
 #include <ps5/kernel.h>
 #endif
 
-#define TOOL_VERSION "2.3.0"
+#define TOOL_VERSION "2.3.1"
 
 /* Process name shown by payload managers (PLDMGR lists names ending in .elf;
  * kernel keeps at most 19 chars). */
@@ -177,10 +177,12 @@ static int aob_find_in_buf(const uint8_t *buf, size_t buf_len, const struct patc
 
 /* Zero-cost fast-path AOB fallback: called ONLY when a known RVA mismatches
  * (e.g. a future game update shifted code by a few KB). Scans +/-256 KB around
- * s->rva in 16 KB overlapping chunks and updates s->rva on an exact 64-byte match. */
+ * s->rva in 16 KB overlapping chunks and relocates ONLY on a unique 64-byte match. */
 static int aob_relocate_site(uint32_t pid, uint64_t base, struct patch_site *s) {
     uint8_t chunk[16384u + 64u];
     uint32_t min_rva, max_rva, pos;
+    uint32_t found_rva = 0;
+    unsigned matches = 0;
     if (!s || !s->ctx || s->rva < VT_TEXT_MIN_RVA)
         return 0;
     min_rva = (s->rva > VT_AOB_WINDOW_BYTES + VT_TEXT_MIN_RVA)
@@ -189,19 +191,34 @@ static int aob_relocate_site(uint32_t pid, uint64_t base, struct patch_site *s) 
                   ? (s->rva + VT_AOB_WINDOW_BYTES) : VT_TEXT_MAX_RVA;
     for (pos = min_rva; pos + 64u <= max_rva; pos += 16384u) {
         uint32_t want = max_rva - pos;
+        size_t off_start = 0;
         if (want > (uint32_t)sizeof(chunk))
             want = (uint32_t)sizeof(chunk);
         if (proc_read(pid, base + pos, chunk, want))
             continue;
-        int off = aob_find_in_buf(chunk, want, s);
-        if (off >= 0) {
-            uint32_t old_rva = s->rva;
-            uint32_t new_rva = pos + (uint32_t)off;
-            s->rva = new_rva;
-            logmsg("OK", "aob_fallback: relocated %s 0x%x -> 0x%x (delta %+d B)",
-                   s->name, old_rva, new_rva, (int32_t)(new_rva - old_rva));
-            return 1;
+        while (off_start + 64u <= want) {
+            int rel = aob_find_in_buf(chunk + off_start, want - off_start, s);
+            if (rel < 0)
+                break;
+            uint32_t rva = pos + (uint32_t)off_start + (uint32_t)rel;
+            if (matches == 0 || rva != found_rva) {
+                found_rva = rva;
+                matches++;
+                if (matches > 1u) {
+                    logmsg("WARN", "aob_fallback: ambiguous signature for %s (>1 matches); refusing relocation",
+                           s->name);
+                    return 0;
+                }
+            }
+            off_start += (size_t)rel - CTX_OFF + 1u;
         }
+    }
+    if (matches == 1u) {
+        uint32_t old_rva = s->rva;
+        s->rva = found_rva;
+        logmsg("OK", "aob_fallback: relocated %s 0x%x -> 0x%x (delta %+d B)",
+               s->name, old_rva, found_rva, (int32_t)(found_rva - old_rva));
+        return 1;
     }
     return 0;
 }
@@ -275,12 +292,21 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
     uint8_t floor_buf[4];
 
     /* Set fwTimer min/target frame floor to 1/3000s (0x39aec33e, native RAGE value) */
-    put32le(floor_buf, 0x39aec33eu);
-    if (!proc_write(pid, base + G_MIN_FRAME_SEC_RVA, floor_buf, 4) &&
-        !proc_write(pid, base + G_TARGET_FRAME_SEC_RVA, floor_buf, 4)) {
-        logmsg("OK", "updated fwTimer min/target frame floor to 1/3000s (1.0x speed)");
-    } else {
-        logmsg("WARN", "could not update fwTimer floor globals");
+    {
+        uint8_t orig_min[4];
+        int have_orig = (proc_read(pid, base + G_MIN_FRAME_SEC_RVA, orig_min, 4) == 0);
+        put32le(floor_buf, 0x39aec33eu);
+        if (!proc_write(pid, base + G_MIN_FRAME_SEC_RVA, floor_buf, 4)) {
+            if (!proc_write(pid, base + G_TARGET_FRAME_SEC_RVA, floor_buf, 4)) {
+                logmsg("OK", "updated fwTimer min/target frame floor to 1/3000s (1.0x speed)");
+            } else {
+                if (have_orig)
+                    proc_write(pid, base + G_MIN_FRAME_SEC_RVA, orig_min, 4);
+                logmsg("WARN", "could not update fwTimer target floor; rolled back min floor");
+            }
+        } else {
+            logmsg("WARN", "could not update fwTimer floor globals");
+        }
     }
 
     if (!g_cfg.motion_blur) {
@@ -296,12 +322,20 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
     if (cur_us == 0 || cur_us == want_us)
         return;
 
-    put32le(buf, want_us);
-    if (!proc_write(pid, base + G_TARGET_FRAMETIME_US_RVA, buf, 4) &&
-        !proc_write(pid, base + G_REQUESTED_FRAMELOCK_RVA, &auto_lock, 1)) {
-        logmsg("OK", "updated live g_TargetFrameTimeUs: %u -> %u us", cur_us, want_us);
-    } else {
-        logmsg("WARN", "could not update live g_TargetFrameTimeUs (non-fatal)");
+    {
+        uint8_t orig_us[4];
+        memcpy(orig_us, buf, 4);
+        put32le(buf, want_us);
+        if (!proc_write(pid, base + G_TARGET_FRAMETIME_US_RVA, buf, 4)) {
+            if (!proc_write(pid, base + G_REQUESTED_FRAMELOCK_RVA, &auto_lock, 1)) {
+                logmsg("OK", "updated live g_TargetFrameTimeUs: %u -> %u us", cur_us, want_us);
+            } else {
+                proc_write(pid, base + G_TARGET_FRAMETIME_US_RVA, orig_us, 4);
+                logmsg("WARN", "could not trigger framelock recalc; rolled back g_TargetFrameTimeUs");
+            }
+        } else {
+            logmsg("WARN", "could not update live g_TargetFrameTimeUs (non-fatal)");
+        }
     }
 }
 
@@ -444,11 +478,22 @@ static int apply_site_group(uint32_t pid, uint64_t base,
         if (alr[i])
             continue;
         if (apply_site(pid, base, &sites[i], &dummy)) {
+            int rb_fail = 0;
             logmsg("WARN", "%s write failed (%s); rolling back group", group_name, sites[i].name);
-            for (j = 0; j < i; j++) {
-                if (!alr[j])
-                    proc_write(pid, base + sites[j].rva, orig[j], sites[j].len);
+            for (j = 0; j <= i; j++) {
+                uint8_t rb_cur[24];
+                if (alr[j])
+                    continue;
+                if (proc_write(pid, base + sites[j].rva, orig[j], sites[j].len) ||
+                    proc_read(pid, base + sites[j].rva, rb_cur, sites[j].len) ||
+                    memcmp(rb_cur, orig[j], sites[j].len) != 0) {
+                    logmsg("ERROR", "%s rollback failed for %s at 0x%llx",
+                           group_name, sites[j].name, (unsigned long long)(base + sites[j].rva));
+                    rb_fail = 1;
+                }
             }
+            if (!rb_fail)
+                logmsg("INFO", "%s rollback verified (%u site(s) restored)", group_name, i + 1u);
             return 0;
         }
     }
@@ -546,12 +591,17 @@ static void compute_resolution(void) {
             uint32_t w2, h2;
             if (h < 64)
                 continue;
-            s = ((float)h + 0.25f) / (float)oh;
+            s = ((float)h + 0.125f) / (float)oh;
             fw = (float)ow * s; /* same single-precision math as the game */
             fh = (float)oh * s;
             w2 = (uint32_t)fw;
             h2 = (uint32_t)fh;
             if ((w2 & 3u) || h2 != (uint32_t)h)
+                continue;
+            /* When output_res=1080 is used on a 4K display, GTA VI may still scale from
+             * 3840x2160 internally — require mod-4 at 4K too to prevent RT fireflies. */
+            if (g_cfg.output_res == 1080 &&
+                (((uint32_t)(3840.0f * s) & 3u) || ((uint32_t)(2160.0f * s) & 3u)))
                 continue;
             g_scale = s;
             g_res_w = w2;
@@ -559,10 +609,12 @@ static void compute_resolution(void) {
             break;
         }
         if (!g_scale) {
-            logmsg("WARN", "no mod-4 resolution near res_pct=%u; using plain scale", g_cfg.res_pct);
-            g_scale = (float)g_cfg.res_pct / 100.0f;
-            g_res_w = (uint32_t)((float)ow * g_scale);
-            g_res_h = (uint32_t)((float)oh * g_scale);
+            uint32_t fb_h = (uint32_t)((oh * g_cfg.res_pct / 100u) & ~3u);
+            if (fb_h < 64u) fb_h = 64u;
+            logmsg("WARN", "no exact mod-4 resolution near res_pct=%u; using aligned fallback", g_cfg.res_pct);
+            g_scale = ((float)fb_h + 0.125f) / (float)oh;
+            g_res_w = ((uint32_t)((float)ow * g_scale)) & ~3u;
+            g_res_h = fb_h;
             g_heap_pages = 0;
             return;
         }
@@ -1042,7 +1094,7 @@ static int detect_ps5_pro(void) {
 static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_open,
                                int *frozen, struct patch_bundle *b) {
     uint64_t base = 0;
-    int already1 = 0, already2 = 0, already_ts = 0, already_ts2 = 0;
+    int fps_alr = 0, already_ts = 0, already_ts2 = 0;
     int taa2u_applied = 0, taa2u_alr = 0;
     int hz_alr = 0, force120_hooked = 0, force120_alr = 0, hz_active = 0;
     int out_alr = 0, rt_half_alr = 0;
@@ -1070,25 +1122,28 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     logmsg("OK", "GTAVI verified: %s pid %u base 0x%llx", titleid, pid,
            (unsigned long long)base);
 
-    if (g_heap_pages && !apply_highres_heap(pid, base, g_heap_pages, g_cfg.fg)) {
-        /* Heap could not be enlarged: fall back to the largest mod-4 size below stock,
-         * preserving any AOB-relocated FPS RVAs discovered during verify_gtavi_process(). */
-        uint32_t fps_rva0 = b->fps[0].rva;
-        uint32_t fps_rva1 = b->fps[1].rva;
-        g_cfg.res_pct = 66u;
-        g_cfg.pro_highres = 0u;
-        build_patches(b);
-        b->fps[0].rva = fps_rva0;
-        b->fps[1].rva = fps_rva1;
-        notify("high-res heap not applied; using %ux%u. Start GTAVI after this payload.",
-               g_res_w, g_res_h);
-    } else if (g_cfg.base_highres) {
-        if (g_heap_pages) {
-            logmsg("WARN", "base_highres ignored because pro_highres heap expansion is active");
-        } else if (!apply_base_highres_heap(pid, base, g_cfg.base_highres, g_cfg.res_pct, g_cfg.fg)) {
-            logmsg("WARN", "base_highres heap expansion not applied; continuing with stock heap");
+    int fg_pool_reserved = 0;
+    if (g_heap_pages) {
+        if (apply_highres_heap(pid, base, g_heap_pages, g_cfg.fg)) {
+            fg_pool_reserved = 1;
+        } else {
+            /* Heap could not be enlarged: fall back to the largest mod-4 size below stock,
+             * preserving any AOB-relocated FPS RVAs discovered during verify_gtavi_process(). */
+            uint32_t fps_rva0 = b->fps[0].rva;
+            uint32_t fps_rva1 = b->fps[1].rva;
+            g_cfg.res_pct = 66u;
+            g_cfg.pro_highres = 0u;
+            build_patches(b);
+            b->fps[0].rva = fps_rva0;
+            b->fps[1].rva = fps_rva1;
+            notify("high-res heap not applied; using %ux%u. Start GTAVI after this payload.",
+                   g_res_w, g_res_h);
         }
-    } else if (g_cfg.fg) {
+    } else if (g_cfg.base_highres) {
+        if (!apply_base_highres_heap(pid, base, g_cfg.base_highres, g_cfg.res_pct, g_cfg.fg))
+            logmsg("WARN", "base_highres heap expansion not applied; continuing with stock heap");
+    }
+    if (g_cfg.fg && !fg_pool_reserved) {
         if (verify_main_pool(pid, base, "fg_rt")) {
             if (write_main_pool(pid, base, POOL_STOCK - 0x04000000ull, "fg_rt"))
                 logmsg("OK", "fg_rt: reserved 64 MB from main pool (%llu -> %llu MB)",
@@ -1154,8 +1209,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     if (!g_cfg.motion_blur)
         apply_site_group(pid, base, b->motion_blur, 2, "motion_blur", &mb_alr);
 
-    if (apply_site(pid, base, &b->fps[0], &already1) ||
-        apply_site(pid, base, &b->fps[1], &already2)) {
+    if (!apply_site_group(pid, base, b->fps, 2, "fps_unlock", &fps_alr)) {
         notify("write failed. Restart GTAVI and check %s", LOG_PATH);
         return EXIT_WRITE_FAIL;
     }
@@ -1232,7 +1286,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     vt_bridge_set_compat(hz_active, (g_cfg.fg && !(fg_probe_hooked || fg_probe_alr)) ? 1 : 0, titleid);
     vt_bridge_set_drs_bounds(g_cfg.res_pct, g_cfg.output_res);
 #endif
-    if (already1 && already2 && (!g_cfg.res_pct || taa2u_alr) &&
+    if (fps_alr && (!g_cfg.res_pct || taa2u_alr) &&
         (!hz_active || (hz_alr && force120_alr)) && (!g_cfg.output_res || out_alr) &&
         (!g_cfg.pro_rt_half || rt_half_alr) && (!g_cfg.close_fix || close_alr) && (!g_cfg.weather_fix || weather_alr) &&
         (!g_cfg.pro_taa2u || pro_taa2u_alr) && (!g_cfg.low_shadows || low_shad_alr) &&

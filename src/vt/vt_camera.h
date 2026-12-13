@@ -27,7 +27,7 @@ struct vt_camera_cfg {
 
 extern const uint8_t VT_CAM_FOV_ORIG[8];
 extern const uint8_t VT_CAM_FOV_PATCH[8];
-extern const uint8_t VT_CAM_FOV_CAVE[43];
+extern const uint8_t VT_CAM_FOV_CAVE[45];
 extern const uint8_t VT_CAM_ASP_ORIG[8];
 extern const uint8_t VT_CAM_ASP_PATCH[8];
 extern const uint8_t VT_CAM_ASP_CAVE[28];

@@ -22,7 +22,7 @@ VT_SRCS := vt/vt_bridge.c vt/vt_config.c vt/vt_web.c vt/vt_timecycle.c vt/vt_cam
 VT_LIBS := -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService -lSceVideoOut -lSceRegMgr
 FG_CFLAGS := -Oz -fPIE -ffreestanding -fno-stack-protector -fomit-frame-pointer \
              -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-plt -fno-jump-tables \
-             -fmerge-all-constants -falign-functions=1 -Wall -Wextra -Werror -I. -Ifg
+             -fmerge-all-constants -falign-functions=1 -fvisibility=hidden -mno-sse -Wall -Wextra -Werror -I. -Ifg
 GPU_AS := $(shell command -v clang-18 || command -v clang)
 GPU_OBJCOPY := $(shell command -v llvm-objcopy-18 || command -v llvm-objcopy || echo $(OBJCOPY))
 

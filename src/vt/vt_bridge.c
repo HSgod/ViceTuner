@@ -38,8 +38,9 @@ static unsigned long       g_last_shortcut_ms = 0;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
 
-/* DualSense L1 (0x0400) + R1 (0x0800) + D-Pad directions */
+/* DualSense L1 (0x0400) + R1 (0x0800) + D-Pad directions; require L2 (0x0100) & R2 (0x0200) released */
 #define VT_PAD_L1_R1_MASK      0x00000c00u
+#define VT_PAD_SHOULDER_MASK   0x00000f00u
 #define VT_PAD_DPAD_UP         0x00000010u
 #define VT_PAD_DPAD_RIGHT      0x00000020u
 #define VT_PAD_DPAD_DOWN       0x00000040u
@@ -60,12 +61,15 @@ static void push_shm_to_game(struct vt_state *st) {
                    sizeof(st->shm) - 8u);
 }
 
+static void sync_camera_hooks(struct vt_state *st);
+
 static void push_camera_to_game(struct vt_state *st) {
     if (!st->game_attached || !g_io.write_mem) return;
     g_io.write_mem((uint32_t)st->game_pid,
                    st->game_base + VT_CAM_SHM_RVA,
                    (const uint8_t *)&st->cam_shm,
                    sizeof(st->cam_shm));
+    sync_camera_hooks(st);
 }
 
 static void apply_patch_group(uint32_t pid, uint64_t base,
@@ -132,46 +136,55 @@ static void install_timecycle_hook(struct vt_state *st) {
     if (g_io.log_fn) g_io.log_fn("OK", "vt: timecycle ReShade hook installed (0x%x)", VT_TC_CAVE_RVA);
 }
 
-static void install_camera_hooks(struct vt_state *st) {
+/* Lazy camera hooks (#95): leave eboot.bin 100% stock when FOV == 1.00x and Aspect == 16:9
+ * so planar mirror reflections (and VI-Patch FOV/UW) are completely untouched at stock settings. */
+static void sync_camera_hooks(struct vt_state *st) {
     uint8_t cur[8];
     uint32_t pid = (uint32_t)st->game_pid;
     uint64_t base = st->game_base;
-    int fov_ok = 0, asp_ok = 0;
+    int want_fov = (st->cam_shm.fov_scale != 0.0f);
+    int want_asp = (st->cam_shm.aspect_scale != 0.0f);
+    int fov_inst = 0, asp_inst = 0;
     if (!g_io.read_mem || !g_io.write_mem) return;
-    push_camera_to_game(st);
     if (!g_io.read_mem(pid, base + VT_CAM_FOV_RVA, cur, 8)) {
-        if (memcmp(cur, VT_CAM_FOV_PATCH, 8) == 0) {
-            fov_ok = 1;
-        } else if (memcmp(cur, VT_CAM_FOV_ORIG, 8) == 0) {
-            if (vt_cave_clean_or_ours(pid, base + VT_CAM_FOV_CAVE_RVA, VT_CAM_FOV_CAVE, sizeof(VT_CAM_FOV_CAVE))) {
-                g_io.write_mem(pid, base + VT_CAM_FOV_CAVE_RVA, VT_CAM_FOV_CAVE, sizeof(VT_CAM_FOV_CAVE));
-                g_io.write_mem(pid, base + VT_CAM_FOV_RVA, VT_CAM_FOV_PATCH, 8);
-                fov_ok = 1;
-            } else if (g_io.log_fn) {
-                g_io.log_fn("WARN", "vt: camera FOV cave 0x%x busy, skipping", VT_CAM_FOV_CAVE_RVA);
+        if (want_fov) {
+            if (memcmp(cur, VT_CAM_FOV_ORIG, 8) == 0) {
+                if (vt_cave_clean_or_ours(pid, base + VT_CAM_FOV_CAVE_RVA, VT_CAM_FOV_CAVE, sizeof(VT_CAM_FOV_CAVE))) {
+                    g_io.write_mem(pid, base + VT_CAM_FOV_CAVE_RVA, VT_CAM_FOV_CAVE, sizeof(VT_CAM_FOV_CAVE));
+                    g_io.write_mem(pid, base + VT_CAM_FOV_RVA, VT_CAM_FOV_PATCH, 8);
+                    fov_inst = 1;
+                } else if (g_io.log_fn) {
+                    g_io.log_fn("WARN", "vt: camera FOV cave 0x%x busy, skipping", VT_CAM_FOV_CAVE_RVA);
+                }
+            } else if (memcmp(cur, VT_CAM_FOV_PATCH, 8) != 0 && g_io.log_fn) {
+                g_io.log_fn("WARN", "vt: camera FOV site 0x%x bytes mismatch (another patch active), skipping", VT_CAM_FOV_RVA);
             }
-        } else if (g_io.log_fn) {
-            g_io.log_fn("WARN", "vt: camera FOV site 0x%x bytes mismatch (another patch active), skipping", VT_CAM_FOV_RVA);
+        } else if (memcmp(cur, VT_CAM_FOV_PATCH, 8) == 0) {
+            g_io.write_mem(pid, base + VT_CAM_FOV_RVA, VT_CAM_FOV_ORIG, 8);
+            if (g_io.log_fn) g_io.log_fn("INFO", "vt: camera FOV hook restored to stock");
         }
     }
     if (!g_io.read_mem(pid, base + VT_CAM_ASP_RVA, cur, 8)) {
-        if (memcmp(cur, VT_CAM_ASP_PATCH, 8) == 0) {
-            asp_ok = 1;
-        } else if (memcmp(cur, VT_CAM_ASP_ORIG, 8) == 0) {
-            if (vt_cave_clean_or_ours(pid, base + VT_CAM_ASP_CAVE_RVA, VT_CAM_ASP_CAVE, sizeof(VT_CAM_ASP_CAVE))) {
-                g_io.write_mem(pid, base + VT_CAM_ASP_CAVE_RVA, VT_CAM_ASP_CAVE, sizeof(VT_CAM_ASP_CAVE));
-                g_io.write_mem(pid, base + VT_CAM_ASP_RVA, VT_CAM_ASP_PATCH, 8);
-                asp_ok = 1;
-            } else if (g_io.log_fn) {
-                g_io.log_fn("WARN", "vt: camera aspect cave 0x%x busy, skipping", VT_CAM_ASP_CAVE_RVA);
+        if (want_asp) {
+            if (memcmp(cur, VT_CAM_ASP_ORIG, 8) == 0) {
+                if (vt_cave_clean_or_ours(pid, base + VT_CAM_ASP_CAVE_RVA, VT_CAM_ASP_CAVE, sizeof(VT_CAM_ASP_CAVE))) {
+                    g_io.write_mem(pid, base + VT_CAM_ASP_CAVE_RVA, VT_CAM_ASP_CAVE, sizeof(VT_CAM_ASP_CAVE));
+                    g_io.write_mem(pid, base + VT_CAM_ASP_RVA, VT_CAM_ASP_PATCH, 8);
+                    asp_inst = 1;
+                } else if (g_io.log_fn) {
+                    g_io.log_fn("WARN", "vt: camera aspect cave 0x%x busy, skipping", VT_CAM_ASP_CAVE_RVA);
+                }
+            } else if (memcmp(cur, VT_CAM_ASP_PATCH, 8) != 0 && g_io.log_fn) {
+                g_io.log_fn("WARN", "vt: camera aspect site 0x%x bytes mismatch (another patch active), skipping", VT_CAM_ASP_RVA);
             }
-        } else if (g_io.log_fn) {
-            g_io.log_fn("WARN", "vt: camera aspect site 0x%x bytes mismatch (another patch active), skipping", VT_CAM_ASP_RVA);
+        } else if (memcmp(cur, VT_CAM_ASP_PATCH, 8) == 0) {
+            g_io.write_mem(pid, base + VT_CAM_ASP_RVA, VT_CAM_ASP_ORIG, 8);
+            if (g_io.log_fn) g_io.log_fn("INFO", "vt: camera aspect hook restored to stock");
         }
     }
-    if (g_io.log_fn && (fov_ok || asp_ok)) {
+    if (g_io.log_fn && (fov_inst || asp_inst)) {
         g_io.log_fn("OK", "vt: camera hooks installed (%s%s%s)",
-                    fov_ok ? "FOV" : "", (fov_ok && asp_ok) ? "/" : "", asp_ok ? "Aspect" : "");
+                    fov_inst ? "FOV" : "", (fov_inst && asp_inst) ? "/" : "", asp_inst ? "Aspect" : "");
     }
 }
 
@@ -225,7 +238,7 @@ static void push_drs_scale_to_game(struct vt_state *st, uint32_t pct) {
     uint32_t rw = ((out_w * pct + 50u) / 100u + 16u) & ~31u;
     if (rw < 640u) rw = 640u;
     if (rw > out_w) rw = out_w;
-    float scale = ((float)rw + 0.45f) / (float)out_w;
+    float scale = ((float)rw + 0.125f) / (float)out_w;
     st->drs_pct = pct;
     g_io.write_mem((uint32_t)st->game_pid, st->game_base + G_DRS_SCALE_RVA,
                    (const uint8_t *)&scale, sizeof(scale));
@@ -347,7 +360,7 @@ void vt_bridge_attach(uint32_t pid, uint64_t base) {
     g_last_shortcut_ms    = 0;
     g_last_fps_ms      = now_ms();
     install_timecycle_hook(&g_st);
-    install_camera_hooks(&g_st);
+    push_camera_to_game(&g_st);
     push_fg_ctrl_to_game(&g_st);
     if (g_st.lod_lock || g_st.sky_fix || g_st.quality_lock)
         apply_antidowngrade_to_game(&g_st);
@@ -430,11 +443,11 @@ void vt_bridge_poll(int timeout_ms) {
      *   Down       : toggle 30 FPS Minigame Mode (when fps > 30)
      *   Left/Right : cycle the 16 ReShade presets live
      *   Up         : toggle FrameGen Smooth <-> Low-Latency live */
-    if (g_io.write_mem) {
+    if (g_io.write_mem && g_st.cfg.shortcuts) {
         uint32_t btns = 0u;
         if (g_io.read_mem((uint32_t)g_st.game_pid, g_st.game_base + VT_PAD_BTN_RVA,
                           (uint8_t *)&btns, sizeof(btns)) == 0) {
-            uint32_t dpad = ((btns & VT_PAD_L1_R1_MASK) == VT_PAD_L1_R1_MASK)
+            uint32_t dpad = ((btns & VT_PAD_SHOULDER_MASK) == VT_PAD_L1_R1_MASK)
                             ? (btns & VT_PAD_DPAD_MASK) : 0u;
             uint32_t edge = dpad & ~g_pad_combo_held;
             if (edge != 0u) {
@@ -490,7 +503,8 @@ void vt_bridge_poll(int timeout_ms) {
                     g_last_shortcut_ms = now;
                     if (g_st.fg_reg_state != 0u && g_st.cfg.fg != 0u) {
                         static const char *const mnames[3] = { "Low-Latency 2x", "Smooth 2x", "Smooth 3x" };
-                        g_st.cfg.fg_mode = (g_st.cfg.fg_mode + 1u) % 3u;
+                        uint32_t max_modes = g_st.hz120_active ? 3u : 2u;
+                        g_st.cfg.fg_mode = (g_st.cfg.fg_mode + 1u) % max_modes;
                         if (!g_pause_120_active)
                             push_fg_ctrl_to_game(&g_st);
                         g_cfg_save_dirty  = 1;
@@ -537,7 +551,7 @@ void vt_bridge_poll(int timeout_ms) {
                               (uint8_t *)&exec_now, sizeof(exec_now)) == 0) {
                 if (g_last_exec_cnt > 0u && exec_now >= g_last_exec_cnt && exec_now > 60u) {
                     uint32_t exec_dt = exec_now - g_last_exec_cnt;
-                    if (!g_pause_120_active && exec_dt <= 2u) {
+                    if (!g_pause_120_active && exec_dt <= 2u && g_st.live_fps >= 15.0f) {
                         uint32_t ft120 = 8333u;
                         uint8_t auto_lock = 0xffu;
                         g_pause_120_active = 1;
@@ -572,7 +586,7 @@ void vt_bridge_poll(int timeout_ms) {
                             uint64_t fg_buf_va = 0ull;
                             uint64_t buf_va_addr = g_st.game_base + FG_RT_CTX_RVA + offsetof(struct fg_rt_ctx, fg_buf_va);
                             if (g_io.read_mem((uint32_t)g_st.game_pid, buf_va_addr,
-                                            (uint8_t *)&fg_buf_va, sizeof(fg_buf_va)) && fg_buf_va != 0ull) {
+                                            (uint8_t *)&fg_buf_va, sizeof(fg_buf_va)) == 0 && fg_buf_va != 0ull) {
                                 uint32_t zero32 = 0u;
                                 uint32_t unk_wait = FG_SCHED_WAIT_UNKNOWN;
                                 uint64_t sched_va = fg_buf_va + FG_SCRATCH_OFF + FG_SCHED_OFF;

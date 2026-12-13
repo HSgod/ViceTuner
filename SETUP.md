@@ -51,16 +51,17 @@ no_lens_dist=0
 | **`fps`** | `30` / `40` / `60` | `60` | Target framerate cap (`[LIVE]` in Web UI). On a **60 Hz** TV: `30` locks to 30 FPS (or `30 -> 60` with `fg=1`), `60` unlocks up to 60 FPS. On a **120 Hz** TV (`refresh_hz=auto`/`120`), `40` locks to an even 40.00 FPS (`120 / 3`). |
 | **`res_pct`** | `0`, or `25`–`100` | `50` | Internal rendering resolution (% of output). `50` = 1080p at 4K output (default), `0` = game stock. |
 | **`refresh_hz`** | `auto` / `60` / `120` | `auto` | Built-in HDMI 120 Hz negotiation (no `ps-patch-system` needed). **`auto`** and **`120`** enable 120 Hz when supported and fall back to 60 Hz on 60 Hz TVs (load payload **before** launching GTAVI); **`60`** keeps stock 60 Hz. |
-| **`output_res`** | `0` / `1440` / `1080` | `0` | *(Experimental)* Changes output resolution (`0` = 4K, `1440` = 1440p, `1080` = 1080p) instead of upscaling to 4K. |
+| **`output_res`** | `0` / `1440` / `1080` | `0` | *(Experimental)* Changes output resolution (`0` = 4K, `1440` = 1440p, `1080` = 1080p) instead of upscaling to 4K. Keep PS5 System HDR and in-game HDR matched (or PS5 HDR set to *On When Supported*) when using `1080` on a 4K TV to avoid a 1/4-screen viewport crop. |
 | **`motion_blur`** | `0` / `1` | `1` | `[LIVE]` `1` = stock; `0` = disables motion blur for sharper motion (recommended with `fg=1` or `res_pct=50`). |
 | **`fg`** | `0` / `1` | `0` | `1` = native PS5 GPU **Frame Generation** (64 MB RAM, auto HDR & SDR) for `30 -> 60`, `40 -> 80`, or `40 -> 120 FPS`. **Must be enabled (`fg=1`) before launching GTAVI** so ViceTuner can reserve 64 MB from the Main Pool and register the 3rd and 4th swapchain buffers (`buf[2]` & `buf[3]`) at boot; once launched with `fg=1`, pausing/resuming FG and switching modes apply live in Web UI (**Performance -> Frame Generation**). |
-| **`fg_mode`** | `0` / `1` / `2` | `1` | `[LIVE]` Frame Generation mode: `1` = **Smooth 2x** *(default, bidirectional `N-1 <-> N`, cleanest for `30 -> 60` & `40 -> 80 FPS`)*; `0` = **Low-Latency 2x** *(forward `N+0.5` + DualSense ATW, 0 ms holdback)*; `2` = **Smooth 3x** *(experimental `40 -> 120 FPS` on 120 Hz, falls back to 2x on 60 Hz)*. |
+| **`fg_mode`** | `0` / `1` / `2` | `1` | `[LIVE]` Frame Generation mode: `1` = **Smooth 2x** *(default, bidirectional `N-1 <-> N`, cleanest for `30 -> 60` & `40 -> 80 FPS`)*; `0` = **Low-Latency 2x** *(forward `N+0.5` + DualSense ATW, 0 ms holdback)*; `2` = **Smooth 3x** *(experimental `40 -> 120 FPS` on 120 Hz, auto-falls back to 2x on 60 Hz or when base frame times exceed `29 ms`)*. |
 | **`fg_sharpness`** | `0`–`100` | `0` | `[LIVE]` Requires active `fg=1`. Native PS5 Oberon (`gfx1013`) **RCAS Contrast Adaptive Sharpening** on generated frames (`0` = OFF, `35`–`50` recommended to counter bilinear softness at `res_pct=50`). |
 | **`fg_depth_fx`** | `0` / `1` / `2` | `0` | `[LIVE]` Requires active `fg=1`. Depth-Based PS5 GPU Effects using GTA VI's live `R32_FLOAT` reversed-Z depth buffer: `0` = OFF, `1` = **Foreground-Only RCAS** *(requires `fg_sharpness > 0`; sharpens character/vehicles without distant sky/foliage shimmer)*, `2` = **Depth DoF** *(cinematic photo-mode background bokeh)*. |
 | **`fg_dof_focus`** | `0`–`100` | `50` | `[LIVE]` Reversed-Z focal plane distance for `fg_depth_fx=2` (`20` = Very Near close-up, `50` = Balanced, `80` = Far). |
 | **`reflex`** | `0` / `1` | `0` | `[LIVE]` Requires active `fg=1`. **PS5 Reflex / Anti-Lag**: caps the CPU render queue to 1 frame via GTA VI's GPU EOP fence (`-15` to `-25 ms` input lag with zero GPU bubble; most effective when GPU-bound ~99%, e.g. Low-Latency 2x). |
 | **`atw`** | `0` / `1` | `1` | `[LIVE]` DualSense right-stick Depth-Aware Asynchronous Timewarp (ATW) on generated frames (`-8` to `12.5 ms` camera turn latency). |
 | **`lfc`** | `0` / `1` | `0` | `[LIVE]` **VRR LFC** for 120 Hz VRR displays (`refresh_hz=auto` / `120`): repeats real frames via flip rate so VRR stays smooth down to ~22 FPS (zero artifacts, no GPU cost or extra RAM). Automatically guarded by live PS5 HDMI VRR detection (`libSceRegMgr`) and inactive while FrameGen (`fg=1`) is running. (`fg=2` from a v2.0.0 config is read as `lfc=1`.) |
+| **`shortcuts`** | `0` / `1` | `1` | `[LIVE]` Enables or disables DualSense `L1 + R1 + D-Pad` in-game shortcuts (`0` = OFF, recommended when entering phone cheat codes). |
 
 ### `res_pct` Reference Values (4K Output)
 
@@ -117,10 +118,10 @@ All options below default to **`0`** and require loading the payload **before** 
 | **`no_lens_dist`** | `0` / `1` | `0` | `[LIVE]` ReShade PostFX: disables subtle fish-eye edge lens distortion (great with high Camera FOV). |
 | **`web_port`** | `1024`–`65535` | `6160` | TCP port for the built-in ViceTuner Web UI (`http://<PS5-IP>:<web_port>`). |
 
-> **DualSense In-Game Shortcuts (`L1 + R1 + D-Pad`):** Works across FrameGen, VRR LFC, and native modes (60 Hz & 120 Hz) without opening the Web UI:
+> **DualSense In-Game Shortcuts (`L1 + R1 + D-Pad`, `L2`/`R2` released):** Works across FrameGen, VRR LFC, and native modes (60 Hz & 120 Hz) without opening the Web UI (can be disabled live via **DualSense Shortcuts** / `shortcuts=0` when entering phone cheat codes):
 > * **`L1 + R1 + D-Pad Down`:** Toggle **Minigame Mode (30 FPS)** on/off.
 > * **`L1 + R1 + D-Pad Left / Right`:** Cycle all **16 ReShade presets** live.
-> * **`L1 + R1 + D-Pad Up`:** Cycle **FrameGen Mode** (`Low-Latency 2x -> Smooth 2x -> Smooth 3x`) live.
+> * **`L1 + R1 + D-Pad Up`:** Cycle **FrameGen Mode** (`Low-Latency 2x -> Smooth 2x -> Smooth 3x` on 120 Hz, or `Low-Latency 2x <-> Smooth 2x` on 60 Hz) live.
 
 ### Anti-Downgrade field notes (PS5 Pro, 13.60)
 
