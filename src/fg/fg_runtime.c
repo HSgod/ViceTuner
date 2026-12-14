@@ -165,7 +165,17 @@ static void pace_game_frame(const struct fg_rt_syms *s, struct fg_rt_ctx *c, uin
     *now_io = sleep_until((fn_proc_time_us_t)(uintptr_t)s->fn_proc_time_us,
                           (fn_usleep_t)(uintptr_t)s->fn_usleep, next_us);
 }
-static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx *c,
+static __attribute__((noinline)) int wait_fence(const volatile uint32_t *fence, uint32_t seq,
+                                                uint32_t max_spins, fn_usleep_t do_usleep,
+                                                struct fg_rt_ctx *c) {
+    uint32_t spins = 0u;
+    while ((int32_t)(*fence - seq) < 0 && spins++ < max_spins)
+        do_usleep(100u);
+    if (c)
+        __atomic_store_n(&c->gpu_done_seq, *fence, __ATOMIC_RELAXED);
+    return (int32_t)(*fence - seq) >= 0;
+}
+static __attribute__((noinline)) uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx *c,
                                     struct fg_pace_ctl *sched, uint32_t curr_idx,
                                     uint32_t bidi_mode);
 static void *fg_pace_thread(void *arg) {
@@ -200,13 +210,8 @@ static void *fg_pace_thread(void *arg) {
                 do_usleep(50u);
             if (__atomic_load_n(&slot->ready, __ATOMIC_ACQUIRE) &&
                 valid_va(slot->eop_va) && slot->eop_val != 0u) {
-                const volatile uint32_t *ep = (const volatile uint32_t *)(uintptr_t)slot->eop_va;
-                uint32_t ev = slot->eop_val;
-                spins = 0u;
-                while ((int32_t)(*ep - ev) < 0 && spins++ < 250u)
-                    do_usleep(100u);
-                if ((int32_t)(*ep - ev) >= 0)
-                    gpu_ready = 1;
+                gpu_ready = wait_fence((const volatile uint32_t *)(uintptr_t)slot->eop_va,
+                                       slot->eop_val, 250u, do_usleep, 0);
             }
             uint32_t cidx = slot->buf & 1u;
             int32_t fmode = (int32_t)slot->mode;
@@ -226,11 +231,7 @@ static void *fg_pace_thread(void *arg) {
             uint64_t t_mid = get_time();
             int mid_ok = 0;
             if (seq != 0u) {
-                spins = 0u;
-                while (*fence < seq && spins++ < 120u)
-                    do_usleep(100u);
-                __atomic_store_n(&c->gpu_done_seq, *fence, __ATOMIC_RELAXED);
-                if (*fence >= seq) {
+                if (wait_fence(fence, seq, 120u, do_usleep, c)) {
                     int32_t rc_fg = sub_flip(vo_h, FG_BUF_IDX_A, fmode, fg_arg);
                     c->test_flip_rc = rc_fg;
                     if (rc_fg == 0) {
@@ -255,14 +256,11 @@ static void *fg_pace_thread(void *arg) {
             uint64_t t_real = 0ull;
             if (is_3x && mid_ok && avg_us <= 29000u) {
                 uint32_t third_us = f_us / 3u;
-                uint64_t t_two = t_mid + (uint64_t)third_us;
+                uint32_t lead3 = (third_us > 2000u) ? (third_us - 2000u) : third_us;
+                uint64_t t_two = t_mid + (uint64_t)lead3;
                 uint32_t seq2 = dispatch_fg_compute(s, c, sched, cidx, 3u);
                 if (seq2 != 0u) {
-                    spins = 0u;
-                    while (*fence < seq2 && spins++ < 120u)
-                        do_usleep(100u);
-                    __atomic_store_n(&c->gpu_done_seq, *fence, __ATOMIC_RELAXED);
-                    if (*fence >= seq2) {
+                    if (wait_fence(fence, seq2, 120u, do_usleep, c)) {
                         sleep_until(get_time, do_usleep, t_two);
                         if (sub_flip(vo_h, FG_BUF_IDX_B, fmode, fg_arg) == 0) {
                             c->fg_flip_cnt++;
@@ -275,8 +273,8 @@ static void *fg_pace_thread(void *arg) {
                         c->fg_skip_cnt++;
                     }
                 }
-                t_real = t_mid + (uint64_t)(third_us * 2u);
-            } else if (mid_ok && !is_60hz) {
+                t_real = t_mid + (uint64_t)(third_us + lead3);
+            } else if (mid_ok) {
                 uint32_t half_dt = f_us >> 1;
                 t_real = t_mid + (uint64_t)((half_dt > 1500u) ? (half_dt - 1500u) : half_dt);
             }
@@ -290,12 +288,15 @@ static void *fg_pace_thread(void *arg) {
                 }
             }
             {
-                uint32_t tries = 0u;
-                int32_t rcn = sub_flip(vo_h, (int32_t)cidx, fmode, farg);
-                while (rcn != 0 && tries++ < 400u) {
-                    do_usleep(250u);
-                    rcn = sub_flip(vo_h, (int32_t)cidx, fmode, farg);
+                int32_t real_idx = (int32_t)cidx;
+                if (!is_3x && mid_ok && (__atomic_load_n(&ctrl->pp_flags, __ATOMIC_RELAXED) & 0x3ffu) != 0u) {
+                    uint32_t seq_r = dispatch_fg_compute(s, c, sched, cidx, 4u);
+                    if (seq_r != 0u && wait_fence(fence, seq_r, 40u, do_usleep, 0))
+                        real_idx = FG_BUF_IDX_B;
                 }
+                uint32_t tries = 0u;
+                while (sub_flip(vo_h, real_idx, fmode, farg) != 0 && tries++ < 400u)
+                    do_usleep(250u);
             }
             __atomic_store_n(&sched->held_head, qh + 1u, __ATOMIC_RELEASE);
             last_rf = __atomic_load_n(&sched->real_flips, __ATOMIC_ACQUIRE);
@@ -430,7 +431,7 @@ static void start_fg_pace_thread(const struct fg_rt_syms *s, struct fg_rt_ctx *c
         ((fn_set_flip_rate_t)(uintptr_t)s->fn_set_flip_rate)(c->vo_handle, hold_rate);
     }
 }
-static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx *c,
+static __attribute__((noinline)) uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx *c,
                                     struct fg_pace_ctl *sched, uint32_t curr_idx,
                                     uint32_t bidi_mode) {
     uint64_t scratch_va;
@@ -451,19 +452,14 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
     fence = (volatile uint32_t *)(uintptr_t)(scratch_va + FG_FENCE_OFF);
     seq = __atomic_load_n(&c->pending_seq, __ATOMIC_RELAXED) + 1u;
     /* 2-slot ring buffer guard: ensure previous use of slot (seq - 2) finished on GPU */
-    if (seq > 2u && *fence < seq - 2u) {
-        uint32_t spins = 0u;
-        while (*fence < seq - 2u && spins++ < 40u)
-            ((fn_usleep_t)(uintptr_t)s->fn_usleep)(250u);
-        if (*fence < seq - 2u) {
-            __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
-            return 0u;
-        }
+    if (seq > 2u && !wait_fence(fence, seq - 2u, 40u, (fn_usleep_t)(uintptr_t)s->fn_usleep, 0)) {
+        __atomic_fetch_add(&c->fg_skip_cnt, 1u, __ATOMIC_RELAXED);
+        return 0u;
     }
     /* 2-slot ring buffer at +0x1000 / +0x2000 (4 KB per slot) */
     cb_va = scratch_va + ((seq & 1u) ? FG_CB1_OFF : FG_CB0_OFF);
     cb = (uint32_t *)(uintptr_t)cb_va;
-    dst = (bidi_mode == 3u) ? (c->fg_buf_va + FG_BUF3_OFF) : c->fg_buf_va;
+    dst = (bidi_mode >= 3u) ? (c->fg_buf_va + FG_BUF3_OFF) : c->fg_buf_va;
     n = 0u;
     if (c->swap_bufs[0] && c->swap_bufs[1]) {
         uint64_t sh_va = scratch_va + FG_SHADER_OFF; /* 256-byte aligned gfx1013 ISA */
@@ -546,6 +542,7 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
                 if (dw == vel_w && dh == vel_h)
                     dep_ok = 1u;
             }
+            const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
             if (sched && dep_ok && __atomic_load_n(&sched->pad_calls, __ATOMIC_RELAXED) > 0u) {
                 /* Auto-calibrate from previous slot's raw_mv at (1600, 1000) vs previous stick */
                 const volatile uint32_t *prev_dt = (const volatile uint32_t *)(uintptr_t)(
@@ -557,7 +554,6 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
                 fg_atw_update_calib(sched, sched->game_rx, sched->game_ry, mv_dx_q8, mv_dy_q8);
                 /* Read latest right-stick state pushed by libScePad hook (safe for both
                  * scePadReadState and scePadRead without an extra syscall). */
-                const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
                 int32_t live_rx = __atomic_load_n(&sched->pad_rx, __ATOMIC_RELAXED);
                 int32_t live_ry = __atomic_load_n(&sched->pad_ry, __ATOMIC_RELAXED);
                 if (ctrl->atw_disabled == 0u)
@@ -569,11 +565,11 @@ static uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, struct fg_rt_ctx
             dt[49] = dep_ok;
             dt[50] = bidi_mode ? 0u : atw_dy_bits;
             {
-    const volatile struct fg_rt_ctrl *ctrl = (const volatile struct fg_rt_ctrl *)(uintptr_t)(s->base + FG_RT_CTRL_RVA);
                 uint32_t pp = __atomic_load_n(&ctrl->pp_flags, __ATOMIC_RELAXED);
                 /* +0xcc: bits[1:0]=bidi_mode (0=LowLat, 1=Smooth2x, 2=Smooth3x t=1/3, 3=Smooth3x t=2/3),
-                 *        [15:8]=rcas_sharp (0..100), [17:16]=depth_fx, [31:24]=dof_focus */
+                 *        [15:8]=rcas_sharp (0..100), [17:16]=depth_fx, [18]=rcas_only_real, [31:24]=dof_focus */
                 dt[51] = (bidi_mode & 3u)
+                       | ((bidi_mode & 4u) << 16)
                        | ((pp & 0xffu) << 8)
                        | (((pp >> 8) & 0x3u) << 16)
                        | (((pp >> 16) & 0xffu) << 24);
@@ -946,12 +942,8 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
     /* PS5 Reflex / Anti-Lag: Frame N is now running on GPU (zero GPU bubble).
      * Wait briefly (12 ms cap) for Frame N-1 EOP fence so CPU never queues >1 frame ahead. */
     if (reflex_on && got_new_eop && sched->reflex_prev_val != 0u && s->fn_usleep) {
-        const volatile uint32_t *eop_p = (const volatile uint32_t *)(uintptr_t)sched->reflex_eop_va;
-        uint32_t target = sched->reflex_prev_val;
-        fn_usleep_t do_usleep = (fn_usleep_t)(uintptr_t)s->fn_usleep;
-        uint32_t spins = 0u;
-        while ((int32_t)(*eop_p - target) < 0 && spins++ < 120u)
-            do_usleep(100u);
+        wait_fence((const volatile uint32_t *)(uintptr_t)sched->reflex_eop_va,
+                   sched->reflex_prev_val, 120u, (fn_usleep_t)(uintptr_t)s->fn_usleep, 0);
     }
     return rc;
 }

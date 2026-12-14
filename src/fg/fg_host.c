@@ -205,7 +205,7 @@ static int find_private_prx_cave(uint32_t pid, uint64_t base,
             continue;
 
         {
-            size_t cand_off = (scan_sz - blob_sz) & ~(size_t)0x3fu;
+            size_t cand_off = (scan_sz - blob_sz) & ~(size_t)0x0fu;
             uint64_t cand_va = (end - scan_sz) + cand_off;
 
             if (cand_off >= scan_sz - clean_tail) {

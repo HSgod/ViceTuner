@@ -37,6 +37,9 @@ static int                 g_pad_shortcut_hooked = 0;
 static unsigned long       g_last_shortcut_ms = 0;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
+static int                 g_sky_fix_owned = 0;
+static int                 g_lod_lock_owned = 0;
+static int                 g_quality_lock_owned = 0;
 
 /* DualSense L1 (0x0400) + R1 (0x0800) + D-Pad directions; require L2 (0x0100) & R2 (0x0200) released */
 #define VT_PAD_L1_R1_MASK      0x00000c00u
@@ -92,9 +95,29 @@ static void apply_antidowngrade_to_game(struct vt_state *st) {
     if (!st->game_attached || !g_io.write_mem) return;
     uint32_t pid = (uint32_t)st->game_pid;
     uint64_t base = st->game_base;
-    apply_patch_group(pid, base, VT_SKY_FIX_SITES, VT_SKY_FIX_COUNT, (int)st->sky_fix);
-    apply_patch_group(pid, base, VT_LOD_LOCK_SITES, VT_LOD_LOCK_COUNT, (int)st->lod_lock);
-    apply_patch_group(pid, base, VT_QUALITY_LOCK_SITES, VT_QUALITY_LOCK_COUNT, (int)st->quality_lock);
+    /* Only restore stock bytes for groups ViceTuner itself enabled, so external
+     * ps-patch-system / VI-Patch patches (e.g. "No Dark Edges", #97) stay intact. */
+    if (st->sky_fix) {
+        apply_patch_group(pid, base, VT_SKY_FIX_SITES, VT_SKY_FIX_COUNT, 1);
+        g_sky_fix_owned = 1;
+    } else if (g_sky_fix_owned) {
+        apply_patch_group(pid, base, VT_SKY_FIX_SITES, VT_SKY_FIX_COUNT, 0);
+        g_sky_fix_owned = 0;
+    }
+    if (st->lod_lock) {
+        apply_patch_group(pid, base, VT_LOD_LOCK_SITES, VT_LOD_LOCK_COUNT, 1);
+        g_lod_lock_owned = 1;
+    } else if (g_lod_lock_owned) {
+        apply_patch_group(pid, base, VT_LOD_LOCK_SITES, VT_LOD_LOCK_COUNT, 0);
+        g_lod_lock_owned = 0;
+    }
+    if (st->quality_lock) {
+        apply_patch_group(pid, base, VT_QUALITY_LOCK_SITES, VT_QUALITY_LOCK_COUNT, 1);
+        g_quality_lock_owned = 1;
+    } else if (g_quality_lock_owned) {
+        apply_patch_group(pid, base, VT_QUALITY_LOCK_SITES, VT_QUALITY_LOCK_COUNT, 0);
+        g_quality_lock_owned = 0;
+    }
 }
 
 static int vt_cave_clean_or_ours(uint32_t pid, uint64_t addr,
@@ -235,7 +258,9 @@ static void push_drs_scale_to_game(struct vt_state *st, uint32_t pct) {
     if (pct < 45u) pct = 45u;
     uint32_t out_w = (st->drs_out_res == 1440u) ? 2560u : (st->drs_out_res == 1080u ? 1920u : 3840u);
     /* Align width to a multiple of 32 so 16:9 height (rw * 9 / 16) is always even */
-    uint32_t rw = ((out_w * pct + 50u) / 100u + 16u) & ~31u;
+    /* Round width to multiple of 64 so BOTH rw and rh = rw*9/16 are always mod-4
+     * (prevents RT reflection white/colored firefly dots when DRS steps down). */
+    uint32_t rw = ((out_w * pct + 50u) / 100u + 32u) & ~63u;
     if (rw < 640u) rw = 640u;
     if (rw > out_w) rw = out_w;
     float scale = ((float)rw + 0.125f) / (float)out_w;
@@ -353,6 +378,9 @@ void vt_bridge_attach(uint32_t pid, uint64_t base) {
     g_last_fc          = 0;
     g_last_exec_cnt    = 0;
     g_low_streak       = 0;
+    g_sky_fix_owned    = 0;
+    g_lod_lock_owned   = 0;
+    g_quality_lock_owned = 0;
     g_high_streak      = 0;
     g_minigame_30_active  = 0;
     g_pad_combo_held      = 0u;
@@ -385,6 +413,9 @@ void vt_bridge_detach(void) {
     g_last_fc          = 0;
     g_last_exec_cnt    = 0;
     g_low_streak       = 0;
+    g_sky_fix_owned    = 0;
+    g_lod_lock_owned   = 0;
+    g_quality_lock_owned = 0;
     g_high_streak      = 0;
     g_minigame_30_active  = 0;
     g_pad_combo_held      = 0u;
@@ -647,9 +678,11 @@ void vt_bridge_poll(int timeout_ms) {
             uint32_t floor_pct = (g_st.drs_max_pct > 60u) ? (g_st.drs_max_pct - 15u) : 45u;
             if (floor_pct < 45u) floor_pct = 45u;
             if (g_st.live_fps < target - 2.5f) {
+                int sharp_drop = (g_st.live_fps < target - 5.0f);
                 g_drs_high_streak = 0;
-                if (++g_drs_low_streak >= 2 && g_st.drs_pct > floor_pct) {
-                    uint32_t next_pct = (g_st.drs_pct >= floor_pct + 2u) ? (g_st.drs_pct - 2u) : floor_pct;
+                if ((sharp_drop || ++g_drs_low_streak >= 2) && g_st.drs_pct > floor_pct) {
+                    uint32_t step = sharp_drop ? 4u : 2u;
+                    uint32_t next_pct = (g_st.drs_pct >= floor_pct + step) ? (g_st.drs_pct - step) : floor_pct;
                     g_drs_low_streak = 0;
                     push_drs_scale_to_game(&g_st, next_pct);
                 }
