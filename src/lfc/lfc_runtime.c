@@ -199,6 +199,8 @@ int32_t lfc_hook_set_flip_rate(int32_t handle, int32_t rate) {
     struct lfc_rt_ctx *c = lfc_ctx();
     int32_t held = get_held_rate(c);
 
+    if (rate > 2)
+        rate = 1; /* PS5 sceVideoOutSetFlipRate rejects rate>=3 (120 Hz + 30 FPS crash) */
     set_game_rate(c, rate);
     if (held < 0 || is_off(c))
         return next_set_rate(c)(handle, rate);

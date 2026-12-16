@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VT_VERSION      "2.3.2"
+#define VT_VERSION      "2.4.0"
 #define VT_DATA_DIR     "/data/vicetuner"
 #define VT_CONFIG_PATH  "/data/vicetuner/config.txt"
 #define VT_LEGACY_PATH  "/data/gtavi-unlockfps/fps.txt"
@@ -68,6 +68,18 @@ struct vt_config {
     float    sl_shadow_dist;
     float    sl_lod_mult;
 };
+
+/* Declarative Feature Compatibility Layer bitmask flags */
+#define VT_COMPAT_FG_BASE_HIGHRES  (1u << 0) /* fg=1 + base_highres=1 on Base PS5 */
+#define VT_COMPAT_DEPTH_FX_NO_SHARP (1u << 1) /* fg_depth_fx=1 (FG RCAS) with fg_sharpness=0 */
+#define VT_COMPAT_DRS_EXCEEDS_FPS  (1u << 2) /* drs > fps (auto-clamped to <= fps) */
+#define VT_COMPAT_DRS_NO_RES       (1u << 3) /* drs > 0 with res_pct == 0 */
+#define VT_COMPAT_LFC_WITH_FG      (1u << 4) /* lfc=1 with fg=1 (LFC steps aside) */
+#define VT_COMPAT_LOD_LOCK_WARN    (1u << 5) /* lod_lock=1 advisory (driving rubberbanding) */
+#define VT_COMPAT_PRO_100_OOM      (1u << 6) /* pro_highres=1 + res_pct>90 (low main pool headroom) */
+
+uint32_t vt_check_compat(const struct vt_config *cfg, int is_pro,
+                         char *warn_buf, size_t warn_cap);
 
 void vt_config_defaults(struct vt_config *cfg);
 void vt_config_clamp(struct vt_config *cfg);

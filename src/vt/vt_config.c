@@ -379,3 +379,51 @@ int vt_config_to_json(const struct vt_config *cfg, char *buf, size_t cap) {
         cfg->lod_lock, cfg->sky_fix, cfg->quality_lock,
         cfg->no_vignette, cfg->no_grain, cfg->no_ca, cfg->no_lens_dist);
 }
+
+uint32_t vt_check_compat(const struct vt_config *cfg, int is_pro,
+                         char *warn_buf, size_t warn_cap) {
+    uint32_t flags = 0u;
+    size_t pos = 0u;
+    if (!cfg)
+        return 0u;
+    if (warn_buf && warn_cap > 0u)
+        warn_buf[0] = '\0';
+
+#define APPEND_WARN(msg) do { \
+    if (warn_buf && pos + 2u < warn_cap) { \
+        int _n = snprintf(warn_buf + pos, warn_cap - pos, "%s%s", pos ? "; " : "", (msg)); \
+        if (_n > 0) pos += ((size_t)_n < warn_cap - pos) ? (size_t)_n : (warn_cap - pos - 1u); \
+    } \
+} while (0)
+
+    if (!is_pro && cfg->fg && cfg->base_highres) {
+        flags |= VT_COMPAT_FG_BASE_HIGHRES;
+        APPEND_WARN("base_highres=1 skipped while fg=1 on Base PS5");
+    }
+    if (cfg->fg && cfg->fg_depth_fx == 1u && cfg->fg_sharpness == 0u) {
+        flags |= VT_COMPAT_DEPTH_FX_NO_SHARP;
+        APPEND_WARN("fg_depth_fx=1 (FG RCAS) requires fg_sharpness > 0");
+    }
+    if (cfg->drs > 0u && cfg->fps > 0u && cfg->drs > cfg->fps) {
+        flags |= VT_COMPAT_DRS_EXCEEDS_FPS;
+        APPEND_WARN("drs target clamped to <= fps");
+    }
+    if (cfg->drs > 0u && cfg->res_pct == 0u) {
+        flags |= VT_COMPAT_DRS_NO_RES;
+        APPEND_WARN("drs requires res_pct > 0");
+    }
+    if (cfg->lfc && cfg->fg) {
+        flags |= VT_COMPAT_LFC_WITH_FG;
+        APPEND_WARN("lfc steps aside while fg=1");
+    }
+    if (cfg->lod_lock) {
+        flags |= VT_COMPAT_LOD_LOCK_WARN;
+        APPEND_WARN("lod_lock=1 may cause driving rubberbanding");
+    }
+    if (cfg->pro_highres && cfg->res_pct > 90u && cfg->output_res == 0u) {
+        flags |= VT_COMPAT_PRO_100_OOM;
+        APPEND_WARN("res_pct>90 with pro_highres leaves minimal main pool (OOM risk; <=90% recommended)");
+    }
+#undef APPEND_WARN
+    return flags;
+}

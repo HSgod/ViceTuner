@@ -2,7 +2,15 @@
  * position-independent Frame Generation C runtime (fg_runtime.c). */
 #pragma once
 #include <stdint.h>
-#include "offsets.h"
+#if defined(__has_include)
+#  if __has_include("offsets.h")
+#    include "offsets.h"
+#  else
+#    include "../offsets.h"
+#  endif
+#else
+#  include "offsets.h"
+#endif
 
 /* Fixed entry-table offsets inside FG_RUNTIME_BLOB (8-byte aligned tail jumps): */
 #define FG_ENTRY_REG_BUFS2       0x00u
@@ -29,13 +37,14 @@
  *   +0x01fe0000..+0x01ffffff : 128 KB scratchpad (fence, T# descriptors, shader, CB ring) */
 #define FG_SCRATCH_OFF         0x01fe0000ull
 #define FG_BUF3_OFF            0x02000000ull   /* +32 MB: 4th swapchain buffer (buf[3]) */
-#define FG_FENCE_OFF           0x0100ull   /* GPU release_mem fence dword */
-#define FG_LAST_SKIPS_OFF      0x0104ull   /* 60 Hz VBlank phase-nudge counter */
 #define FG_VEL_TD_OFF          0x0180ull   /* 32-byte RG16F velocity T# descriptor */
 #define FG_DEP_TD_OFF          0x01a0ull   /* 32-byte R32F depth T# descriptor */
+#define FG_FENCE_OFF           0x01c0ull   /* GPU release_mem fence dword (64B-aligned, disp8 from sched) */
+#define FG_LAST_SKIPS_OFF      0x01c4ull   /* 60 Hz VBlank phase-nudge counter */
 #define FG_SCHED_OFF           0x0200ull   /* fg_pace_ctl hardware flip-timing state */
 #define FG_DESC0_OFF           0x0500ull   /* 256-byte descriptor table slot 0 */
 #define FG_DESC1_OFF           0x0600ull   /* 256-byte descriptor table slot 1 */
+#define FG_SLOT_TD_OFF         0x0700ull   /* 4x64 B per-held_q-slot vel_td+dep_td snapshots */
 #define FG_SHADER_OFF          0x0800ull   /* 256-byte aligned gfx1013 compute ISA (up to 6 KB) */
 #define FG_CB0_OFF             0x2000ull   /* 4 KB PM4 command buffer slot 0 */
 #define FG_CB1_OFF             0x3000ull   /* 4 KB PM4 command buffer slot 1 */
@@ -83,15 +92,73 @@ struct fg_rt_syms {
     uint32_t inv_out_h_bits;   /* +0x8c: IEEE-754 bits of 1.0f / out_h */
     uint32_t half_out_w_bits;  /* +0x90: IEEE-754 bits of 0.5f * out_w */
     uint32_t half_out_h_bits;  /* +0x94: IEEE-754 bits of 0.5f * out_h */
-    uint32_t shader_size;      /* +0x98: PS5 Oberon gfx1013 shader size (<= 5632) */
+    uint32_t shader_size;      /* +0x98: PS5 Oberon gfx1013 shader size (<= 5264) */
     uint32_t tsc_khz;          /* +0x9c: CPU TSC frequency in kHz (for submit_tsc wait) */
-    uint8_t  shader_code[5632];/* +0xa0..+0x169f: PS5 Oberon gfx1013 ISA binary */
+    uint8_t  shader_code[5264];/* +0x00a0..+0x152f: PS5 Oberon gfx1013 ISA binary */
+    /* +0x1530..+0x15f7 (200 B): 50-dword GFX10 MEC async compute PM4 template.
+     * Runtime patches 9 dynamic dwords per dispatch:
+     *   [2]=sh_va>>8, [3]=sh_va>>40, [27]=desc_va lo, [28]=desc_va hi,
+     *   [38]=out_w>>3, [39]=out_h>>3, [45]=fence_va lo, [46]=fence_va hi, [47]=seq. */
+    uint32_t pm4_init[50];
+    /* +0x15f8..+0x169f (168 B): per-resolution shader descriptor d[2..15] table.
+     * Row 0 = 4K (3840x2160), Row 1 = 1440p (2560x1440), Row 2 = 1080p (1920x1080).
+     * Elements [0..13] map to dt[34..47] (d[2..15]):
+     *   [0]=1, [1]=out_w-1, [2]=out_h-1, [3]=0, [4]=(out_w*7)/38, [5]=(out_h*3)>>2,
+     *   [6]=1.0f/out_w, [7]=1.0f/out_h, [8]=0.5f*out_w, [9]=0.5f*out_h (IEEE-754 bits),
+     *   [10]=out_w, [11]=out_h, [12]=(out_w>>1)-24, [13]=(out_h>>1)-24. */
+    uint32_t res_desc[3][14];
     uint64_t fn_pad_read_state;/* +0x16a0: libScePad scePadReadState (for ATW) */
     uint64_t fn_unreg_bufs;    /* +0x16a8: libSceVideoOut sceVideoOutUnregisterBuffers */
     uint64_t fn_submit_dcb;    /* +0x16b0: libSceAgcDriver sceAgcDriverSubmitDcb */
     uint64_t fn_dcb_set_flip;  /* +0x16b8: libSceAgc sceAgcDcbSetFlip */
 };
 _Static_assert(sizeof(struct fg_rt_syms) == 5824, "fg_rt_syms must be 5824 bytes");
+_Static_assert(__builtin_offsetof(struct fg_rt_syms, pm4_init) == 0x1530u,
+               "pm4_init must be at +0x1530");
+_Static_assert(__builtin_offsetof(struct fg_rt_syms, res_desc) == 0x15f8u,
+               "res_desc must be at +0x15f8");
+_Static_assert(__builtin_offsetof(struct fg_rt_syms, fn_pad_read_state) == 0x16a0u,
+               "fn_pad_read_state must remain at +0x16a0");
+
+/* Host-side initializer macros for fg_rt_syms.pm4_init[50] & res_desc[3][14]. */
+#define FG_PM4_INIT_TABLE { \
+    /* [0..3]   SET_SH_REG COMPUTE_PGM_LO/HI (+0x20c): [2]=sh_va>>8, [3]=sh_va>>40 */ \
+    0xc0027602u, 0x0000020cu, 0x00000000u, 0x00000000u, \
+    /* [4..7]   SET_SH_REG COMPUTE_PGM_RSRC1/2 (+0x212): VGPRs/SGPRs, USER_SGPR=2 */ \
+    0xc0027602u, 0x00000212u, 0xc02c01c7u, 0x00000984u, \
+    /* [8..10]  SET_SH_REG COMPUTE_PGM_RSRC3 (+0x228) = 0 */ \
+    0xc0017602u, 0x00000228u, 0x00000000u, \
+    /* [11..15] SET_SH_REG COMPUTE_NUM_THREAD_X/Y/Z (+0x207) = (8, 8, 1) */ \
+    0xc0037602u, 0x00000207u, 0x00000008u, 0x00000008u, 0x00000001u, \
+    /* [16..20] SET_SH_REG COMPUTE_RESOURCE_LIMITS / STATIC_THREAD_MGMT_SE0/1 (+0x215) */ \
+    0xc0037602u, 0x00000215u, 0x00000000u, 0xffffffffu, 0xffffffffu, \
+    /* [21..24] SET_SH_REG COMPUTE_STATIC_THREAD_MGMT_SE2/3 (+0x219) */ \
+    0xc0027602u, 0x00000219u, 0xffffffffu, 0xffffffffu, \
+    /* [25..28] SET_SH_REG COMPUTE_USER_DATA_0/1 (+0x240): [27]=desc_va lo, [28]=hi */ \
+    0xc0027602u, 0x00000240u, 0x00000000u, 0x00000000u, \
+    /* [29..36] ACQUIRE_MEM: range-targeted GL2_INV on 1 KB desc_va (GL2_RANGE=2, no GL2_WB)
+     *          + fast GL1/GLV/GLK/GLM inv; [33]=desc_va>>8, [34]=desc_va>>40 */ \
+    0xc0065800u, 0x00000000u, 0x00000004u, 0x00000000u, \
+    0x00000000u, 0x00000000u, 0x0000000au, 0x000053a0u, \
+    /* [37..41] DISPATCH_DIRECT: [38]=grid_x, [39]=grid_y, [40]=1, [41]=5 (Wave64) */ \
+    0xc0031502u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000005u, \
+    /* [42..49] RELEASE_MEM (CS_DONE EOP, GL2_WB without GL2_INV, INT_SEL=3 write confirm): */ \
+    /*          [45]=fence_va lo, [46]=fence_va hi, [47]=seq */ \
+    0xc0064900u, 0x0620e528u, 0x23010000u, 0x00000000u, \
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u \
+}
+
+#define FG_RES_DESC_TABLE { \
+    /* [0] 4K (3840x2160) */ \
+    { 1u, 3839u, 2159u, 0u,  707u, 1620u, \
+      0x39888889u, 0x39f2b9d6u, 0x44f00000u, 0x44870000u, 3840u, 2160u, 1896u, 1056u }, \
+    /* [1] 1440p (2560x1440) */ \
+    { 1u, 2559u, 1439u, 0u,  471u, 1080u, \
+      0x39cccccdu, 0x3a360b61u, 0x44a00000u, 0x44340000u, 2560u, 1440u, 1256u,  696u }, \
+    /* [2] 1080p (1920x1080) */ \
+    { 1u, 1919u, 1079u, 0u,  353u,  810u, \
+      0x3a088889u, 0x3a72b9d6u, 0x44700000u, 0x44070000u, 1920u, 1080u,  936u,  516u } \
+}
 
 /* Writable live telemetry & cross-thread state stored in eboot .bss (0xdc86900,
  * 256 bytes). Safe to be zero-initialized by crt0 on boot. */

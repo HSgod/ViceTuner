@@ -5,6 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Safety margin (bytes) kept between private PRX code and injected blob tail,
+ * and Pass 2 eboot .text cave upper bound (strictly below VT_TC_CAVE_RVA and
+ * VI-Patch caves at 0x08f6b3b1..0x08f6c000). */
+#define FG_PRX_TAIL_GUARD  16u
+#define FG_PASS2_END_RVA   0x08f6b3b0u
+
 void fg_host_reset_session(void);
 int  install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already,
                         uint32_t output_res);

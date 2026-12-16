@@ -1,0 +1,958 @@
+/* test_hardening.c -- Host ASan/UBSan fault-injection tests for transactional
+ * hook installation, heap rollback state machine, pause120/Web UI guards,
+ * ABI/bit-packing contracts, fg_host helpers, and feature compatibility layer. */
+#include <assert.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "fg_runtime.h"
+#include "fg_sched.h"
+#include "heap_patch.h"
+#include "lfc_runtime.h"
+#include "patch_data.h"
+#include "proc_io.h"
+#include "vt_bridge.h"
+#include "vt_config.h"
+#include "vt_mediatile.h"
+
+/* Pull in fg_host.c under HOST_TEST so its pure & proc_io-based helpers are
+ * exercised directly under ASan/UBSan without altering CI link flags. */
+#include "fg_host.c"
+
+extern int      vt_bridge_pause120_active(void);
+extern uint32_t vt_pack_fg_pp_flags(const struct vt_config *cfg);
+extern void     vt_bridge_test_rewind_fps_clock(unsigned long ms);
+
+/* ---- Compile-time ABI & scratchpad layout assertions (P2-7) ---- */
+_Static_assert(sizeof(struct fg_rt_ctrl) == 16u, "fg_rt_ctrl size");
+_Static_assert(sizeof(struct fg_rt_syms) == 5824u, "fg_rt_syms size");
+_Static_assert(sizeof(struct fg_rt_ctx) == 256u, "fg_rt_ctx size");
+_Static_assert(FG_RT_CTX_RVA + sizeof(struct fg_rt_ctx) <= LFC_RT_CTX_RVA,
+               "fg_rt_ctx overlaps lfc_rt_ctx");
+_Static_assert(FG_SCHED_OFF + sizeof(struct fg_pace_ctl) <= FG_DESC0_OFF,
+               "fg_pace_ctl overlaps FG_DESC0_OFF");
+_Static_assert(FG_DESC0_OFF + 256u <= FG_DESC1_OFF,
+               "FG_DESC0_OFF overlaps FG_DESC1_OFF");
+_Static_assert(FG_DESC1_OFF + 256u <= FG_SHADER_OFF,
+               "FG_DESC1_OFF overlaps FG_SHADER_OFF");
+_Static_assert(FG_SHADER_OFF + sizeof(((struct fg_rt_syms *)0)->shader_code) <= FG_CB0_OFF,
+               "shader_code overlaps FG_CB0_OFF");
+_Static_assert(FG_CB0_OFF + 4096u <= FG_CB1_OFF,
+               "FG_CB0_OFF overlaps FG_CB1_OFF");
+_Static_assert(FG_SCRATCH_OFF + FG_CB1_OFF + 4096u <= FG_BUF3_OFF,
+               "FG scratchpad overlaps FG_BUF3_OFF");
+_Static_assert(FG_PASS2_END_RVA < VT_TC_CAVE_RVA && FG_PASS2_END_RVA > FG_RT_CAVE_MIN_RVA,
+               "FG Pass 2 cave end must stay strictly below VT_TC_CAVE_RVA");
+
+/* ---- Mock process memory with programmable fault injection ---- */
+#define MOCK_BASE         0x00400000ull
+#define MOCK_SIZE         0x00010000u
+#define MOCK_GOT_OFF      0x00004000u /* 16 KB: FORCE120_GOT_START..FORCE120_GOT_END */
+#define MOCK_PAD_SYM_OFF  0x00008000u /* 8 B:   FG_RT_SYMS_RVA + fn_pad_read_state */
+#define MOCK_CAVE_OFF     0x00009000u /* 8368B: FG_RT_CAVE_MIN_RVA..FG_PASS2_END_RVA */
+
+static uint8_t g_mem[MOCK_SIZE];
+static int g_fail_write_at_call = -1;     /* fail write_mem when call_idx == this */
+static int g_fail_all_writes_from = -1;   /* fail all writes when call_idx >= this */
+static int g_corrupt_write_at_call = -1;  /* silently write wrong byte (readback mismatch) */
+static int g_write_calls = 0;
+
+static void mock_reset(void) {
+    memset(g_mem, 0, sizeof(g_mem));
+    g_fail_write_at_call = -1;
+    g_fail_all_writes_from = -1;
+    g_corrupt_write_at_call = -1;
+    g_write_calls = 0;
+}
+
+static int mock_read(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t len) {
+    (void)pid;
+    if (addr < MOCK_BASE) return -1;
+    uint64_t off = addr - MOCK_BASE;
+    if (off + len > MOCK_SIZE) return -1;
+    memcpy(out, g_mem + off, len);
+    return 0;
+}
+
+static int mock_write(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
+    int idx = g_write_calls++;
+    (void)pid;
+    if (addr < MOCK_BASE) return -1;
+    uint64_t off = addr - MOCK_BASE;
+    if (off + len > MOCK_SIZE) return -1;
+    if (g_fail_write_at_call == idx ||
+        (g_fail_all_writes_from >= 0 && idx >= g_fail_all_writes_from))
+        return -1;
+    memcpy(g_mem + off, data, len);
+    if (g_corrupt_write_at_call == idx && len > 0u)
+        g_mem[off] ^= 0xffu; /* simulate partial/corrupted write caught by readback */
+    return 0;
+}
+
+/* ---- Mock proc_io for heap_patch.c and fg_host.c ---- */
+static uint64_t map_mock_addr(uint64_t addr, uint32_t len) {
+    unsigned i;
+    uint64_t rva;
+    if (addr < MOCK_BASE)
+        return addr;
+    rva = addr - MOCK_BASE;
+    for (i = 0; i < 10; i++) {
+        if (rva == POOL_RVAS[i])
+            return MOCK_BASE + (uint64_t)i * 8u;
+    }
+    if (rva >= FORCE120_GOT_START && rva + len <= FORCE120_GOT_END)
+        return MOCK_BASE + MOCK_GOT_OFF + (rva - FORCE120_GOT_START);
+    if (rva == FG_RT_SYMS_RVA + offsetof(struct fg_rt_syms, fn_pad_read_state) && len <= 8u)
+        return MOCK_BASE + MOCK_PAD_SYM_OFF;
+    if (rva >= FG_RT_CAVE_MIN_RVA && rva + len <= FG_PASS2_END_RVA)
+        return MOCK_BASE + MOCK_CAVE_OFF + (rva - FG_RT_CAVE_MIN_RVA);
+    return addr;
+}
+
+int proc_read(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t len) {
+    return mock_read(pid, map_mock_addr(addr, len), out, len);
+}
+
+int proc_write(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
+    return mock_write(pid, map_mock_addr(addr, len), data, len);
+}
+
+void logmsg(const char *lvl, const char *fmt, ...) {
+    (void)lvl;
+    (void)fmt;
+}
+
+int region_clean_or_matches(const uint8_t *cur, const uint8_t *want, size_t len) {
+    size_t i;
+    int all_zero = 1, all_cc = 1;
+    if (!memcmp(cur, want, len))
+        return 1;
+    for (i = 0; i < len; i++) {
+        if (cur[i] != 0x00) all_zero = 0;
+        if (cur[i] != 0xcc) all_cc = 0;
+    }
+    return (all_zero || all_cc) ? 0 : -1;
+}
+
+int vt_mediatile_setup(uint16_t web_port,
+                       void (*log_fn)(const char *lvl, const char *fmt, ...)) {
+    (void)web_port; (void)log_fn; return 0;
+}
+int vt_web_get_local_ip(char *buf, size_t cap) {
+    if (buf && cap) snprintf(buf, cap, "127.0.0.1"); return 0;
+}
+
+static int g_web_start_rc = -1;
+static struct vt_state *g_captured_vt_state = NULL;
+
+int vt_web_start(uint16_t port) { (void)port; return g_web_start_rc; }
+int vt_web_poll(int srv_fd, struct vt_state *st, int timeout_ms) {
+    (void)srv_fd; (void)timeout_ms;
+    g_captured_vt_state = st;
+    return 0;
+}
+void vt_web_stop(int srv_fd) { (void)srv_fd; }
+
+/* ---- Tests for vt_install_cave_hook & vt_restore_hook_site ---- */
+static void test_transactional_hooks(void) {
+    static const uint8_t orig[8]  = { 0x48, 0x8b, 0x05, 0x11, 0x22, 0x33, 0x44, 0x90 };
+    static const uint8_t patch[8] = { 0xe8, 0xaa, 0xbb, 0xcc, 0xdd, 0x90, 0x90, 0x90 };
+    static const uint8_t cave[16] = { 0x51, 0x52, 0x90, 0x90, 0x5a, 0x59, 0xc3, 0x90,
+                                      0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+    const uint64_t site_va = MOCK_BASE + 0x1000u;
+    const uint64_t cave_va = MOCK_BASE + 0x2000u;
+    enum vt_hook_rc rc;
+
+    /* 1. Happy path + idempotent re-install + clean restore */
+    mock_reset();
+    memcpy(g_mem + 0x1000u, orig, sizeof(orig));
+    memset(g_mem + 0x2000u, 0x90, sizeof(cave)); /* clean NOP cave */
+    rc = vt_install_cave_hook(mock_read, mock_write, 1,
+                              cave_va, cave, sizeof(cave),
+                              site_va, orig, patch, sizeof(orig));
+    assert(rc == VT_HOOK_OK);
+    assert(memcmp(g_mem + 0x2000u, cave, sizeof(cave)) == 0);
+    assert(memcmp(g_mem + 0x1000u, patch, sizeof(patch)) == 0);
+
+    rc = vt_install_cave_hook(mock_read, mock_write, 1,
+                              cave_va, cave, sizeof(cave),
+                              site_va, orig, patch, sizeof(orig));
+    assert(rc == VT_HOOK_ALREADY);
+
+    rc = vt_restore_hook_site(mock_read, mock_write, 1, site_va, orig, patch, sizeof(orig));
+    assert(rc == VT_HOOK_OK);
+    assert(memcmp(g_mem + 0x1000u, orig, sizeof(orig)) == 0);
+
+    /* 2. Original byte mismatch -> refuse without touching cave */
+    mock_reset();
+    memset(g_mem + 0x1000u, 0xde, sizeof(orig));
+    rc = vt_install_cave_hook(mock_read, mock_write, 1,
+                              cave_va, cave, sizeof(cave),
+                              site_va, orig, patch, sizeof(orig));
+    assert(rc == VT_HOOK_MISMATCH);
+    assert(g_write_calls == 0);
+
+    /* 3. Occupied cave -> refuse without touching site */
+    mock_reset();
+    memcpy(g_mem + 0x1000u, orig, sizeof(orig));
+    g_mem[0x2004u] = 0xeb; /* another patch occupies cave */
+    rc = vt_install_cave_hook(mock_read, mock_write, 1,
+                              cave_va, cave, sizeof(cave),
+                              site_va, orig, patch, sizeof(orig));
+    assert(rc == VT_HOOK_CAVE_BUSY);
+    assert(memcmp(g_mem + 0x1000u, orig, sizeof(orig)) == 0);
+
+    /* 4. Corrupted cave write (readback mismatch) -> cave rolled back, site untouched */
+    mock_reset();
+    memcpy(g_mem + 0x1000u, orig, sizeof(orig));
+    memset(g_mem + 0x2000u, 0xcc, sizeof(cave));
+    g_corrupt_write_at_call = 0; /* corrupt cave write */
+    rc = vt_install_cave_hook(mock_read, mock_write, 1,
+                              cave_va, cave, sizeof(cave),
+                              site_va, orig, patch, sizeof(orig));
+    assert(rc == VT_HOOK_WRITE_FAIL);
+    assert(memcmp(g_mem + 0x1000u, orig, sizeof(orig)) == 0);
+    for (size_t i = 0; i < sizeof(cave); i++)
+        assert(g_mem[0x2000u + i] == 0xcc);
+
+    /* 5. Jump site write fails after cave succeeded -> BOTH site and cave rolled back */
+    mock_reset();
+    memcpy(g_mem + 0x1000u, orig, sizeof(orig));
+    memset(g_mem + 0x2000u, 0x00, sizeof(cave));
+    g_fail_write_at_call = 1; /* call 0 = cave succeeds, call 1 = site fails */
+    rc = vt_install_cave_hook(mock_read, mock_write, 1,
+                              cave_va, cave, sizeof(cave),
+                              site_va, orig, patch, sizeof(orig));
+    assert(rc == VT_HOOK_WRITE_FAIL);
+    assert(memcmp(g_mem + 0x1000u, orig, sizeof(orig)) == 0);
+    for (size_t i = 0; i < sizeof(cave); i++)
+        assert(g_mem[0x2000u + i] == 0x00);
+
+    /* 6. Rollback failure -> returns VT_HOOK_ROLLBACK_FAIL */
+    mock_reset();
+    memcpy(g_mem + 0x1000u, orig, sizeof(orig));
+    g_fail_all_writes_from = 1; /* cave writes, site fails, rollback writes also fail */
+    rc = vt_install_cave_hook(mock_read, mock_write, 1,
+                              cave_va, cave, sizeof(cave),
+                              site_va, orig, patch, sizeof(orig));
+    assert(rc == VT_HOOK_ROLLBACK_FAIL);
+}
+
+/* ---- Tests for heap_patch.c rollback state machine ---- */
+static void init_mock_pool(uint64_t val) {
+    unsigned i;
+    for (i = 0; i < 10; i++)
+        memcpy(g_mem + i * 8u, &val, 8);
+}
+
+static void test_heap_rollback(void) {
+    uint64_t pool_new = POOL_STOCK - 0x04000000ull;
+    unsigned i;
+
+    /* 1. Happy path -> HEAP_OP_COMMITTED */
+    mock_reset();
+    heap_reset_op_state();
+    init_mock_pool(POOL_STOCK);
+    assert(write_main_pool(1, MOCK_BASE, pool_new, "test_ok") == 1);
+    assert(heap_last_op_state() == HEAP_OP_COMMITTED);
+    for (i = 0; i < 10; i++) {
+        uint64_t v = 0;
+        memcpy(&v, g_mem + i * 8u, 8);
+        assert(v == pool_new);
+    }
+
+    /* 2. Mid-write failure on slot 5 -> rolls back slots 0..5 cleanly */
+    mock_reset();
+    heap_reset_op_state();
+    init_mock_pool(POOL_STOCK);
+    g_fail_write_at_call = 5;
+    assert(write_main_pool(1, MOCK_BASE, pool_new, "test_rb") == 0);
+    assert(heap_last_op_state() == HEAP_OP_ROLLBACK);
+    for (i = 0; i < 10; i++) {
+        uint64_t v = 0;
+        memcpy(&v, g_mem + i * 8u, 8);
+        assert(v == POOL_STOCK);
+    }
+
+    /* 3. Rollback failure -> HEAP_OP_FAILED_RECOVERY blocks subsequent writes */
+    mock_reset();
+    heap_reset_op_state();
+    init_mock_pool(POOL_STOCK);
+    g_fail_all_writes_from = 4; /* slot 4 fails, rollback writes also fail */
+    assert(write_main_pool(1, MOCK_BASE, pool_new, "test_fail_rec") == 0);
+    assert(heap_last_op_state() == HEAP_OP_FAILED_RECOVERY);
+    g_fail_all_writes_from = -1;
+    assert(write_main_pool(1, MOCK_BASE, pool_new, "test_blocked") == 0);
+    assert(heap_last_op_state() == HEAP_OP_FAILED_RECOVERY);
+    heap_reset_op_state();
+}
+
+/* ---- Tests for Feature Compatibility Layer ---- */
+static void test_compat_layer(void) {
+    struct vt_config cfg;
+    char warn[256];
+    uint32_t f;
+
+    vt_config_defaults(&cfg);
+    cfg.fg = 1u;
+    cfg.base_highres = 1u;
+    cfg.fg_depth_fx = 1u;
+    cfg.fg_sharpness = 0u;
+    cfg.fps = 40u;
+    cfg.drs = 60u;
+    cfg.res_pct = 0u;
+    cfg.lfc = 1u;
+    cfg.lod_lock = 1u;
+
+    f = vt_check_compat(&cfg, 0, warn, sizeof(warn));
+    assert(f & VT_COMPAT_FG_BASE_HIGHRES);
+    assert(f & VT_COMPAT_DEPTH_FX_NO_SHARP);
+    assert(f & VT_COMPAT_DRS_EXCEEDS_FPS);
+    assert(f & VT_COMPAT_DRS_NO_RES);
+    assert(f & VT_COMPAT_LFC_WITH_FG);
+    assert(f & VT_COMPAT_LOD_LOCK_WARN);
+    assert(warn[0] != '\0');
+
+    /* On PS5 Pro, base_highres flag does not fire; >90% pro_highres warns about OOM */
+    cfg.pro_highres = 1u;
+    cfg.res_pct = 100u;
+    cfg.output_res = 0u;
+    f = vt_check_compat(&cfg, 1, warn, sizeof(warn));
+    assert(!(f & VT_COMPAT_FG_BASE_HIGHRES));
+    assert(f & VT_COMPAT_PRO_100_OOM);
+    cfg.res_pct = 90u;
+    f = vt_check_compat(&cfg, 1, warn, sizeof(warn));
+    assert(!(f & VT_COMPAT_PRO_100_OOM));
+}
+
+/* ---- Tests for pp_flags bit packing <-> fg_runtime.c dt[51] unpacking ---- */
+static void test_pp_flags_abi(void) {
+    static const uint32_t sharps[] = { 0u, 35u, 100u, 255u };
+    static const uint32_t dfxs[]   = { 0u, 1u, 2u, 3u };
+    static const uint32_t dofs[]   = { 0u, 42u, 100u, 255u };
+    static const uint32_t refs[]   = { 0u, 1u };
+    static const uint32_t bidis[]  = { 0u, 1u, 2u, 3u, 4u };
+    size_t is, id, ifo, ir, ib;
+
+    for (is = 0; is < sizeof(sharps) / sizeof(sharps[0]); is++) {
+        for (id = 0; id < sizeof(dfxs) / sizeof(dfxs[0]); id++) {
+            for (ifo = 0; ifo < sizeof(dofs) / sizeof(dofs[0]); ifo++) {
+                for (ir = 0; ir < sizeof(refs) / sizeof(refs[0]); ir++) {
+                    struct vt_config cfg;
+                    uint32_t pp;
+                    vt_config_defaults(&cfg);
+                    cfg.fg_sharpness = sharps[is];
+                    cfg.fg_depth_fx  = dfxs[id];
+                    cfg.fg_dof_focus = dofs[ifo];
+                    cfg.reflex       = refs[ir];
+                    pp = vt_pack_fg_pp_flags(&cfg);
+
+                    assert((pp & 0xffu) == sharps[is]);
+                    assert(((pp >> 8) & 0xffu) == dfxs[id]);
+                    assert(((pp >> 16) & 0xffu) == dofs[ifo]);
+                    assert(((pp >> 24) & 1u) == refs[ir]);
+                    assert((pp & ~0x01ffffffu) == 0u);
+
+                    for (ib = 0; ib < sizeof(bidis) / sizeof(bidis[0]); ib++) {
+                        uint32_t bidi_mode = bidis[ib];
+                        /* Exact dt[51] (+0xcc) unpacking from src/fg/fg_runtime.c:574-578 */
+                        uint32_t dt51 = (bidi_mode & 3u)
+                                      | ((bidi_mode & 4u) << 16)
+                                      | ((pp & 0xffu) << 8)
+                                      | (((pp >> 8) & 0x3u) << 16)
+                                      | (((pp >> 16) & 0xffu) << 24);
+                        assert((dt51 & 3u) == (bidi_mode & 3u));
+                        assert(((dt51 >> 8) & 0xffu) == sharps[is]);
+                        assert(((dt51 >> 16) & 3u) == (dfxs[id] & 3u));
+                        assert(((dt51 >> 18) & 1u) == ((bidi_mode >> 2) & 1u));
+                        assert(((dt51 >> 24) & 0xffu) == dofs[ifo]);
+                        /* Bits [7:2] and [23:19] stay zero (reflex bit 24 never leaks into dt[51]) */
+                        assert((dt51 & 0x00f800fcu) == 0u);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ---- Tests for vt_bridge pause120 + Web UI POST /api/config + RELRO guard ---- */
+struct vt_mock_game {
+    struct vt_shm        tc_shm;
+    struct vt_camera_shm cam_shm;
+    struct fg_rt_ctrl    fg_ctrl;
+    uint32_t             fg_syms_magic;
+    struct fg_rt_ctx     fg_ctx;
+    struct lfc_rt_ctx    lfc_ctx;
+    uint32_t             target_ft_us;
+    uint32_t             pad_btns;
+    float                drs_scale;
+    uint8_t              req_framelock;
+    uint8_t              tc_hook[7];
+    uint8_t              tc_cave[160];
+    int                  on_cfg_change_calls;
+    int                  on_cfg_saw_pause120;
+};
+
+static struct vt_mock_game g_vgame;
+
+static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
+    uint64_t rva;
+    uint8_t *slot = NULL;
+    size_t   cap = 0;
+
+    if (addr < MOCK_BASE)
+        return -1;
+    rva = addr - MOCK_BASE;
+
+    if (rva >= VT_TC_SHM_RVA && rva + len <= VT_TC_SHM_RVA + sizeof(g_vgame.tc_shm)) {
+        slot = (uint8_t *)&g_vgame.tc_shm + (rva - VT_TC_SHM_RVA);
+        cap = sizeof(g_vgame.tc_shm) - (size_t)(rva - VT_TC_SHM_RVA);
+    } else if (rva >= VT_CAM_SHM_RVA && rva + len <= VT_CAM_SHM_RVA + sizeof(g_vgame.cam_shm)) {
+        slot = (uint8_t *)&g_vgame.cam_shm + (rva - VT_CAM_SHM_RVA);
+        cap = sizeof(g_vgame.cam_shm) - (size_t)(rva - VT_CAM_SHM_RVA);
+    } else if (rva >= FG_RT_CTRL_RVA && rva + len <= FG_RT_CTRL_RVA + sizeof(g_vgame.fg_ctrl)) {
+        slot = (uint8_t *)&g_vgame.fg_ctrl + (rva - FG_RT_CTRL_RVA);
+        cap = sizeof(g_vgame.fg_ctrl) - (size_t)(rva - FG_RT_CTRL_RVA);
+    } else if (rva == FG_RT_SYMS_RVA && len <= sizeof(g_vgame.fg_syms_magic)) {
+        slot = (uint8_t *)&g_vgame.fg_syms_magic;
+        cap = sizeof(g_vgame.fg_syms_magic);
+    } else if (rva >= FG_RT_CTX_RVA && rva + len <= FG_RT_CTX_RVA + sizeof(g_vgame.fg_ctx)) {
+        slot = (uint8_t *)&g_vgame.fg_ctx + (rva - FG_RT_CTX_RVA);
+        cap = sizeof(g_vgame.fg_ctx) - (size_t)(rva - FG_RT_CTX_RVA);
+    } else if (rva >= LFC_RT_CTX_RVA && rva + len <= LFC_RT_CTX_RVA + sizeof(g_vgame.lfc_ctx)) {
+        slot = (uint8_t *)&g_vgame.lfc_ctx + (rva - LFC_RT_CTX_RVA);
+        cap = sizeof(g_vgame.lfc_ctx) - (size_t)(rva - LFC_RT_CTX_RVA);
+    } else if (rva == FG_TARGET_FT_US_RVA && len == 4u) {
+        slot = (uint8_t *)&g_vgame.target_ft_us;
+        cap = 4u;
+    } else if (rva == VT_PAD_BTN_RVA && len == 4u) {
+        slot = (uint8_t *)&g_vgame.pad_btns;
+        cap = 4u;
+    } else if (rva == VT_DRS_SCALE_RVA && len == 4u) {
+        slot = (uint8_t *)&g_vgame.drs_scale;
+        cap = 4u;
+    } else if (rva == VT_REQ_FRAMELOCK_RVA && len == 1u) {
+        slot = &g_vgame.req_framelock;
+        cap = 1u;
+    } else if (rva == VT_TC_HOOK_RVA && len <= sizeof(g_vgame.tc_hook)) {
+        slot = g_vgame.tc_hook;
+        cap = sizeof(g_vgame.tc_hook);
+    } else if (rva == VT_TC_CAVE_RVA && len <= sizeof(g_vgame.tc_cave)) {
+        slot = g_vgame.tc_cave;
+        cap = sizeof(g_vgame.tc_cave);
+    } else {
+        return -1;
+    }
+
+    if (len > cap)
+        return -1;
+    if (is_write)
+        memcpy(slot, buf, len);
+    else
+        memcpy(buf, slot, len);
+    return 0;
+}
+
+static int vt_mock_read(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t len) {
+    (void)pid;
+    return vt_mock_rw(addr, out, len, 0);
+}
+
+static int vt_mock_write(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
+    uint8_t tmp[256];
+    (void)pid;
+    if (len > sizeof(tmp))
+        return -1;
+    memcpy(tmp, data, len);
+    return vt_mock_rw(addr, tmp, len, 1);
+}
+
+static void vt_mock_on_cfg_change(const struct vt_config *cfg, int live_only) {
+    g_vgame.on_cfg_change_calls++;
+    g_vgame.on_cfg_saw_pause120 = vt_bridge_pause120_active();
+    /* Mirrors gtavi-unlockfps.c on_vt_cfg_change() / update_live_globals() / apply_lfc():
+     * must NOT clobber g_TargetFrameTimeUs or wake LFC while pause120 is active. */
+    if (live_only && !vt_bridge_pause120_active()) {
+        if (cfg->fps > 0u)
+            g_vgame.target_ft_us = 1000000u / cfg->fps;
+        if (cfg->lfc && !cfg->fg)
+            g_vgame.lfc_ctx.off = 0u;
+    }
+}
+
+static void test_pause120_and_config_save(void) {
+    struct vt_bridge_io io;
+    struct vt_config out_cfg;
+    char url[64];
+
+    memset(&g_vgame, 0, sizeof(g_vgame));
+    g_vgame.target_ft_us = 25000u; /* 40 FPS */
+    g_vgame.fg_syms_magic = FG_CTX_MAGIC;
+    g_vgame.fg_ctx.reg_state = FG_BUFFER_REGISTERED;
+    g_vgame.fg_ctx.exec_count = 100u;
+    g_vgame.tc_shm.frame_count = 10u;
+
+    memset(&io, 0, sizeof(io));
+    io.read_mem      = vt_mock_read;
+    io.write_mem     = vt_mock_write;
+    io.on_cfg_change = vt_mock_on_cfg_change;
+
+    g_web_start_rc = 1;
+    g_captured_vt_state = NULL;
+    vt_bridge_init(&io, &out_cfg, url, sizeof(url));
+    vt_bridge_attach(42u, MOCK_BASE);
+    vt_bridge_set_compat(1, 0, "PPSA38500");
+
+    /* Capture g_st via vt_web_poll and configure FG=1, FPS=40 */
+    vt_bridge_poll(0);
+    assert(g_captured_vt_state != NULL);
+    g_captured_vt_state->cfg.fg = 1u;
+    g_captured_vt_state->cfg.fps = 40u;
+    g_captured_vt_state->cfg.fg_mode = 1u;
+    g_captured_vt_state->cfg.fg_sharpness = 30u;
+
+    /* Tick 1: seed g_last_fc and fg_reg_state */
+    vt_bridge_test_rewind_fps_clock(600u);
+    vt_bridge_poll(0);
+    assert(vt_bridge_pause120_active() == 0);
+    assert(g_captured_vt_state->fg_reg_state == FG_BUFFER_REGISTERED);
+
+    /* Tick 2: seed g_last_exec_cnt during active gameplay */
+    g_vgame.tc_shm.frame_count = 40u;
+    g_vgame.fg_ctx.exec_count = 100u;
+    vt_bridge_test_rewind_fps_clock(600u);
+    vt_bridge_poll(0);
+    assert(vt_bridge_pause120_active() == 0);
+
+    /* Tick 3: Timecycle ticks (+30 frames in 600ms = 50 FPS >= 15) while 3D upscaler stops (exec_dt=0) */
+    g_vgame.tc_shm.frame_count = 70u;
+    g_vgame.fg_ctx.exec_count = 100u;
+    vt_bridge_test_rewind_fps_clock(600u);
+    vt_bridge_poll(0);
+    assert(vt_bridge_pause120_active() == 1);
+    assert(g_vgame.target_ft_us == 8333u);
+    assert(g_vgame.fg_ctrl.fg_paused == 1u);
+
+    /* Simulate Web UI POST /api/config save while paused (P1-7):
+     * Must NOT unpause FG (fg_paused stays 1) and must NOT clobber 120 FPS (8333 us). */
+    g_captured_vt_state->cfg.fg = 1u;
+    g_captured_vt_state->cfg.fps = 30u;
+    g_captured_vt_state->cfg.fg_mode = 2u;
+    g_captured_vt_state->cfg.fg_sharpness = 75u;
+    g_captured_vt_state->on_config_save(g_captured_vt_state);
+
+    assert(g_vgame.on_cfg_change_calls == 1);
+    assert(g_vgame.on_cfg_saw_pause120 == 1);
+    assert(vt_bridge_pause120_active() == 1);
+    assert(g_vgame.fg_ctrl.fg_paused == 1u);
+    assert(g_vgame.fg_ctrl.fg_mode == 2u);
+    assert((g_vgame.fg_ctrl.pp_flags & 0xffu) == 75u);
+    assert(g_vgame.target_ft_us == 8333u);
+
+    /* Tick 4: Resume gameplay (exec_dt = 20 >= 5) -> unpauses FG and restores saved 30 FPS */
+    g_vgame.tc_shm.frame_count = 100u;
+    g_vgame.fg_ctx.exec_count = 120u;
+    vt_bridge_test_rewind_fps_clock(600u);
+    vt_bridge_poll(0);
+    assert(vt_bridge_pause120_active() == 0);
+    assert(g_vgame.fg_ctrl.fg_paused == 0u);
+    assert(g_vgame.target_ft_us == 1000000u / 30u);
+
+    /* Edge case: Enter pause120, change fps to 120 in Web UI, then resume gameplay ->
+     * pause120 must still exit cleanly and unpause FG instead of sticking at 1. */
+    g_vgame.tc_shm.frame_count = 130u;
+    g_vgame.fg_ctx.exec_count = 120u;
+    vt_bridge_test_rewind_fps_clock(600u);
+    vt_bridge_poll(0);
+    assert(vt_bridge_pause120_active() == 1);
+    assert(g_vgame.fg_ctrl.fg_paused == 1u);
+
+    g_captured_vt_state->cfg.fps = 120u;
+    g_captured_vt_state->on_config_save(g_captured_vt_state);
+    assert(g_vgame.fg_ctrl.fg_paused == 1u);
+
+    g_vgame.tc_shm.frame_count = 160u;
+    g_vgame.fg_ctx.exec_count = 140u;
+    vt_bridge_test_rewind_fps_clock(600u);
+    vt_bridge_poll(0);
+    assert(vt_bridge_pause120_active() == 0);
+    assert(g_vgame.fg_ctrl.fg_paused == 0u);
+
+    /* LFC + pause120: config save while paused must NOT wake LFC (off stays 1). */
+    g_captured_vt_state->cfg.fg = 0u;
+    g_captured_vt_state->cfg.lfc = 1u;
+    g_captured_vt_state->cfg.fps = 60u;
+    g_vgame.lfc_ctx.off = 0u;
+    g_vgame.lfc_ctx.flips = 100u;
+    g_vgame.lfc_ctx.held_rate = 1;
+    g_vgame.tc_shm.frame_count = 190u;
+    g_vgame.fg_ctx.exec_count = 140u;
+    vt_bridge_test_rewind_fps_clock(600u);
+    vt_bridge_poll(0);
+    assert(vt_bridge_pause120_active() == 1);
+    assert(g_vgame.lfc_ctx.off == 1u);
+
+    g_captured_vt_state->on_config_save(g_captured_vt_state);
+    assert(g_vgame.lfc_ctx.off == 1u); /* LFC stays paused */
+
+    g_vgame.tc_shm.frame_count = 220u;
+    g_vgame.fg_ctx.exec_count = 160u;
+    vt_bridge_test_rewind_fps_clock(600u);
+    vt_bridge_poll(0);
+    assert(vt_bridge_pause120_active() == 0);
+    assert(g_vgame.lfc_ctx.off == 0u); /* LFC resumed on gameplay */
+
+    /* DualSense L1+R1+R3 live render scale cycling (#101) & shortcuts=0 guard */
+    {
+        const uint32_t L1_R1_R3 = 0x00000c04u;
+        const uint32_t seq[] = { 45u, 50u, 55u, 60u, 65u, 66u, 45u };
+        size_t si;
+        vt_bridge_set_drs_bounds(66u, 0u);
+        g_captured_vt_state->cfg.shortcuts = 1u;
+        g_captured_vt_state->cfg.drs = 0u;
+        g_vgame.drs_scale = 0.0f;
+        for (si = 0; si < sizeof(seq) / sizeof(seq[0]); si++) {
+            g_vgame.pad_btns = L1_R1_R3;
+            vt_bridge_test_rewind_fps_clock(500u);
+            vt_bridge_poll(0);
+            assert(g_captured_vt_state->drs_pct == seq[si]);
+            assert(g_vgame.drs_scale > 0.40f && g_vgame.drs_scale <= 0.68f);
+            /* Holding chord must not double-step */
+            vt_bridge_test_rewind_fps_clock(500u);
+            vt_bridge_poll(0);
+            assert(g_captured_vt_state->drs_pct == seq[si]);
+            /* Release before next press */
+            g_vgame.pad_btns = 0u;
+            vt_bridge_poll(0);
+        }
+        /* Holding L2 alongside L1+R1+R3 must be ignored */
+        g_vgame.pad_btns = L1_R1_R3 | 0x00000100u;
+        vt_bridge_test_rewind_fps_clock(500u);
+        vt_bridge_poll(0);
+        assert(g_captured_vt_state->drs_pct == 45u);
+        g_vgame.pad_btns = 0u;
+        vt_bridge_poll(0);
+        /* Disabling DualSense Shortcuts (shortcuts=0) must disable L1+R1+R3 too */
+        g_captured_vt_state->cfg.shortcuts = 0u;
+        g_vgame.pad_btns = L1_R1_R3;
+        vt_bridge_test_rewind_fps_clock(500u);
+        vt_bridge_poll(0);
+        assert(g_captured_vt_state->drs_pct == 45u);
+        g_vgame.pad_btns = 0u;
+        vt_bridge_poll(0);
+        /* Saving config from Web UI with drs=0 restores boot ceiling 66% */
+        g_captured_vt_state->on_config_save(g_captured_vt_state);
+        assert(g_captured_vt_state->drs_pct == 66u);
+    }
+
+    /* RELRO cleanliness guard (P2-6): non-valid RELRO data at FG_RT_CTRL_RVA must not be clobbered */
+    vt_bridge_detach();
+    assert(vt_bridge_pause120_active() == 0);
+    g_vgame.fg_ctrl.fg_paused = 0xdeadbeefu;
+    g_vgame.fg_ctrl.atw_disabled = 0x00000008u;
+    g_captured_vt_state->cfg.fg = 1u;
+    vt_bridge_attach(43u, MOCK_BASE);
+    assert(g_vgame.fg_ctrl.fg_paused == 0xdeadbeefu);
+    assert(g_vgame.fg_ctrl.atw_disabled == 0x00000008u);
+
+    vt_bridge_detach();
+    vt_bridge_shutdown();
+    g_web_start_rc = -1;
+}
+
+/* ---- Tests for fg_host.c helpers, cave bounds & GOT rollback (P1-10, P2-6, P2-7) ---- */
+static void test_fg_host_helpers(void) {
+    /* 1. patch_fg_blob_base() exact relocation count & matches_our_blob() */
+    {
+        uint8_t blob[64], blob2[64];
+        uint64_t magic = FG_RT_BASE_MAGIC;
+        uint64_t base1 = 0x0000000800400000ull;
+        uint64_t base2 = 0x0000000912340000ull;
+        size_t magic_off = 0, magic_off2 = 0;
+
+        memset(blob, 0x90, sizeof(blob));
+        assert(patch_fg_blob_base(blob, sizeof(blob), base1, &magic_off) == 0);
+        assert(magic_off == (size_t)-1);
+
+        memcpy(blob + 17u, &magic, 8u);
+        memcpy(blob2, blob, sizeof(blob));
+        assert(patch_fg_blob_base(blob, sizeof(blob), base1, &magic_off) == 1);
+        assert(magic_off == 17u);
+        assert(memcmp(blob + 17u, &base1, 8u) == 0);
+
+        assert(patch_fg_blob_base(blob2, sizeof(blob2), base2, &magic_off2) == 1);
+        assert(magic_off2 == 17u);
+        /* Different ASLR base must still match our blob, while any other byte diff fails */
+        assert(matches_our_blob(blob, blob2, sizeof(blob), magic_off) == 1);
+        blob2[5u] ^= 0x01u;
+        assert(matches_our_blob(blob, blob2, sizeof(blob), magic_off) == 0);
+
+        /* Two magic occurrences -> returns 2 (installers require == 1) */
+        memset(blob, 0x90, sizeof(blob));
+        memcpy(blob + 8u, &magic, 8u);
+        memcpy(blob + 40u, &magic, 8u);
+        assert(patch_fg_blob_base(blob, sizeof(blob), base1, &magic_off) == 2);
+    }
+
+    /* 2. PRX 16-byte tail safety margin (fg_find_prx_tail_offset) */
+    {
+        static uint8_t scan[0x4000];
+        uint8_t dummy_blob[9216];
+        size_t off = 0, clean_tail = 0;
+        int reused = -1;
+
+        memset(dummy_blob, 0x55, sizeof(dummy_blob));
+
+        /* Exact libc.prx budget: 9232 B clean tail, 9216 B blob -> fits with 16 B guard */
+        memset(scan, 0xc3, sizeof(scan));
+        memset(scan + (sizeof(scan) - 9232u), 0x00, 9232u);
+        assert(fg_find_prx_tail_offset(scan, sizeof(scan), dummy_blob, 9216u,
+                                       (size_t)-1, &off, &clean_tail, &reused) == 1);
+        assert(clean_tail == 9232u);
+        assert(reused == 0);
+        assert((off & 0x0fu) == 0u);
+        assert(off >= (sizeof(scan) - clean_tail) + FG_PRX_TAIL_GUARD);
+
+        /* 9217 B blob in 9232 B tail -> rejected (leaves < 16 B guard) */
+        assert(fg_find_prx_tail_offset(scan, sizeof(scan), NULL, 9217u,
+                                       (size_t)-1, &off, &clean_tail, &reused) == 0);
+
+        /* 9217 B blob in 9233 B tail -> STILL rejected because 16B alignment pulls
+         * cand_off down to 1 B past previous PRX code (< FG_PRX_TAIL_GUARD) */
+        memset(scan, 0xc3, sizeof(scan));
+        memset(scan + (sizeof(scan) - 9233u), 0x00, 9233u);
+        assert(fg_find_prx_tail_offset(scan, sizeof(scan), NULL, 9217u,
+                                       (size_t)-1, &off, &clean_tail, &reused) == 0);
+
+        /* Reuse of already-installed blob at aligned tail with different ASLR base */
+        {
+            uint8_t b1[256], b2[256];
+            uint64_t magic = FG_RT_BASE_MAGIC;
+            size_t moff = 0;
+            memset(b1, 0x48, sizeof(b1));
+            memcpy(b1 + 32u, &magic, 8u);
+            memcpy(b2, b1, sizeof(b1));
+            assert(patch_fg_blob_base(b1, sizeof(b1), 0x800000000ull, &moff) == 1);
+            assert(patch_fg_blob_base(b2, sizeof(b2), 0x900000000ull, &moff) == 1);
+
+            memset(scan, 0xc3, sizeof(scan));
+            memcpy(scan + sizeof(scan) - sizeof(b1), b1, sizeof(b1));
+            assert(fg_find_prx_tail_offset(scan, sizeof(scan), b2, sizeof(b2),
+                                           moff, &off, &clean_tail, &reused) == 1);
+            assert(reused == 1);
+            assert(off == sizeof(scan) - sizeof(b1));
+        }
+    }
+
+    /* 3. Pass 2 eboot cave bounds (< 0x08f6b3b0, never overlapping 0x08f6b400..0x08f6c000) */
+    {
+        uint8_t tail[FG_PASS2_END_RVA - FG_RT_CAVE_MIN_RVA];
+        uint32_t rva = 0;
+        uint64_t cave_va = 0;
+
+        memset(tail, 0xcc, sizeof(tail));
+        /* LFC blob (624 B) fits cleanly below 0x08f6b3b0 */
+        assert(fg_find_eboot_cave_rva(tail, sizeof(tail), NULL, 624u, (size_t)-1, &rva) == 1);
+        assert(rva >= FG_RT_CAVE_MIN_RVA);
+        assert((rva & 0x3fu) == 0u);
+        assert(rva + 624u <= FG_PASS2_END_RVA);
+        assert(rva + 624u < VT_TC_CAVE_RVA);
+
+        /* FG blob (9117 B > 8368 B) must be rejected instead of overlapping VT/VI-Patch */
+        assert(fg_find_eboot_cave_rva(tail, sizeof(tail), NULL, 9117u, (size_t)-1, &rva) == 0);
+
+        /* Top of cave occupied -> walks down by 0x40 to a clean slot */
+        tail[sizeof(tail) - 1u] = 0xe9;
+        assert(fg_find_eboot_cave_rva(tail, sizeof(tail), NULL, 624u, (size_t)-1, &rva) == 1);
+        assert(rva + 624u <= FG_PASS2_END_RVA - 1u);
+
+        /* Full find_clean_exec_cave() via mock proc_read */
+        mock_reset();
+        memset(g_mem + MOCK_CAVE_OFF, 0x90, sizeof(tail));
+        assert(find_clean_exec_cave(1u, MOCK_BASE, NULL, 624u, (size_t)-1, &cave_va) == 1);
+        assert(cave_va >= MOCK_BASE + FG_RT_CAVE_MIN_RVA);
+        assert(cave_va + 624u <= MOCK_BASE + FG_PASS2_END_RVA);
+        assert(find_clean_exec_cave(1u, MOCK_BASE, NULL, 9117u, (size_t)-1, &cave_va) == 0);
+    }
+
+    /* 4. build_pad_btn_stub() & build_exec_cnt_stub() opcodes and branch offsets */
+    {
+        uint8_t pstub[48], estub[32];
+        uint64_t orig_va = 0x0000000811223344ull;
+        uint64_t btn_va  = 0x00000008deadc0deull;
+        uint64_t cnt_va  = 0x00000008cafebabeull;
+        uint64_t imm = 0;
+
+        build_pad_btn_stub(pstub, orig_va, btn_va);
+        assert(pstub[0] == 0x56 && pstub[1] == 0x48 && pstub[2] == 0xb8);
+        memcpy(&imm, pstub + 3, 8);
+        assert(imm == orig_va);
+        assert(pstub[11] == 0xff && pstub[12] == 0xd0 && pstub[13] == 0x5e);
+        /* jne target: 18 + (int8_t)pstub[17] == 37 (ret) */
+        assert(18 + (int8_t)pstub[17] == 37);
+        /* je  target: 23 + (int8_t)pstub[22] == 37 (ret) */
+        assert(23 + (int8_t)pstub[22] == 37);
+        memcpy(&imm, pstub + 27, 8);
+        assert(imm == btn_va);
+        assert(pstub[37] == 0xc3);
+        for (size_t i = 38; i < sizeof(pstub); i++)
+            assert(pstub[i] == 0x90);
+
+        build_exec_cnt_stub(estub, cnt_va, orig_va);
+        assert(estub[0] == 0x48 && estub[1] == 0xb8);
+        memcpy(&imm, estub + 2, 8);
+        assert(imm == cnt_va);
+        assert(estub[10] == 0xf0 && estub[11] == 0xff && estub[12] == 0x00);
+        assert(estub[13] == 0x48 && estub[14] == 0xb8);
+        memcpy(&imm, estub + 15, 8);
+        assert(imm == orig_va);
+        assert(estub[23] == 0xff && estub[24] == 0xe0);
+        for (size_t i = 25; i < sizeof(estub); i++)
+            assert(estub[i] == 0x90);
+    }
+
+    /* 5. fg_hook_pad_got_slots(): already-hooked guard, scePadReadState preference, rollback */
+    {
+        const uint64_t cave_va = 0x0000000900010000ull;
+        const uint64_t fn_rs   = 0x0000000820001111ull;
+        const uint64_t fn_rd   = 0x0000000820002222ull;
+        const uint64_t hook_rs = cave_va + FG_ENTRY_PAD_READ_STATE;
+        const uint64_t slot_rd_off = 0x0080u; /* earlier slot in GOT */
+        const uint64_t slot_rs_off = 0x0100u; /* later slot in GOT */
+        uint64_t v = 0;
+
+        /* 5a. Both scePadRead (earlier) and scePadReadState (later) present:
+         * must prefer scePadReadState and never touch scePadRead. */
+        mock_reset();
+        fg_host_reset_session();
+        memcpy(g_mem + MOCK_GOT_OFF + slot_rd_off, &fn_rd, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + slot_rs_off, &fn_rs, 8);
+        memcpy(g_mem + MOCK_PAD_SYM_OFF, &fn_rs, 8);
+        assert(fg_hook_pad_got_slots(1u, MOCK_BASE, cave_va, fn_rs, fn_rd) == 1);
+        memcpy(&v, g_mem + MOCK_GOT_OFF + slot_rs_off, 8);
+        assert(v == hook_rs);
+        memcpy(&v, g_mem + MOCK_GOT_OFF + slot_rd_off, 8);
+        assert(v == fn_rd);
+        memcpy(&v, g_mem + MOCK_PAD_SYM_OFF, 8);
+        assert(v == fn_rs);
+
+        /* 5b. Re-scan after session reset when scePadReadState is ALREADY hooked and
+         * scePadRead is ALSO in GOT: must detect hook_rs and NEVER overwrite fn_pad_read_state
+         * with scePadRead! (Regression test for P0/P1 #6.1) */
+        g_fg_pad_hooked = 0;
+        g_write_calls = 0;
+        assert(fg_hook_pad_got_slots(1u, MOCK_BASE, cave_va, fn_rs, fn_rd) == 1);
+        assert(g_write_calls == 0);
+        memcpy(&v, g_mem + MOCK_PAD_SYM_OFF, 8);
+        assert(v == fn_rs);
+        memcpy(&v, g_mem + MOCK_GOT_OFF + slot_rd_off, 8);
+        assert(v == fn_rd);
+
+        /* 5c. Fault injection: readback mismatch on GOT slot must roll back BOTH slot and sym_va */
+        mock_reset();
+        fg_host_reset_session();
+        {
+            uint64_t prev_sym = 0x00000008dead0000ull;
+            memcpy(g_mem + MOCK_GOT_OFF + slot_rd_off, &fn_rd, 8);
+            memcpy(g_mem + MOCK_PAD_SYM_OFF, &prev_sym, 8);
+            /* call 0 = write sym_va (succeeds), call 1 = write GOT slot (corrupted -> mismatch) */
+            g_corrupt_write_at_call = 1;
+            assert(fg_hook_pad_got_slots(1u, MOCK_BASE, cave_va, fn_rs, fn_rd) == 0);
+            assert(g_fg_pad_hooked == 0);
+            memcpy(&v, g_mem + MOCK_GOT_OFF + slot_rd_off, 8);
+            assert(v == fn_rd);      /* slot restored */
+            memcpy(&v, g_mem + MOCK_PAD_SYM_OFF, 8);
+            assert(v == prev_sym);   /* sym_va restored */
+        }
+    }
+
+    /* 6. fg_commit_vo_gots() mandatory GetFlipStatus rollback & fg_runtime_cave_va() */
+    {
+        const uint64_t cave_va = 0x0000000900020000ull;
+        struct fg_rt_syms syms;
+        uint64_t v = 0;
+
+        memset(&syms, 0, sizeof(syms));
+        syms.fn_reg_bufs2     = 0x0000000830001000ull;
+        syms.fn_submit_flip   = 0x0000000830002000ull;
+        syms.fn_set_flip_rate = 0x0000000830003000ull;
+        syms.fn_get_flip_st   = 0x0000000830004000ull;
+
+        /* 6a. Happy path + fg_runtime_cave_va() detection */
+        mock_reset();
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_REG_BUFS2_GOT_RVA - FORCE120_GOT_START), &syms.fn_reg_bufs2, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_SUBMIT_FLIP_GOT_RVA - FORCE120_GOT_START), &syms.fn_submit_flip, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_SET_FLIP_RATE_GOT_RVA - FORCE120_GOT_START), &syms.fn_set_flip_rate, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_GET_FLIP_STATUS_GOT_RVA - FORCE120_GOT_START), &syms.fn_get_flip_st, 8);
+        assert(fg_runtime_cave_va(1u, MOCK_BASE) == 0ull);
+        assert(fg_commit_vo_gots(1u, MOCK_BASE, cave_va, &syms) == 1);
+        assert(fg_runtime_cave_va(1u, MOCK_BASE) == cave_va);
+
+        /* 6b. GetFlipStatus write corrupted (call 3) -> MUST roll back ALL 4 GOT slots! */
+        mock_reset();
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_REG_BUFS2_GOT_RVA - FORCE120_GOT_START), &syms.fn_reg_bufs2, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_SUBMIT_FLIP_GOT_RVA - FORCE120_GOT_START), &syms.fn_submit_flip, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_SET_FLIP_RATE_GOT_RVA - FORCE120_GOT_START), &syms.fn_set_flip_rate, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_GET_FLIP_STATUS_GOT_RVA - FORCE120_GOT_START), &syms.fn_get_flip_st, 8);
+        /* call 0 = RegBufs2, call 1 = SubmitFlip, call 2 = SetFlipRate, call 3 = GetFlipStatus */
+        g_corrupt_write_at_call = 3;
+        assert(fg_commit_vo_gots(1u, MOCK_BASE, cave_va, &syms) == 0);
+        memcpy(&v, g_mem + MOCK_GOT_OFF + (VO_REG_BUFS2_GOT_RVA - FORCE120_GOT_START), 8);
+        assert(v == syms.fn_reg_bufs2);
+        memcpy(&v, g_mem + MOCK_GOT_OFF + (VO_SUBMIT_FLIP_GOT_RVA - FORCE120_GOT_START), 8);
+        assert(v == syms.fn_submit_flip);
+        memcpy(&v, g_mem + MOCK_GOT_OFF + (VO_SET_FLIP_RATE_GOT_RVA - FORCE120_GOT_START), 8);
+        assert(v == syms.fn_set_flip_rate);
+        memcpy(&v, g_mem + MOCK_GOT_OFF + (VO_GET_FLIP_STATUS_GOT_RVA - FORCE120_GOT_START), 8);
+        assert(v == syms.fn_get_flip_st);
+        assert(fg_runtime_cave_va(1u, MOCK_BASE) == 0ull);
+
+        /* 6c. SetFlipRate write corrupted (call 2) -> SetFlipRate rolled back, mandatory 3 succeed */
+        mock_reset();
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_REG_BUFS2_GOT_RVA - FORCE120_GOT_START), &syms.fn_reg_bufs2, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_SUBMIT_FLIP_GOT_RVA - FORCE120_GOT_START), &syms.fn_submit_flip, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_SET_FLIP_RATE_GOT_RVA - FORCE120_GOT_START), &syms.fn_set_flip_rate, 8);
+        memcpy(g_mem + MOCK_GOT_OFF + (VO_GET_FLIP_STATUS_GOT_RVA - FORCE120_GOT_START), &syms.fn_get_flip_st, 8);
+        g_corrupt_write_at_call = 2;
+        assert(fg_commit_vo_gots(1u, MOCK_BASE, cave_va, &syms) == 1);
+        memcpy(&v, g_mem + MOCK_GOT_OFF + (VO_SET_FLIP_RATE_GOT_RVA - FORCE120_GOT_START), 8);
+        assert(v == syms.fn_set_flip_rate); /* rolled back cleanly */
+        memcpy(&v, g_mem + MOCK_GOT_OFF + (VO_GET_FLIP_STATUS_GOT_RVA - FORCE120_GOT_START), 8);
+        assert(v == cave_va + FG_ENTRY_GET_FLIP_STATUS);
+    }
+
+#ifdef FG_PM4_INIT_TABLE
+    /* 7. fg_fill_syms_tables() RELRO pm4_init[50] + res_desc[3][14] ABI check */
+    {
+        struct fg_rt_syms syms;
+        memset(&syms, 0, sizeof(syms));
+        fg_fill_syms_tables(&syms);
+        assert(offsetof(struct fg_rt_syms, pm4_init) == 0x1530u);
+        assert(offsetof(struct fg_rt_syms, res_desc) == 0x15f8u);
+        assert(offsetof(struct fg_rt_syms, fn_pad_read_state) == 0x16a0u);
+        assert(syms.pm4_init[0]  == 0xc0027602u); /* SET_SH_REG COMPUTE_PGM_LO/HI */
+        assert(syms.pm4_init[31] == 0x00000004u); /* ACQUIRE_MEM 1 KB range COHER_SIZE */
+        assert(syms.pm4_init[36] == 0x000053a0u); /* ACQUIRE_MEM ranged GL2_INV + GL1/GLV/GLK/GLM */
+        assert(syms.pm4_init[42] == 0xc0064900u); /* PKT3_RELEASE_MEM */
+        assert(syms.pm4_init[43] == 0x0620e528u); /* CS_DONE EOP + GL2_WB (no GL2_INV) + GL1/GLV/GLM */
+        assert(syms.pm4_init[44] == 0x23010000u); /* P2-1 INT_SEL=3 write confirm */
+        assert(syms.res_desc[0][1] == 3839u && syms.res_desc[0][2] == 2159u); /* 4K */
+        assert(syms.res_desc[1][1] == 2559u && syms.res_desc[1][2] == 1439u); /* 1440p */
+        assert(syms.res_desc[2][1] == 1919u && syms.res_desc[2][2] == 1079u); /* 1080p */
+    }
+#endif
+}
+
+int main(void) {
+    test_transactional_hooks();
+    test_heap_rollback();
+    test_compat_layer();
+    test_pp_flags_abi();
+    test_pause120_and_config_save();
+    test_fg_host_helpers();
+    printf("all hardening, fault-injection & compat tests passed\n");
+    return 0;
+}

@@ -201,11 +201,63 @@ static void handle_client(int cfd, struct vt_state *st) {
         return;
     }
 
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/log") == 0) {
+        FILE *f = fopen(VT_LOG_PATH, "rb");
+        if (!f) {
+            send_response(cfd, "200 OK", "text/plain; charset=utf-8", "(no log yet)\n", 13);
+            return;
+        }
+        char raw[12288], clean[12288];
+        size_t n = 0, out_i = 0, i;
+        if (fseek(f, 0, SEEK_END) == 0) {
+            long sz = ftell(f);
+            if (sz > (long)(sizeof(raw) - 1u))
+                fseek(f, sz - (long)(sizeof(raw) - 1u), SEEK_SET);
+            else
+                fseek(f, 0, SEEK_SET);
+        }
+        n = fread(raw, 1, sizeof(raw) - 1u, f);
+        fclose(f);
+        raw[n] = '\0';
+        /* Redact http://<LAN-IP>: -> http://<PS5-IP>: before returning to browser */
+        for (i = 0; i < n && out_i + 16u < sizeof(clean); ) {
+            if (i + 7u < n && memcmp(raw + i, "http://", 7) == 0) {
+                size_t j = i + 7u;
+                int dots = 0;
+                while (j < n && ((raw[j] >= '0' && raw[j] <= '9') || raw[j] == '.')) {
+                    if (raw[j] == '.') dots++;
+                    j++;
+                }
+                if (dots == 3 && j < n && raw[j] == ':') {
+                    memcpy(clean + out_i, "http://<PS5-IP>", 15);
+                    out_i += 15u;
+                    i = j;
+                    continue;
+                }
+            }
+            clean[out_i++] = raw[i++];
+        }
+        send_response(cfd, "200 OK", "text/plain; charset=utf-8", clean, out_i);
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 && strncmp(path, "/api/diagnostics", 16) == 0) {
+        extern int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run);
+        char out[1024];
+        int dry = (strstr(path, "dry_run=1") != NULL) ? 1 : 0;
+        int len = vt_bridge_diagnostics_json(out, sizeof(out), dry);
+        if (len < 0) len = 0;
+        if ((size_t)len >= sizeof(out)) len = (int)sizeof(out) - 1;
+        send_response(cfd, "200 OK", "application/json", out, (size_t)len);
+        return;
+    }
+
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
-        char sl_json[512], cfg_json[768], cam_json[128], out[2800];
+        char sl_json[512], cfg_json[768], cam_json[128], cwarn[256], out[3072];
         vt_sliders_to_json(&st->sliders, sl_json, sizeof(sl_json));
         vt_config_to_json(&st->cfg, cfg_json, sizeof(cfg_json));
         vt_camera_to_json(&st->cam, cam_json, sizeof(cam_json));
+        vt_check_compat(&st->cfg, st->is_pro, cwarn, sizeof(cwarn));
         int len = snprintf(out, sizeof(out),
             "{\"version\":\"%s\",\"game_attached\":%d,\"pid\":%d,"
             "\"live_fps\":%.1f,\"frame_count\":%llu,\"auto_lod\":%.2f,\"drs_pct\":%u,"
@@ -216,7 +268,7 @@ static void handle_client(int cfd, struct vt_state *st) {
             "\"lfc_rate\":%d,\"lfc_changes\":%u,"
             "\"cpu_temp_c\":%d,\"soc_temp_c\":%d,\"is_pro\":%d,"
             "\"fw_str\":\"%x.%02x\",\"hz120\":%d,\"vrr_on\":%d,\"vrr_min_hz\":%u,\"vrr_max_hz\":%u,\"fg_conflict\":%d,"
-            "\"title_id\":\"%s\","
+            "\"title_id\":\"%s\",\"compat_warn\":\"%s\","
             "\"camera\":%s,\"sliders\":%s,\"config\":%s}",
             VT_VERSION, st->game_attached ? 1 : 0, st->game_pid,
             (double)st->live_fps, (unsigned long long)st->shm.frame_count,
@@ -228,7 +280,7 @@ static void handle_client(int cfd, struct vt_state *st) {
             st->cpu_temp_c, st->soc_temp_c, st->is_pro,
             st->fw_ver >> 24, (st->fw_ver >> 16) & 0xffu,
             st->hz120_active, st->vrr_on, (unsigned)st->vrr_min_hz, (unsigned)st->vrr_max_hz, st->fg_cave_conflict,
-            st->title_id[0] ? st->title_id : "",
+            st->title_id[0] ? st->title_id : "", cwarn,
             cam_json, sl_json, cfg_json);
         if (len > 0) {
             if (len >= (int)sizeof(out)) len = (int)sizeof(out) - 1;

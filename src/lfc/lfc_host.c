@@ -21,10 +21,13 @@ static uint64_t read_got(uint32_t pid, uint64_t slot) {
     return proc_read(pid, slot, (uint8_t *)&va, 8) ? 0 : va;
 }
 
-static int hook_got(uint32_t pid, uint64_t slot, uint64_t target) {
+static int hook_got(uint32_t pid, uint64_t slot, uint64_t orig, uint64_t target) {
     uint64_t rb = 0;
-    return proc_write(pid, slot, (const uint8_t *)&target, 8) ||
-           proc_read(pid, slot, (uint8_t *)&rb, 8) || rb != target;
+    if (!proc_write(pid, slot, (const uint8_t *)&target, 8) &&
+        !proc_read(pid, slot, (uint8_t *)&rb, 8) && rb == target)
+        return 0;
+    proc_write(pid, slot, (const uint8_t *)&orig, 8);
+    return -1;
 }
 
 static int lfc_set_off(uint32_t pid, uint64_t base, uint32_t off) {
@@ -69,6 +72,10 @@ int lfc_runtime_start(uint32_t pid, uint64_t base) {
      * at that runtime's hooks: go in front of them and chain cleanly. */
     cur_fst = read_got(pid, base + VO_GET_FLIP_STATUS_GOT_RVA);
     ctx.fn_next_flip_rate = read_got(pid, base + VO_SET_FLIP_RATE_GOT_RVA);
+    if ((cur_fst == 0ull && ctx.fn_next_flip_rate == 0ull) || kill((pid_t)pid, 0) != 0) {
+        logmsg("INFO", "lfc: GTAVI exited before install (GOT unreadable); skipped");
+        return 0;
+    }
     fg_cave = fg_runtime_cave_va(pid, base);
     if ((cur_fst != ctx.fn_get_flip_st &&
          (!fg_cave || cur_fst != fg_cave + FG_ENTRY_GET_FLIP_STATUS)) ||
@@ -83,7 +90,7 @@ int lfc_runtime_start(uint32_t pid, uint64_t base) {
         ctx.fn_get_flip_st = cur_fst; /* chain into FrameGen's GetFlipStatus hook */
 
     memcpy(blob, LFC_RUNTIME_BLOB, sizeof(blob));
-    if (patch_fg_blob_base(blob, sizeof(blob), base, &magic_off) <= 0 ||
+    if (patch_fg_blob_base(blob, sizeof(blob), base, &magic_off) != 1 ||
         !find_clean_exec_cave(pid, base, blob, sizeof(blob), magic_off, &cave_va)) {
         logmsg("WARN", "lfc: no clean PF_X cave for the %u B blob",
                (unsigned)sizeof(blob));
@@ -95,13 +102,32 @@ int lfc_runtime_start(uint32_t pid, uint64_t base) {
         game_lock >= 1u && game_lock <= LFC_MAX_RATE + 1u)
         ctx.game_flip_rate = (int32_t)game_lock - 1;
 
-    if (proc_write(pid, base + LFC_RT_CTX_RVA, (const uint8_t *)&ctx, (uint32_t)sizeof(ctx)) ||
-        proc_write(pid, cave_va, blob, (uint32_t)sizeof(blob)) ||
-        proc_read(pid, cave_va, cur_blob, (uint32_t)sizeof(cur_blob)) ||
-        memcmp(cur_blob, blob, sizeof(blob)) ||
-        hook_got(pid, base + VO_SET_FLIP_RATE_GOT_RVA, cave_va + LFC_ENTRY_SET_FLIP_RATE) ||
-        hook_got(pid, base + VO_GET_FLIP_STATUS_GOT_RVA, cave_va + LFC_ENTRY_GET_FLIP_STATUS)) {
-        logmsg("WARN", "lfc: writing the runtime or its hooks failed (cave 0x%llx)",
+    if (proc_write(pid, base + LFC_RT_CTX_RVA, (const uint8_t *)&ctx, (uint32_t)sizeof(ctx))) {
+        logmsg("WARN", "lfc: writing runtime ctx failed");
+        return 0;
+    }
+    /* Skip redundant proc_write onto a live cave when it already matches our blob. */
+    if (proc_read(pid, cave_va, cur_blob, (uint32_t)sizeof(cur_blob)) ||
+        region_clean_or_matches(cur_blob, blob, sizeof(blob)) != 1) {
+        if (proc_write(pid, cave_va, blob, (uint32_t)sizeof(blob)) ||
+            proc_read(pid, cave_va, cur_blob, (uint32_t)sizeof(cur_blob)) ||
+            memcmp(cur_blob, blob, sizeof(blob))) {
+            logmsg("WARN", "lfc: writing runtime blob failed (cave 0x%llx)",
+                   (unsigned long long)cave_va);
+            return 0;
+        }
+    }
+    if (hook_got(pid, base + VO_SET_FLIP_RATE_GOT_RVA,
+                 ctx.fn_next_flip_rate, cave_va + LFC_ENTRY_SET_FLIP_RATE)) {
+        logmsg("WARN", "lfc: SetFlipRate GOT hook failed (cave 0x%llx)",
+               (unsigned long long)cave_va);
+        return 0;
+    }
+    if (hook_got(pid, base + VO_GET_FLIP_STATUS_GOT_RVA,
+                 cur_fst, cave_va + LFC_ENTRY_GET_FLIP_STATUS)) {
+        proc_write(pid, base + VO_SET_FLIP_RATE_GOT_RVA,
+                   (const uint8_t *)&ctx.fn_next_flip_rate, 8);
+        logmsg("WARN", "lfc: GetFlipStatus GOT hook failed; rolled back SetFlipRate (cave 0x%llx)",
                (unsigned long long)cave_va);
         return 0;
     }

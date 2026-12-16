@@ -7,6 +7,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+static enum heap_op_state s_heap_state = HEAP_OP_IDLE;
+
+enum heap_op_state heap_last_op_state(void) { return s_heap_state; }
+void heap_reset_op_state(void) { s_heap_state = HEAP_OP_IDLE; }
+
+static int heap_write_verify(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
+    uint8_t rb[16];
+    if (len > sizeof(rb))
+        return 0;
+    if (proc_write(pid, addr, data, len) || proc_read(pid, addr, rb, len))
+        return 0;
+    return memcmp(rb, data, len) == 0;
+}
+
 int verify_main_pool(uint32_t pid, uint64_t base, const char *tag) {
     uint8_t q[8];
     unsigned i;
@@ -25,24 +39,38 @@ int verify_main_pool(uint32_t pid, uint64_t base, const char *tag) {
 
 int write_main_pool(uint32_t pid, uint64_t base, uint64_t pool_new, const char *tag) {
     uint8_t orig[10][8];
-    uint8_t q[8], cur[8];
+    uint8_t q[8];
     unsigned i, j;
+    if (s_heap_state == HEAP_OP_FAILED_RECOVERY) {
+        logmsg("WARN", "%s: blocked due to prior FAILED_RECOVERY", tag);
+        return 0;
+    }
     for (i = 0; i < 10; i++) {
         if (proc_read(pid, base + POOL_RVAS[i], orig[i], 8)) {
             logmsg("WARN", "%s: main pool pre-read %u failed", tag, i);
             return 0;
         }
     }
+    s_heap_state = HEAP_OP_PREPARED;
     memcpy(q, &pool_new, 8);
+    s_heap_state = HEAP_OP_APPLYING;
     for (i = 0; i < 10; i++) {
-        if (proc_write(pid, base + POOL_RVAS[i], q, 8) ||
-            proc_read(pid, base + POOL_RVAS[i], cur, 8) || memcmp(cur, q, 8)) {
+        if (!heap_write_verify(pid, base + POOL_RVAS[i], q, 8)) {
+            int rb_ok = 1;
+            s_heap_state = HEAP_OP_ROLLBACK;
             logmsg("WARN", "%s: main pool write %u failed (rolling back %u slot(s))", tag, i, i + 1u);
-            for (j = 0; j <= i; j++)
-                proc_write(pid, base + POOL_RVAS[j], orig[j], 8);
+            for (j = 0; j <= i; j++) {
+                if (!heap_write_verify(pid, base + POOL_RVAS[j], orig[j], 8))
+                    rb_ok = 0;
+            }
+            if (!rb_ok) {
+                s_heap_state = HEAP_OP_FAILED_RECOVERY;
+                logmsg("WARN", "%s: FAILED_RECOVERY (main pool rollback readback mismatch)", tag);
+            }
             return 0;
         }
     }
+    s_heap_state = HEAP_OP_COMMITTED;
     return 1;
 }
 
@@ -119,47 +147,68 @@ int apply_highres_heap(uint32_t pid, uint64_t base, uint32_t heap_pages, uint32_
         uint64_t h2_stock = HEAP2_STOCK;
         for (i = 0; i < 2; i++) {
             put32le(imm, (uint32_t)((int32_t)NEW_ARRAY_RVA - (int32_t)(lea_rva[i] + 7u)));
-            if (proc_write(pid, base + lea_rva[i] + 3u, imm, 4) ||
-                proc_read(pid, base + lea_rva[i] + 3u, cur, 4) || memcmp(cur, imm, 4)) {
+            if (!heap_write_verify(pid, base + lea_rva[i] + 3u, imm, 4)) {
                 unsigned j;
+                int rb_ok = 1;
+                s_heap_state = HEAP_OP_ROLLBACK;
                 logmsg("WARN", "page array lea %u write failed (rolling back)", i);
                 for (j = 0; j < i; j++)
-                    proc_write(pid, base + lea_rva[j] + 3u, lea_orig[j], 4);
-                write_main_pool(pid, base, POOL_STOCK, "pro_highres_rb");
+                    if (!heap_write_verify(pid, base + lea_rva[j] + 3u, lea_orig[j], 4))
+                        rb_ok = 0;
+                if (!write_main_pool(pid, base, POOL_STOCK, "pro_highres_rb"))
+                    rb_ok = 0;
+                if (!rb_ok) {
+                    s_heap_state = HEAP_OP_FAILED_RECOVERY;
+                    logmsg("WARN", "pro_highres: FAILED_RECOVERY during lea rollback");
+                }
                 return 0;
             }
         }
         memcpy(q, &h2, 8);
-        if (proc_write(pid, base + HEAP2_RVA, q, 8) ||
-            proc_read(pid, base + HEAP2_RVA, cur, 8) || memcmp(cur, q, 8)) {
+        if (!heap_write_verify(pid, base + HEAP2_RVA, q, 8)) {
+            int rb_ok = 1;
+            s_heap_state = HEAP_OP_ROLLBACK;
             logmsg("WARN", "heap 2 write failed (rolling back)");
-            proc_write(pid, base + lea_rva[0] + 3u, lea_orig[0], 4);
-            proc_write(pid, base + lea_rva[1] + 3u, lea_orig[1], 4);
-            write_main_pool(pid, base, POOL_STOCK, "pro_highres_rb");
+            if (!heap_write_verify(pid, base + lea_rva[0] + 3u, lea_orig[0], 4)) rb_ok = 0;
+            if (!heap_write_verify(pid, base + lea_rva[1] + 3u, lea_orig[1], 4)) rb_ok = 0;
+            if (!write_main_pool(pid, base, POOL_STOCK, "pro_highres_rb")) rb_ok = 0;
+            if (!rb_ok) {
+                s_heap_state = HEAP_OP_FAILED_RECOVERY;
+                logmsg("WARN", "pro_highres: FAILED_RECOVERY during heap 2 rollback");
+            }
             return 0;
         }
         logmsg("OK", "page array moved, heap 2 %llu -> %llu MB",
                (unsigned long long)(HEAP2_STOCK >> 20), (unsigned long long)(h2 >> 20));
         put32le(imm, heap_pages);
-        if (proc_write(pid, base + HEAP_PAGES_RVA, imm, 4) ||
-            proc_read(pid, base + HEAP_PAGES_RVA, cur, 4) || memcmp(cur, imm, 4)) {
+        if (!heap_write_verify(pid, base + HEAP_PAGES_RVA, imm, 4)) {
+            int rb_ok = 1;
+            s_heap_state = HEAP_OP_ROLLBACK;
             logmsg("WARN", "heap size write failed (rolling back)");
             memcpy(q, &h2_stock, 8);
-            proc_write(pid, base + HEAP2_RVA, q, 8);
-            proc_write(pid, base + lea_rva[0] + 3u, lea_orig[0], 4);
-            proc_write(pid, base + lea_rva[1] + 3u, lea_orig[1], 4);
-            write_main_pool(pid, base, POOL_STOCK, "pro_highres_rb");
+            if (!heap_write_verify(pid, base + HEAP2_RVA, q, 8)) rb_ok = 0;
+            if (!heap_write_verify(pid, base + lea_rva[0] + 3u, lea_orig[0], 4)) rb_ok = 0;
+            if (!heap_write_verify(pid, base + lea_rva[1] + 3u, lea_orig[1], 4)) rb_ok = 0;
+            if (!write_main_pool(pid, base, POOL_STOCK, "pro_highres_rb")) rb_ok = 0;
+            if (!rb_ok) {
+                s_heap_state = HEAP_OP_FAILED_RECOVERY;
+                logmsg("WARN", "pro_highres: FAILED_RECOVERY during heap size rollback");
+            }
             return 0;
         }
     } else {
         put32le(imm, heap_pages);
-        if (proc_write(pid, base + HEAP_PAGES_RVA, imm, 4) ||
-            proc_read(pid, base + HEAP_PAGES_RVA, cur, 4) || memcmp(cur, imm, 4)) {
+        if (!heap_write_verify(pid, base + HEAP_PAGES_RVA, imm, 4)) {
+            s_heap_state = HEAP_OP_ROLLBACK;
             logmsg("WARN", "heap size write failed (rolling back)");
-            write_main_pool(pid, base, POOL_STOCK, "pro_highres_rb");
+            if (!write_main_pool(pid, base, POOL_STOCK, "pro_highres_rb")) {
+                s_heap_state = HEAP_OP_FAILED_RECOVERY;
+                logmsg("WARN", "pro_highres: FAILED_RECOVERY during pool rollback");
+            }
             return 0;
         }
     }
+    s_heap_state = HEAP_OP_COMMITTED;
     logmsg("OK", "render heap %u -> %u MB, main pool %llu -> %llu MB",
            HEAP_PAGES_STOCK / 16u, heap_pages / 16u,
            (unsigned long long)(POOL_STOCK >> 20), (unsigned long long)(pool_new >> 20));
@@ -215,22 +264,31 @@ int apply_base_highres_heap(uint32_t pid, uint64_t base, uint32_t base_highres,
         return 0;
     h2 = BASE_HEAP2_STOCK + heap2_add;
     memcpy(q, &h2, 8);
-    if (proc_write(pid, base + BASE_HEAP2_RVA, q, 8) ||
-        proc_read(pid, base + BASE_HEAP2_RVA, cur, 8) || memcmp(cur, q, 8)) {
+    if (!heap_write_verify(pid, base + BASE_HEAP2_RVA, q, 8)) {
+        s_heap_state = HEAP_OP_ROLLBACK;
         logmsg("WARN", "base_highres: base heap 2 write failed (rolling back)");
-        write_main_pool(pid, base, POOL_STOCK, "base_highres_rb");
+        if (!write_main_pool(pid, base, POOL_STOCK, "base_highres_rb")) {
+            s_heap_state = HEAP_OP_FAILED_RECOVERY;
+            logmsg("WARN", "base_highres: FAILED_RECOVERY during pool rollback");
+        }
         return 0;
     }
     put32le(imm, target_pages);
-    if (proc_write(pid, base + BASE_HEAP_PAGES_RVA, imm, 4) ||
-        proc_read(pid, base + BASE_HEAP_PAGES_RVA, cur, 4) || memcmp(cur, imm, 4)) {
+    if (!heap_write_verify(pid, base + BASE_HEAP_PAGES_RVA, imm, 4)) {
         uint64_t h2_stock = BASE_HEAP2_STOCK;
+        int rb_ok = 1;
+        s_heap_state = HEAP_OP_ROLLBACK;
         logmsg("WARN", "base_highres: base transient heap write failed (rolling back)");
         memcpy(q, &h2_stock, 8);
-        proc_write(pid, base + BASE_HEAP2_RVA, q, 8);
-        write_main_pool(pid, base, POOL_STOCK, "base_highres_rb");
+        if (!heap_write_verify(pid, base + BASE_HEAP2_RVA, q, 8)) rb_ok = 0;
+        if (!write_main_pool(pid, base, POOL_STOCK, "base_highres_rb")) rb_ok = 0;
+        if (!rb_ok) {
+            s_heap_state = HEAP_OP_FAILED_RECOVERY;
+            logmsg("WARN", "base_highres: FAILED_RECOVERY during transient heap rollback");
+        }
         return 0;
     }
+    s_heap_state = HEAP_OP_COMMITTED;
     logmsg("OK", "base_highres: transient %u -> %u MB, heap 2 %llu -> %llu MB, main pool %llu -> %llu MB",
            BASE_HEAP_PAGES_STOCK / 16u, target_pages / 16u,
            (unsigned long long)(BASE_HEAP2_STOCK >> 20), (unsigned long long)(h2 >> 20),

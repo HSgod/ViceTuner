@@ -1,6 +1,6 @@
 # Recommended Settings (`config.txt` / Web UI)
 
-All presets below are available as **one-click buttons** in the **ViceTuner Web UI** (`http://<PS5-IP>:6160` → **Performance** tab), or you can copy any preset into `/data/vicetuner/config.txt` over FTP *(legacy `/data/gtavi-unlockfps/fps.txt` configs are migrated automatically on first run; see **[SETUP.md](SETUP.md)** for the full option list)*. ViceTuner stays resident in the background, so changes take effect automatically the next time you restart GTAVI without resending the payload.
+All presets below are available as **one-click buttons** in the **ViceTuner Web UI** (`http://<PS5-IP>:6160` → **Quick** tab), or you can copy any preset into `/data/vicetuner/config.txt` over FTP *(legacy `/data/gtavi-unlockfps/fps.txt` configs are migrated automatically on first run; see **[SETUP.md](SETUP.md)** for the full option list)*. ViceTuner stays resident in the background, so changes take effect automatically the next time you restart GTAVI without resending the payload.
 
 > **Memory limit for high `res_pct`:** With default settings, going above **`67%`** on base PS5 Fat/Slim or **`66%`** on PS5 Pro will crash the game on startup due to its built-in memory limit (even with `output_res=1440` or `1080`). To go higher (e.g. `70`–`100`), enable **`pro_highres=1`** (PS5 Pro, 4K output — see preset 4) or **`base_highres=1`** *(experimental, base PS5)* and load the payload **before** starting the game.
 
@@ -22,7 +22,7 @@ low_volumetric=1
 fg=1
 fg_mode=1
 ```
-* **Best FrameGen experience on base PS5 (120 Hz VRR):** locks a rock-solid **`40.00 FPS`** base (`25.0 ms`) at **`1920×1080` → `TAA2U` 4K** and doubles output to **`80 FPS`**. Uses **Smooth 2x (`fg_mode=1`, default)** for the cleanest image with reduced ghosting; switch live in the Web UI (or via `L1 + R1 + D-Pad Up`) to **Low-Latency 2x (`fg_mode=0`)** for 0 ms holdback + DualSense ATW, or **Smooth 3x (`fg_mode=2`)** for experimental `40 → 120 FPS` on 120 Hz. Optional live add-ons: **`reflex=1`** (PS5 Reflex / Anti-Lag) and **`fg_sharpness=35`** (native PS5 GPU RCAS sharpening). *(Enable `fg=1` before launching GTAVI to reserve the 64 MB buffer.)*
+* **Best FrameGen experience on base PS5 (120 Hz VRR):** locks a rock-solid **`40.00 FPS`** base (`25.0 ms`) at **`1920×1080` → `TAA2U` 4K** and doubles output to **`80 FPS`**. Uses **Smooth 2x (`fg_mode=1`, default)** for the cleanest image with minimal ghosting; switch live in the Web UI (or via `L1 + R1 + D-Pad Up`) to **Low-Latency 2x (`fg_mode=0`)** for 0 ms holdback + DualSense ATW, or **Smooth 3x (`fg_mode=2`)** for `40 → 120` / `30 → 90 FPS` on 120 Hz. Optional live add-ons: **`reflex=1`** (PS5 Reflex / Anti-Lag) and **`fg_sharpness=35`** (native PS5 GPU RCAS sharpening). *(Enable `fg=1` before launching GTAVI to reserve the 64 MB buffer.)*
 * Light visual cuts (`low_shadows=1`, `low_reflections=1`, `low_volumetric=1`, `lod_scale=80`) keep GPU headroom free so dense city scenes don't drop below 40 FPS or starve the FG shader.
 
 ### 2. Smooth 60 FPS via Frame Generation (`30 → 60 FPS`, 60 Hz TVs)
@@ -77,7 +77,7 @@ motion_blur=0
 fg=1
 fg_mode=1
 ```
-* Locks a rock-solid **`40.00 FPS`** base at **`2304×1296` → PSSR 4K** and doubles output to **`80 FPS`** natively on the GPU (`fg=1`, enable before launching GTAVI). Uses **Smooth 2x (`fg_mode=1`, default)** for the cleanest image; switch live (Web UI or `L1 + R1 + D-Pad Up`) to **Low-Latency 2x (`fg_mode=0`)** or experimental **Smooth 3x (`fg_mode=2`, `40 → 120 FPS` on 120 Hz)**, and optionally enable **`reflex=1`** / **`fg_sharpness=35`**. On **60 Hz TVs**, set `fps=30` and `fg_mode=1` (`30 → 60` Smooth).
+* Locks a rock-solid **`40.00 FPS`** base at **`2304×1296` → PSSR 4K** and doubles output to **`80 FPS`** natively on the GPU (`fg=1`, enable before launching GTAVI). Uses **Smooth 2x (`fg_mode=1`, default)** for the cleanest image; switch live (Web UI or `L1 + R1 + D-Pad Up`) to **Low-Latency 2x (`fg_mode=0`)** or **Smooth 3x (`fg_mode=2`, `40 → 120` / `30 → 90 FPS` on 120 Hz)**, and optionally enable **`reflex=1`** / **`fg_sharpness=35`**. On **60 Hz TVs**, set `fps=30` and `fg_mode=1` (`30 → 60` Smooth).
 
 ### 2. Locked 40 FPS on 120 Hz Displays *(Recommended — Native, No FG)*
 ```ini
@@ -111,7 +111,7 @@ pro_highres=1
 ```
 * **`3072×1728` → PSSR 4K** with full-res RT. `fps=40` uses built-in 120 Hz on 120 Hz displays; on 60 Hz TVs use `fps=30`, `refresh_hz=60`.
 * `pro_highres=1` enlarges the render heaps that cause the `67%+` crash (`0x08930da7`) and takes the memory from the main pool. Load the payload **before** starting GTAVI, or it falls back to `2532×1424`.
-* Up to `res_pct=90` tested clean. `85%+` dips below 30 FPS; `100%` boots but leaves almost no main pool headroom.
+* Up to `res_pct=90` tested clean (`<=90%` recommended). `85%+` dips below 30 FPS; `100%` leaves minimal main pool headroom and risks out-of-memory crashes in heavy scenes.
 
 ---
 
@@ -161,9 +161,9 @@ FPS varies heavily by location (indoors / beach vs dense city driving). Typical 
 All tweaks below can be combined with any preset above (load the payload **before** starting GTAVI; see **[SETUP.md](SETUP.md)** for full details):
 
 * **`fg=1`** *(Enable before launch)* — enables native PS5 Frame Generation (must be enabled before launching GTAVI so ViceTuner can reserve 64 MB from the Main Pool and register the 3rd and 4th swapchain buffers (`buf[2]` & `buf[3]`) at boot; once launched with `fg=1`, pausing/resuming FG works live).
-* **`fg_mode=1` / `0` / `2`** *(Live, default `1` = Smooth 2x)* — selects the Frame Generation engine live in Web UI (**Performance -> Frame Generation** or `L1 + R1 + D-Pad Up`): `1` = **Smooth 2x** (default: bidirectional `N-1 ↔ N`, cleanest image and minimal ghosting for `30 → 60` and `40 → 80`); `0` = **Low-Latency 2x** (forward `N+0.5` + DualSense ATW, 0 ms holdback, lowest input lag for `40 → 80`); `2` = **Smooth 3x** (experimental `40 → 120 FPS` on 120 Hz using `buf[2]` & `buf[3]`; shows slightly more ghosting than Smooth 2x).
-* **`L1 + R1 + D-Pad` (DualSense Shortcuts)** *(Live, toggleable via `shortcuts=1/0`)* — `Down` toggles **Minigame Mode (30 FPS)**, `Left/Right` cycles all 16 ReShade presets, and `Up` cycles FrameGen modes (skips Smooth 3x on 60 Hz TVs). Requires `L2`/`R2` released; disable **DualSense Shortcuts** in Web UI (`shortcuts=0`) if using in-game phone cheat codes.
-* **`atw=1`** *(Live, default ON)* — enables DualSense right-stick Asynchronous Timewarp (ATW) camera prediction on generated frames (`-8` to `12.5 ms` camera turn latency). Can be toggled live in the Web UI (**Performance -> Frame Generation**) without restarting the game.
+* **`fg_mode=1` / `0` / `2`** *(Live, default `1` = Smooth 2x)* — selects the Frame Generation engine live in Web UI (**Quick** / **Tuning -> Frame Generation & Post-FX** or `L1 + R1 + D-Pad Up`): `1` = **Smooth 2x** (default: bidirectional `N-1 ↔ N`, cleanest image and minimal ghosting for `30 → 60` and `40 → 80`); `0` = **Low-Latency 2x** (forward `N+0.5` + DualSense ATW, 0 ms holdback, lowest input lag for `30 → 60` & `40 → 80`); `2` = **Smooth 3x** (`30 → 90` & `40 → 120 FPS` on 120 Hz using `buf[2]` & `buf[3]`).
+* **`L1 + R1` DualSense Shortcuts** *(Live, toggleable via `shortcuts=1/0`)* — `D-Pad Up` cycles FrameGen modes (skips Smooth 3x on 60 Hz TVs), `D-Pad Down` toggles **Minigame Mode (30 FPS)**, `D-Pad Left/Right` cycles all 16 ReShade presets, and **`R3`** cycles live **Render Scale `%`** (`45%` up to boot `res_pct` ceiling, requires `res_pct > 0`). Requires `L2`/`R2` released; disable **DualSense Shortcuts** in Web UI (`shortcuts=0`) to disable all shortcuts (e.g. when using phone cheat codes).
+* **`atw=1`** *(Live, default ON)* — enables DualSense right-stick Asynchronous Timewarp (ATW) camera prediction on generated frames (`-8` to `12.5 ms` camera turn latency). Can be toggled live in the Web UI (**Tuning -> Frame Generation & Post-FX**) without restarting the game.
 * **`no_lens_dist=1`** *(Live, default OFF)* — disables subtle edge lens distortion ("fish-eye" warp), especially helpful when paired with higher Camera FOV values. Saved in `/data/vicetuner/config.txt` alongside all live Visuals sliders (`sl_saturation`, `sl_exposure`, `sl_color_temp`, `sl_bloom`).
 * **`motion_blur=0`** *(PS5 & PS5 Pro)* — disables motion blur for a noticeably sharper image in motion at `res_pct=50`–`55` + small GPU savings (recommended with `fg=1`).
 * **`pro_taa2u=1`** *(PS5 Pro)* — uses standard TAA2U upscaling instead of PSSR on PS5 Pro (can improve GPU FPS or reduce shimmering on trees/foliage).

@@ -124,10 +124,18 @@ void notify_raw(const char *fmt, ...) {
 
 static void write_pid_file(void) {
 #ifndef HOST_TEST
-    FILE *f = fopen(PID_PATH, "w");
-    if (f) {
-        fprintf(f, "%ld\n", (long)getpid());
+    char tmp[128];
+    FILE *f;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", PID_PATH);
+    f = fopen(tmp, "w");
+    if (!f)
+        return;
+    if (fprintf(f, "%ld\n", (long)getpid()) > 0 && fflush(f) == 0 && fclose(f) == 0) {
+        if (rename(tmp, PID_PATH) != 0)
+            remove(tmp);
+    } else {
         fclose(f);
+        remove(tmp);
     }
 #endif
 }
@@ -135,11 +143,12 @@ static void write_pid_file(void) {
 static void stop_old_instance(const char *proc_name, int sig) {
 #ifndef HOST_TEST
     pid_t me = getpid();
+    pid_t file_pid = 0;
     FILE *f = fopen(PID_PATH, "r");
     if (f) {
         long p = 0;
         if (fscanf(f, "%ld", &p) == 1 && p > 0 && (pid_t)p != me)
-            kill((pid_t)p, sig);
+            file_pid = (pid_t)p;
         fclose(f);
     }
     {
@@ -153,9 +162,15 @@ static void stop_old_instance(const char *proc_name, int sig) {
                     if (ki->ki_structsize <= 0)
                         break;
                     ptr += ki->ki_structsize;
-                    if (ki->ki_pid > 0 && ki->ki_pid != me &&
-                        (!strcmp(ki->ki_tdname, proc_name) || !strcmp(ki->ki_comm, proc_name)))
+                    if (ki->ki_pid <= 0 || ki->ki_pid == me)
+                        continue;
+                    /* Only signal a PID (including one from PID_PATH) after verifying its
+                     * process identity matches proc_name, preventing recycled-PID kills. */
+                    if (!strcmp(ki->ki_tdname, proc_name) || !strcmp(ki->ki_comm, proc_name)) {
                         kill(ki->ki_pid, sig);
+                        if (ki->ki_pid == file_pid)
+                            file_pid = 0;
+                    }
                 }
             }
             free(buf);

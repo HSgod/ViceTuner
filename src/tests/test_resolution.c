@@ -94,6 +94,29 @@ int main(void) {
         assert(sizeof(struct fg_rt_ctx) == 256u);
         assert(NEW_ARRAY_END_RVA <= FG_RT_CTX_RVA);
         assert(FG_RT_CTX_RVA + sizeof(struct fg_rt_ctx) <= 0xdc87000u);
+        /* Verify 120 Hz + 30 FPS SetFlipRate(3) clamp sites (hz1_max..hz3_max) */
+        {
+            struct patch_bundle pb;
+            unsigned k;
+            const uint32_t fps_vals[4] = { 30u, 40u, 60u, 120u };
+            const uint32_t want_rate[4] = { 1u, 2u, 1u, 0u };
+            build_patches(&pb);
+            assert(memcmp(HZ1_A_CTX + 14, HZ1_C_CTX, 50) == 0);
+            assert(memcmp(HZ2_A_CTX + 14, HZ2_C_CTX, 50) == 0);
+            assert(memcmp(HZ3_A_CTX + 15, HZ3_C_CTX, 49) == 0);
+            assert(HZ1_C_CTX[31] == 0xba && HZ1_C_CTX[32] == 0x04 && HZ1_C_CTX[38] == 0x04);
+            assert(HZ2_C_CTX[31] == 0xba && HZ2_C_CTX[32] == 0x04 && HZ2_C_CTX[38] == 0x04);
+            assert(HZ3_C_CTX[31] == 0xba && HZ3_C_CTX[32] == 0x04 && HZ3_C_CTX[38] == 0x04);
+            for (k = 6u; k < 9u; k++)
+                assert(pb.hz[k].len == 1u && pb.hz[k].patch[0] == 0x02u);
+            for (k = 0u; k < 4u; k++) {
+                uint32_t q = 120u / fps_vals[k];
+                uint32_t edx = (q < 4u) ? q : pb.hz[6].patch[0];
+                uint32_t ebx = (fps_vals[k] < 121u) ? edx : 1u;
+                uint32_t rate = ebx - 1u;
+                assert(rate <= 2u && rate == want_rate[k]);
+            }
+        }
     }
 
     /* ViceTuner unit tests: vt_config, vt_timecycle, vt_camera */

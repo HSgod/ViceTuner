@@ -52,9 +52,12 @@
 #include "lfc_host.h"
 #include "vt_bridge.h"
 #include <ps5/kernel.h>
+extern int vt_bridge_pause120_active(void);
+#else
+static inline int vt_bridge_pause120_active(void) { return 0; }
 #endif
 
-#define TOOL_VERSION "2.3.2"
+#define TOOL_VERSION "2.4.0"
 
 /* Process name shown by payload managers (PLDMGR lists names ending in .elf;
  * kernel keeps at most 19 chars). */
@@ -315,6 +318,9 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
             logmsg("OK", "disabled live MotionBlur global");
     }
 
+    if (vt_bridge_pause120_active())
+        return;
+
     if (proc_read(pid, base + G_TARGET_FRAMETIME_US_RVA, buf, 4))
         return;
     cur_us = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
@@ -362,6 +368,10 @@ int  try_hook_pad_shortcut(uint32_t pid, uint64_t base) { (void)pid; (void)base;
 void wait_and_dump_fg_runtime(uint32_t pid, uint64_t base, uint32_t weather_fix) {
     (void)pid; (void)base; (void)weather_fix;
 }
+uint64_t fg_runtime_cave_va(uint32_t pid, uint64_t base) {
+    (void)pid; (void)base; return 0ull;
+}
+void heap_reset_op_state(void) {}
 int verify_main_pool(uint32_t pid, uint64_t base, const char *tag) {
     (void)pid; (void)base; (void)tag; return 0;
 }
@@ -414,7 +424,7 @@ struct patch_bundle {
     struct patch_site timestep2;
     struct patch_site taa2u;
     struct patch_site pssr;
-    struct patch_site hz[6];
+    struct patch_site hz[9];
     struct patch_site out[3];
     struct patch_site pro_rt_half[4];
     struct patch_site close_fix;
@@ -445,10 +455,10 @@ static int apply_site_group(uint32_t pid, uint64_t base,
                             const char *group_name, int *all_already) {
     unsigned i, j;
     int all_alr = 1;
-    int alr[8];
-    uint8_t orig[8][24];
+    int alr[12];
+    uint8_t orig[12][24];
 
-    if (n > 8u)
+    if (n > 12u)
         return 0;
 
     for (i = 0; i < n; i++) {
@@ -635,6 +645,16 @@ static void compute_resolution(void) {
     }
 }
 
+static void patch_taa2u_disp32(struct patch_site *s) {
+    uint32_t disp = (uint32_t)(VT_DRS_SCALE_RVA - (s->rva + 9u));
+    put32le(s->patch + 5, disp);
+}
+
+static void patch_pssr_disp32(struct patch_site *s) {
+    uint32_t disp = (uint32_t)(VT_DRS_SCALE_RVA - (s->rva + 8u));
+    put32le(s->patch + 4, disp);
+}
+
 static void build_patches(struct patch_bundle *b) {
     memset(b, 0, sizeof(*b));
     compute_resolution();
@@ -690,9 +710,8 @@ static void build_patches(struct patch_bundle *b) {
          * vmovlps qword ptr [rdi+0x90], xmm0; ret (18 bytes total, zero code cave) */
         static const uint8_t taa_hdr[5]  = { 0xc4,0xe2,0x79,0x18,0x05 };
         static const uint8_t taa_tail[9] = { 0xc5,0xf8,0x13,0x87,0x90,0x00,0x00,0x00,0xc3 };
-        uint32_t disp = (uint32_t)(VT_DRS_SCALE_RVA - (TAA2U_RVA + 9u));
         memcpy(b->taa2u.patch, taa_hdr, sizeof(taa_hdr));
-        put32le(b->taa2u.patch + 5, disp);
+        patch_taa2u_disp32(&b->taa2u);
         memcpy(b->taa2u.patch + 9, taa_tail, sizeof(taa_tail));
     }
 
@@ -707,19 +726,23 @@ static void build_patches(struct patch_bundle *b) {
     if (g_cfg.res_pct > 0) {
         static const uint8_t pssr_hdr[4]  = { 0xc5,0xfa,0x10,0x05 };
         static const uint8_t pssr_tail[3] = { 0xeb,0x38,0x90 };
-        uint32_t disp = (uint32_t)(VT_DRS_SCALE_RVA - (PSSR_RVA + 8u));
         memcpy(b->pssr.patch, pssr_hdr, sizeof(pssr_hdr));
-        put32le(b->pssr.patch + 4, disp);
+        patch_pssr_disp32(&b->pssr);
         memcpy(b->pssr.patch + 8, pssr_tail, sizeof(pssr_tail));
     }
 
-    /* 120 Hz flip-rate constants (3 sites: 0x3c -> 0x78 [120], 0x3d -> 0x79 [121]): */
+    /* 120 Hz flip-rate constants (3 sites: 0x3c -> 0x78 [120], 0x3d -> 0x79 [121],
+     * plus mov edx, 4 -> 2 fallback [hz[6..8]] when fg=0 so 120 Hz + 30 FPS calls
+     * SetFlipRate(1) [60 Hz] instead of invalid SetFlipRate(3) which crashes PS5). */
     b->hz[0].name = "hz1_div"; b->hz[0].rva = HZ1_A_RVA; b->hz[0].len = 1; b->hz[0].ctx = HZ1_A_CTX; b->hz[0].patch[0] = 0x78;
     b->hz[1].name = "hz1_cmp"; b->hz[1].rva = HZ1_B_RVA; b->hz[1].len = 1; b->hz[1].ctx = HZ1_B_CTX; b->hz[1].patch[0] = 0x79;
     b->hz[2].name = "hz2_div"; b->hz[2].rva = HZ2_A_RVA; b->hz[2].len = 1; b->hz[2].ctx = HZ2_A_CTX; b->hz[2].patch[0] = 0x78;
     b->hz[3].name = "hz2_cmp"; b->hz[3].rva = HZ2_B_RVA; b->hz[3].len = 1; b->hz[3].ctx = HZ2_B_CTX; b->hz[3].patch[0] = 0x79;
     b->hz[4].name = "hz3_div"; b->hz[4].rva = HZ3_A_RVA; b->hz[4].len = 1; b->hz[4].ctx = HZ3_A_CTX; b->hz[4].patch[0] = 0x78;
     b->hz[5].name = "hz3_cmp"; b->hz[5].rva = HZ3_B_RVA; b->hz[5].len = 1; b->hz[5].ctx = HZ3_B_CTX; b->hz[5].patch[0] = 0x79;
+    b->hz[6].name = "hz1_max"; b->hz[6].rva = HZ1_C_RVA; b->hz[6].len = 1; b->hz[6].ctx = HZ1_C_CTX; b->hz[6].patch[0] = 0x02;
+    b->hz[7].name = "hz2_max"; b->hz[7].rva = HZ2_C_RVA; b->hz[7].len = 1; b->hz[7].ctx = HZ2_C_CTX; b->hz[7].patch[0] = 0x02;
+    b->hz[8].name = "hz3_max"; b->hz[8].rva = HZ3_C_RVA; b->hz[8].len = 1; b->hz[8].ctx = HZ3_C_CTX; b->hz[8].patch[0] = 0x02;
 
     /* Swapchain output width/height overrides in CSettingsManager::ApplySettings: */
     if (g_cfg.output_res == 1440 || g_cfg.output_res == 1080) {
@@ -953,6 +976,11 @@ static int lfc_wanted(uint32_t pid, uint64_t base) {
 static int apply_lfc(uint32_t pid, uint64_t base) {
     if (!g_lfc_ready)
         return 0;
+    if (vt_bridge_pause120_active()) {
+        if (!lfc_wanted(pid, base))
+            lfc_runtime_stop(pid, base);
+        return 0;
+    }
     if (lfc_wanted(pid, base))
         return lfc_runtime_start(pid, base);
     lfc_runtime_stop(pid, base);
@@ -984,15 +1012,18 @@ static void start_lfc(uint32_t pid, uint64_t base, int hz_active, int already_op
 static void on_vt_cfg_change(const struct vt_config *c, int live_only) {
     sync_from_vt_config(c);
     if (live_only && g_active_pid && g_active_base) {
+        int paused120 = vt_bridge_pause120_active();
         apply_lfc(g_active_pid, g_active_base);
         update_live_globals(g_active_pid, g_active_base);
-        trigger_fliprate_recalc(g_active_pid, g_active_base);
+        if (!paused120)
+            trigger_fliprate_recalc(g_active_pid, g_active_base);
         if (g_cfg.weather_fix) {
             int dummy = 0;
             apply_weather_cycle_fix(g_active_pid, g_active_base, &dummy);
         }
-        logmsg("INFO", "vt: applied live config (fps=%u, mb=%u, weather_fix=%u)",
-               g_cfg.fps, g_cfg.motion_blur, g_cfg.weather_fix);
+        logmsg("INFO", "vt: applied live config (fps=%u, mb=%u, weather_fix=%u%s)",
+               g_cfg.fps, g_cfg.motion_blur, g_cfg.weather_fix,
+               paused120 ? ", pause120 active" : "");
     }
 }
 
@@ -1122,6 +1153,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     logmsg("OK", "GTAVI verified: %s pid %u base 0x%llx", titleid, pid,
            (unsigned long long)base);
 
+    heap_reset_op_state();
     int fg_pool_reserved = 0;
     if (g_heap_pages) {
         if (apply_highres_heap(pid, base, g_heap_pages, g_cfg.fg)) {
@@ -1174,8 +1206,10 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             logmsg("WARN", "DRS scale seed write failed; skipping TAA2U/PSSR scale patch");
         } else {
             int tvr = verify_site(pid, base, &b->taa2u);
-            if (tvr == 0 && aob_relocate_site(pid, base, &b->taa2u))
+            if (tvr == 0 && aob_relocate_site(pid, base, &b->taa2u)) {
+                patch_taa2u_disp32(&b->taa2u);
                 tvr = 1;
+            }
             if (tvr == 1) {
                 if (!apply_site(pid, base, &b->taa2u, &taa2u_alr))
                     taa2u_applied = 1;
@@ -1184,7 +1218,19 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             } else {
                 logmsg("WARN", "TAA2U context mismatch; continuing with FPS unlock");
             }
-            apply_optional_site(pid, base, &b->pssr, &pssr_alr);
+            {
+                int pvr = verify_site(pid, base, &b->pssr);
+                if (pvr == 0 && aob_relocate_site(pid, base, &b->pssr)) {
+                    patch_pssr_disp32(&b->pssr);
+                    pvr = 1;
+                }
+                if (pvr == 1) {
+                    if (apply_site(pid, base, &b->pssr, &pssr_alr))
+                        logmsg("WARN", "%s write failed", b->pssr.name);
+                } else {
+                    logmsg("WARN", "%s context mismatch", b->pssr.name);
+                }
+            }
         }
     }
 
@@ -1222,19 +1268,25 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     if (g_cfg.weather_fix)
         apply_weather_cycle_fix(pid, base, &weather_alr);
 
-    if (g_cfg.refresh_hz != REFRESH_HZ_60) {
+    uint32_t cur_us = 0;
+    {
         uint8_t tmp[4];
-        uint32_t prev_st = 0, cur_us = 0;
-        if (!proc_read(pid, base + FORCE120_STATUS_RVA, tmp, 4))
-            prev_st = (uint32_t)tmp[0] | ((uint32_t)tmp[1] << 8) |
-                      ((uint32_t)tmp[2] << 16) | ((uint32_t)tmp[3] << 24);
         if (!proc_read(pid, base + G_TARGET_FRAMETIME_US_RVA, tmp, 4))
             cur_us = (uint32_t)tmp[0] | ((uint32_t)tmp[1] << 8) |
                      ((uint32_t)tmp[2] << 16) | ((uint32_t)tmp[3] << 24);
+    }
+
+    int hz_prev_active = 0;
+    if (g_cfg.refresh_hz != REFRESH_HZ_60) {
+        uint8_t tmp[4];
+        uint32_t prev_st = 0;
+        if (!proc_read(pid, base + FORCE120_STATUS_RVA, tmp, 4))
+            prev_st = (uint32_t)tmp[0] | ((uint32_t)tmp[1] << 8) |
+                      ((uint32_t)tmp[2] << 16) | ((uint32_t)tmp[3] << 24);
         if (prev_st == 1u) {
             hz_active = 1;
             force120_alr = 1;
-            apply_site_group(pid, base, b->hz, 6, "refresh_hz_120", &hz_alr);
+            hz_prev_active = 1;
         } else if (prev_st == 2u) {
             force120_alr = 1;
             logmsg("INFO", "force120hz: already negotiated 60 Hz fallback for this session");
@@ -1245,8 +1297,19 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         }
     }
 
-    if (g_cfg.fg)
-        fg_probe_hooked = install_fg_runtime(pid, base, frozen, &fg_probe_alr, g_cfg.output_res);
+    if (g_cfg.fg) {
+        if (already_open && cur_us != 0 && !fg_runtime_cave_va(pid, base)) {
+            logmsg("WARN", "fg_rt: GTAVI already open; start GTAVI after this payload for FrameGen");
+        } else {
+            fg_probe_hooked = install_fg_runtime(pid, base, frozen, &fg_probe_alr, g_cfg.output_res);
+        }
+    }
+
+    if (hz_prev_active) {
+        unsigned hz_n = (fg_probe_hooked || fg_probe_alr) ? 6u : 9u;
+        if (!apply_site_group(pid, base, b->hz, hz_n, "refresh_hz_120", &hz_alr) && hz_n > 6u)
+            apply_site_group(pid, base, b->hz, 6u, "refresh_hz_120", &hz_alr);
+    }
 
     update_live_globals(pid, base);
 #ifndef HOST_TEST
@@ -1270,9 +1333,10 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     if (force120_hooked) {
         uint32_t st = wait_force120hz_result(pid, base);
         if (st == 1u) {
+            unsigned hz_n = (fg_probe_hooked || fg_probe_alr) ? 6u : 9u;
             hz_active = 1;
             logmsg("OK", "force120hz: HDMI 120 Hz active; applying 120 Hz flip-rate dividers");
-            if (apply_site_group(pid, base, b->hz, 6, "refresh_hz_120", &hz_alr))
+            if (apply_site_group(pid, base, b->hz, hz_n, "refresh_hz_120", &hz_alr))
                 trigger_fliprate_recalc(pid, base);
         } else if (st == 2u) {
             logmsg("INFO", "force120hz: display does not support 120 Hz; staying at 60 Hz");

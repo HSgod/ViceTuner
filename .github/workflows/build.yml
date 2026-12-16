@@ -8,14 +8,24 @@ on:
       - 'SETTINGS.md'
       - 'repo.json'
       - 'icons.json'
+  pull_request:
+    branches: [main, dev]
+    paths-ignore:
+      - 'README.md'
+      - 'SETUP.md'
+      - 'SETTINGS.md'
+      - 'repo.json'
+      - 'icons.json'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -24,9 +34,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 llvm-18-dev make wget unzip
           wget -q -O /tmp/sdk.zip https://github.com/ps5-payload-dev/sdk/releases/download/v0.43/ps5-payload-sdk.zip
+          echo "a9cc9929f21b2b2c5d5b309f3bab4997067c45281c0622cf4838b1aecba66fcb  /tmp/sdk.zip" | sha256sum -c -
           sudo unzip -q -d /opt /tmp/sdk.zip
 
-      - name: Run host unit tests
+      - name: Run host unit & fault-injection tests
         run: |
           clang-18 -DHOST_TEST -Wall -Wextra -Werror -Os -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Isrc/core -Isrc/fg -Isrc/vt \
             src/tests/test_resolution.c src/core/ps5_sys.c src/vt/vt_config.c \
@@ -37,6 +48,11 @@ jobs:
           /tmp/test_lfc_sched
           clang-18 -Wall -Wextra -Werror -Os -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc/fg src/tests/test_fg_sched.c -o /tmp/test_fg_sched
           /tmp/test_fg_sched
+          clang-18 -DHOST_TEST -Wall -Wextra -Werror -Os -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Isrc/core -Isrc/fg -Isrc/lfc -Isrc/vt \
+            src/tests/test_hardening.c src/core/heap_patch.c src/vt/vt_bridge.c src/vt/vt_config.c \
+            src/vt/vt_timecycle.c src/vt/vt_camera.c src/vt/vt_antidowngrade.c \
+            -lm -o /tmp/test_hardening
+          /tmp/test_hardening
 
       - name: Build ELF payload
         env:
@@ -52,8 +68,24 @@ jobs:
           name: ViceTuner-Payload
           path: src/*.elf
 
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download ELF artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ViceTuner-Payload
+          path: dist
+
       - name: Publish raw ELF to GitHub Release
-        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -73,13 +105,13 @@ jobs:
               gh release delete-asset "$TAG" "$asset" --yes || true
             done
             gh release edit "$TAG" --title "ViceTuner ${TAG}" --notes "$NOTES" $REL_FLAG
-            gh release upload "$TAG" src/*.elf --clobber
+            gh release upload "$TAG" dist/*.elf --clobber
           else
-            gh release create "$TAG" src/*.elf --title "ViceTuner ${TAG}" --notes "$NOTES" $REL_FLAG
+            gh release create "$TAG" dist/*.elf --title "ViceTuner ${TAG}" --notes "$NOTES" $REL_FLAG
           fi
 
           if [ "$REL_FLAG" = "--latest" ]; then
-            ELF_PATH=$(ls src/*.elf | head -n 1)
+            ELF_PATH=$(ls dist/*.elf | head -n 1)
             ELF_NAME=$(basename "$ELF_PATH")
             SHA256=$(sha256sum "$ELF_PATH" | awk '{print $1}')
             DL_URL=$(gh release view "$TAG" --json assets -q '.assets[0].url')

@@ -2,229 +2,613 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>ViceTuner</title>
 <style>
-:root{--bg:#09090b;--surf:#141417;--surf2:#1c1c21;--surf3:#26262c;--bdr:rgba(255,255,255,.08);--bdr2:rgba(255,255,255,.15);--txt:#f4f4f5;--mut:#8e8e93;--acc:#0a84ff;--acc-bg:rgba(10,132,255,.13);--ok:#30d158;--warn:#ffd60a;}
+:root{
+  --bg:#080a10;--card:rgba(19,22,31,.92);--card2:rgba(28,33,46,.95);
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.15);
+  --txt:#f3f5fa;--mut:#949db0;--acc:#38bdf8;--acc2:#f472b6;
+  --ok:#34d399;--warn:#fbbf24;--err:#f87171;--r:16px
+}
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-body{font:14px/1.45 -apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--txt);min-height:100vh;padding-bottom:48px;-webkit-font-smoothing:antialiased}
-.wrap{max-width:920px;margin:0 auto;padding:0 16px}
-.hdr{position:sticky;top:0;z-index:20;background:rgba(9,9,11,.85);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid var(--bdr)}
-.hdr-in{max-width:920px;margin:0 auto;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.brand{display:flex;align-items:center;gap:10px}
-.brand img{width:32px;height:32px;border-radius:8px;border:1px solid var(--bdr2)}
-.brand h1{font-size:17px;font-weight:700;letter-spacing:-.2px;color:var(--txt)}
-.brand .ver{font-size:12px;color:var(--mut);font-weight:500;margin-left:6px}
-.meta{display:flex;align-items:center;gap:8px}
-.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--mut);background:var(--surf);border:1px solid var(--bdr);padding:5px 10px;border-radius:999px}
-.chip.fps{color:var(--txt);font-variant-numeric:tabular-nums}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--warn)}
-.dot.ok{background:var(--ok)}
-.tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:18px 0 22px;padding:4px;background:var(--surf);border:1px solid var(--bdr);border-radius:12px}
-.tab{padding:8px 10px;border:0;border-radius:8px;background:transparent;color:var(--mut);font:600 13px inherit;cursor:pointer;transition:.15s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body{
+  background:radial-gradient(900px 420px at 12% -10%,rgba(244,114,182,.11),transparent 60%),
+             radial-gradient(800px 420px at 88% -10%,rgba(56,189,248,.12),transparent 60%),
+             var(--bg);
+  color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  font-size:15px;line-height:1.4;min-height:100vh;padding-bottom:44px
+}
+button,select,input,summary{font:inherit;color:inherit}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{
+  outline:none;box-shadow:0 0 0 3px rgba(56,189,248,.78)!important;border-color:var(--acc)!important
+}
+.hdr{
+  position:sticky;top:0;z-index:30;
+  background:rgba(8,10,16,.84);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  border-bottom:1px solid var(--line)
+}
+.hdr-in{
+  max-width:960px;margin:0 auto;padding:12px 18px;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap
+}
+.brand{display:flex;align-items:center;gap:11px}
+.brand img{width:34px;height:34px;border-radius:10px;border:1px solid var(--line2)}
+.brand h1{font-size:18px;font-weight:700;letter-spacing:-.02em;display:flex;align-items:center;gap:8px}
+.ver{font-size:11px;font-weight:600;color:var(--acc);background:rgba(56,189,248,.13);border:1px solid rgba(56,189,248,.28);padding:2px 7px;border-radius:99px}
+.hero-stats{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.chip{
+  display:inline-flex;align-items:center;gap:7px;min-height:34px;
+  padding:5px 12px;border-radius:99px;background:var(--card2);
+  border:1px solid var(--line);font-size:13px;font-weight:600;font-variant-numeric:tabular-nums
+}
+.chip.fps{color:#fff;background:linear-gradient(135deg,rgba(56,189,248,.22),rgba(244,114,182,.16));border-color:rgba(56,189,248,.38);font-size:14px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--warn)}
+.dot.ok{background:var(--ok);box-shadow:0 0 8px rgba(52,211,153,.7)}
+.wrap{max-width:960px;margin:0 auto;padding:16px 18px 0}
+.tabs{
+  display:grid;grid-template-columns:repeat(4,1fr);gap:6px;
+  background:var(--card);border:1px solid var(--line);border-radius:14px;padding:5px;margin-bottom:14px
+}
+.tab{
+  min-height:44px;border:1px solid transparent;border-radius:10px;background:transparent;
+  color:var(--mut);font-size:14px;font-weight:600;cursor:pointer;transition:.15s
+}
 .tab:hover{color:var(--txt)}
-.tab.active{background:var(--surf3);color:#fff;box-shadow:0 1px 3px rgba(0,0,0,.35)}
-.pane{display:none}
-.pane.active{display:block}
-.sec{margin-bottom:24px}
-.sec-h{display:flex;align-items:center;justify-content:space-between;margin:0 2px 8px}
-.sec-t{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.6px;color:var(--mut)}
-.sec-note{font-size:11px;color:var(--mut)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
-.grid-vis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
-.tile{display:flex;flex-direction:column;justify-content:space-between;gap:8px;text-align:left;padding:14px;border-radius:12px;background:var(--surf);border:1px solid var(--bdr);color:var(--txt);cursor:pointer;transition:border-color .15s,background .15s;min-height:94px}
-.tile:hover{background:var(--surf2);border-color:var(--bdr2)}
-.tile.sel{background:var(--acc-bg);border-color:var(--acc)}
-.tile-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.tile-n{font-size:14px;font-weight:600;color:var(--txt);line-height:1.25}
-.tile-tag{font-size:10px;font-weight:600;color:var(--mut);background:var(--surf2);padding:2px 7px;border-radius:6px;white-space:nowrap}
-.tile.sel .tile-tag{color:#fff;background:var(--acc)}
-.tile-d{font-size:12px;color:var(--mut);line-height:1.35}
-.swatch{width:10px;height:10px;border-radius:50%;flex-shrink:0;border:1px solid rgba(255,255,255,.2)}
-.list{background:var(--surf);border:1px solid var(--bdr);border-radius:12px;overflow:hidden}
-.row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 16px;border-bottom:1px solid var(--bdr);flex-wrap:wrap}
-.row:last-child{border-bottom:0}
-.rl{font-size:14px;font-weight:500;color:var(--txt)}
-.rs{font-size:12px;color:var(--mut);margin-top:2px}
-.seg{display:inline-flex;background:var(--bg);border:1px solid var(--bdr);border-radius:8px;padding:2px;gap:2px;flex-wrap:wrap}
-.seg-b{padding:5px 11px;border:0;border-radius:6px;background:transparent;color:var(--mut);font:600 12px inherit;cursor:pointer;transition:.12s}
-.seg-b:hover{color:var(--txt)}
-.seg-b.on{background:var(--acc);color:#fff}
-.sw{position:relative;width:44px;height:26px;border-radius:999px;border:0;background:var(--surf3);cursor:pointer;transition:background .18s;flex-shrink:0}
-.sw::after{content:'';position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.4);transition:transform .18s}
-.sw.on{background:var(--acc)}
-.sw.on::after{transform:translateX(18px)}
-.row.dis{opacity:.45}
-.row.dis .sw{cursor:default}
-select.sel-box{appearance:none;-webkit-appearance:none;background:var(--surf2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%238e8e93' d='M2.5 4.5L6 8l3.5-3.5'/%3E%3C/svg%3E") no-repeat right 10px center;color:var(--txt);border:1px solid var(--bdr2);border-radius:8px;padding:6px 30px 6px 12px;font:600 13px inherit;cursor:pointer;outline:none;min-width:110px}
-select.sel-box:focus{border-color:var(--acc)}
-.rng-wrap{display:flex;align-items:center;gap:8px;min-width:255px}
-.stp{width:28px;height:28px;border-radius:7px;border:1px solid var(--bdr);background:var(--surf2);color:var(--txt);font:600 15px/1 inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;transition:.12s}
-.stp:hover{background:var(--surf3);border-color:var(--bdr2)}
-.stp:active{background:var(--acc);border-color:var(--acc);color:#fff}
-input[type=range]{-webkit-appearance:none;appearance:none;width:136px;height:4px;border-radius:99px;background:var(--surf3);outline:none;cursor:pointer}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.5);border:1px solid rgba(0,0,0,.15)}
-.val{min-width:46px;text-align:right;font:600 13px ui-monospace,SFMono-Regular,monospace;color:var(--txt)}
-.actions{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
-.btn{padding:9px 16px;border-radius:9px;border:0;font:600 13px inherit;cursor:pointer;transition:.15s}
-.btn-pri{background:var(--acc);color:#fff}
-.btn-pri:hover{filter:brightness(1.1)}
-.btn-sec{background:var(--surf2);color:var(--txt);border:1px solid var(--bdr)}
-.btn-sec:hover{background:var(--surf3)}
-.tel{margin-top:12px;padding:12px 14px;border-radius:12px;background:var(--surf);border:1px solid var(--bdr);font:12px/1.6 ui-monospace,SFMono-Regular,monospace;color:var(--mut)}
-.tel b{color:var(--txt);font-weight:600}
-.ft-box{background:var(--surf);border:1px solid var(--bdr);border-radius:12px;padding:12px 14px}
-.ft-hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;font-size:12px;color:var(--mut);flex-wrap:wrap}
-.ft-hdr b{color:var(--txt);font-family:ui-monospace,SFMono-Regular,monospace}
-canvas#ftCvs{width:100%;height:78px;display:block;border-radius:6px;background:var(--bg)}
-.sys-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 14px;margin-bottom:14px;border-radius:10px;background:var(--surf);border:1px solid var(--bdr);font-size:12px;color:var(--mut)}
+.tab.active{
+  color:#fff;background:linear-gradient(135deg,rgba(56,189,248,.22),rgba(244,114,182,.15));
+  border-color:rgba(56,189,248,.4)
+}
+.sys-bar{
+  display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;
+  padding:10px 14px;margin-bottom:14px;border-radius:12px;
+  background:var(--card);border:1px solid var(--line);font-size:13px;color:var(--mut)
+}
 .sys-bar b{color:var(--txt);font-weight:600}
-.warn-bar{display:none;padding:10px 14px;margin-bottom:14px;border-radius:10px;background:rgba(255,214,10,.10);border:1px solid rgba(255,214,10,.32);color:#fde68a;font-size:12px;line-height:1.45}
+.warn-bar{
+  display:none;padding:11px 14px;margin-bottom:12px;border-radius:12px;
+  background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.42);
+  color:#fde68a;font-size:13px;line-height:1.45
+}
+.warn-bar.err{background:rgba(248,113,113,.13);border-color:rgba(248,113,113,.45);color:#fecaca}
 .warn-bar.show{display:block}
-.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(12px);background:var(--surf3);color:#fff;border:1px solid var(--bdr2);padding:9px 16px;border-radius:10px;font:600 13px inherit;opacity:0;pointer-events:none;transition:.18s;z-index:50;box-shadow:0 8px 24px rgba(0,0,0,.45)}
-.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
-@media(max-width:640px){.tabs{grid-template-columns:1fr 1fr}
-.grid,.grid-vis{grid-template-columns:1fr 1fr}
-.rng-wrap{width:100%;justify-content:space-between}
-input[type=range]{flex:1}
+.pane{display:none}.pane.active{display:block}
+.sec{margin-bottom:18px}
+.sec-h{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:0 2px 9px}
+.sec-t{font-size:12px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--mut)}
+.sec-note{font-size:12px;color:var(--mut)}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.grid-vis{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:10px}
+.tile{
+  text-align:left;min-height:84px;padding:14px 15px;border-radius:var(--r);
+  background:var(--card);border:1px solid var(--line);cursor:pointer;
+  transition:.15s;display:flex;flex-direction:column;justify-content:space-between;gap:6px
+}
+.tile:hover{background:var(--card2);border-color:var(--line2)}
+.tile.sel{
+  background:linear-gradient(145deg,rgba(56,189,248,.16),rgba(244,114,182,.09));
+  border-color:rgba(56,189,248,.65)
+}
+.tile-top{display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%}
+.tile-n{font-size:15px;font-weight:700;color:var(--txt)}
+.tile-tag{
+  font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;
+  background:rgba(255,255,255,.08);color:var(--mut)
+}
+.tile.sel .tile-tag{background:var(--acc);color:#06121c}
+.tile-d{font-size:12px;color:var(--mut);line-height:1.35}
+.swatch{width:12px;height:12px;border-radius:50%;flex:none;box-shadow:0 0 0 2px rgba(255,255,255,.15)}
+.list{background:var(--card);border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+.row{
+  display:flex;align-items:center;justify-content:space-between;gap:14px;
+  padding:13px 16px;border-top:1px solid var(--line);min-height:58px
+}
+.row:first-child{border-top:0}
+.row.dis{opacity:.48}
+.rl{font-size:14px;font-weight:600;color:var(--txt)}
+.rs{font-size:12px;color:var(--mut);margin-top:2px;line-height:1.35}
+.sw{
+  position:relative;flex:none;width:54px;height:32px;border-radius:99px;border:1px solid var(--line2);
+  background:#232938;cursor:pointer;transition:.16s
+}
+.sw::after{
+  content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;
+  background:#fff;transition:.16s;box-shadow:0 2px 5px rgba(0,0,0,.35)
+}
+.sw.on{background:var(--acc);border-color:var(--acc)}
+.sw.on::after{transform:translateX(22px)}
+.seg{
+  display:inline-flex;flex-wrap:wrap;gap:4px;background:rgba(8,10,16,.65);
+  border:1px solid var(--line);border-radius:11px;padding:3px
+}
+.seg-b{
+  min-height:36px;padding:5px 11px;border:0;border-radius:8px;background:transparent;
+  color:var(--mut);font-size:13px;font-weight:600;cursor:pointer;transition:.14s
+}
+.seg-b:hover{color:var(--txt)}
+.seg-b.on{background:var(--acc);color:#06121c}
+.sel-box{
+  min-height:40px;padding:6px 12px;border-radius:10px;background:var(--card2);
+  border:1px solid var(--line2);color:var(--txt);font-size:14px;font-weight:600;cursor:pointer
+}
+.rng-wrap{display:flex;align-items:center;gap:8px;flex:none}
+.rng-wrap input[type=range]{width:128px;accent-color:var(--acc);height:24px;cursor:pointer}
+.stp{
+  width:36px;height:36px;border-radius:9px;border:1px solid var(--line2);
+  background:var(--card2);font-size:16px;font-weight:700;cursor:pointer
+}
+.val{min-width:48px;text-align:right;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--acc)}
+details.acc{
+  background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  margin-bottom:12px;overflow:hidden
+}
+details.acc summary{
+  list-style:none;cursor:pointer;padding:14px 16px;min-height:52px;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  font-size:14px;font-weight:700;background:rgba(255,255,255,.02)
+}
+details.acc summary::-webkit-details-marker{display:none}
+details.acc summary .acc-s{font-size:12px;font-weight:500;color:var(--mut)}
+details.acc[open] summary{border-bottom:1px solid var(--line)}
+details.acc .list{border:0;border-radius:0;background:transparent}
+.actions{display:flex;flex-wrap:wrap;gap:9px;margin-top:12px}
+.btn{
+  min-height:44px;padding:10px 16px;border-radius:12px;border:1px solid var(--line2);
+  font-size:14px;font-weight:600;cursor:pointer;transition:.15s
+}
+.btn-pri{background:linear-gradient(135deg,var(--acc),#0ea5e9);color:#06121c;border-color:transparent}
+.btn-sec{background:var(--card2);color:var(--txt)}
+.btn-sec:hover{border-color:var(--acc)}
+.ft-box{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px}
+.ft-hdr{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:13px;color:var(--mut);margin-bottom:10px}
+.ft-hdr b{color:var(--txt)}
+#ftCvs{width:100%;height:90px;display:block;border-radius:10px;background:rgba(8,10,16,.65)}
+.diag-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;padding:14px 16px}
+.d-item{padding:10px 12px;border-radius:11px;background:rgba(8,10,16,.55);border:1px solid var(--line);font-size:12px;color:var(--mut)}
+.d-item b{display:block;font-size:14px;color:var(--txt);margin-top:2px}
+.d-ok b{color:var(--ok)}.d-warn b{color:var(--warn)}.d-err b{color:var(--err)}
+.toast{
+  position:fixed;left:50%;bottom:20px;transform:translate(-50%,16px);opacity:0;pointer-events:none;
+  background:#111827;border:1px solid rgba(56,189,248,.5);color:#fff;padding:10px 16px;
+  border-radius:99px;font-size:13px;font-weight:600;transition:.18s;z-index:50;box-shadow:0 8px 28px rgba(0,0,0,.5)
+}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+@media(max-width:680px){
+  .grid{grid-template-columns:1fr}
+  .row{flex-direction:column;align-items:flex-start}
+  .rng-wrap{width:100%;justify-content:space-between}
+  .rng-wrap input[type=range]{flex:1}
 }
 </style>
 </head>
 <body>
 <header class="hdr">
 <div class="hdr-in">
-<div class="brand"><img src="/icon.png" alt="" onerror="this.style.display='none'"><h1>ViceTuner<span class="ver" id="ver">v2.2.0</span></h1></div>
-<div class="meta"><span class="chip fps" id="fps">-- FPS</span><span class="chip fps" id="tmp" style="display:none">--&deg;C</span><span class="chip"><span class="dot" id="dot"></span><span id="st">Waiting for GTA VI</span></span></div>
+<div class="brand">
+  <img src="/icon.png" alt="" onerror="this.style.display='none'">
+  <h1>ViceTuner <span class="ver" id="ver">v2.4.0</span></h1>
+</div>
+<div class="hero-stats">
+  <span class="chip fps" id="fps">-- FPS</span>
+  <span class="chip" id="tmp" style="display:none">--&deg;C</span>
+  <span class="chip"><span class="dot" id="dot"></span><span id="st">Waiting for GTA VI</span></span>
+</div>
 </div>
 </header>
+
 <div class="wrap">
-<nav class="tabs"><button class="tab active" data-tab="0">Performance</button>
-<button class="tab" data-tab="1">Visual Presets</button>
-<button class="tab" data-tab="2">ReShade</button>
-<button class="tab" data-tab="3">Camera &amp; World</button>
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="0">Quick</button>
+  <button class="tab" data-tab="1">Tuning</button>
+  <button class="tab" data-tab="2">Visuals</button>
+  <button class="tab" data-tab="3">System</button>
 </nav>
-<section class="pane active" id="pane0">
-<div class="warn-bar" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
+
+<div class="warn-bar err" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
+<div class="warn-bar" id="compatBar"></div>
 <div class="sys-bar" id="sysBar"><span>Detecting console &amp; display...</span></div>
-<div class="sec" id="secBase">
-<div class="sec-h"><span class="sec-t">PS5 Fat / Slim Presets</span><span class="sec-note">1-click apply</span></div>
-<div class="grid" id="pBase"></div>
-</div>
-<div class="sec" id="secPro">
-<div class="sec-h"><span class="sec-t">PS5 Pro Presets</span><span class="sec-note">1-click apply</span></div>
-<div class="grid" id="pPro"></div>
-</div>
-<div class="sec">
-<div class="sec-h"><span class="sec-t">Frame Generation</span><span class="sec-note">Enable before launch &middot; Mode &amp; ATW live</span></div>
-<div class="list" id="fgCfg"></div>
-</div>
-<div class="sec">
-<div class="sec-h"><span class="sec-t">Live Controls</span><span class="sec-note">Applies immediately</span></div>
-<div class="list" id="liveCfg"></div>
-</div>
-<div class="sec">
-<div class="sec-h"><span class="sec-t">Display, Memory &amp; Quality</span><span class="sec-note">Applies on next game launch</span></div>
-<div class="list" id="bootCfg"></div>
-<div class="actions"><button class="btn btn-pri" id="btnSaveCfg">Save Settings</button>
-<button class="btn btn-sec" id="btnResetCfg">Reset Defaults</button>
-</div>
-</div>
+
+<!-- TAB 0: QUICK -->
+<section class="pane active" id="pane0">
+  <div class="sec" id="secBase">
+    <div class="sec-h"><span class="sec-t">PS5 Fat / Slim Presets</span><span class="sec-note">1-click apply &amp; save</span></div>
+    <div class="grid" id="pBase"></div>
+  </div>
+  <div class="sec" id="secPro">
+    <div class="sec-h"><span class="sec-t">PS5 Pro Presets</span><span class="sec-note">1-click apply &amp; save</span></div>
+    <div class="grid" id="pPro"></div>
+  </div>
+  <div class="sec">
+    <div class="sec-h"><span class="sec-t">Essential Live Controls</span><span class="sec-note">Changes apply immediately</span></div>
+    <div class="list" id="quickLive"></div>
+  </div>
 </section>
+
+<!-- TAB 1: TUNING -->
 <section class="pane" id="pane1">
-<div class="sec">
-<div class="sec-h"><span class="sec-t">Timecycle Visual Profiles</span><span class="sec-note">Instant live &middot; zero flicker</span></div>
-<div class="grid-vis" id="presets"></div>
-</div>
+  <details class="acc" open>
+    <summary><span>Display &amp; Resolution</span><span class="acc-s">FPS, Render %, Output, Hz, DRS, LFC</span></summary>
+    <div class="list" id="tunDisp"></div>
+  </details>
+  <details class="acc" open>
+    <summary><span>Frame Generation &amp; Post-FX</span><span class="acc-s">Mode, ATW, Reflex, RCAS, Depth FX</span></summary>
+    <div class="list" id="tunFg"></div>
+  </details>
+  <details class="acc">
+    <summary><span>Graphics, Memory &amp; Extras</span><span class="acc-s">Shadows, Reflections, LOD, Heap, Shortcuts</span></summary>
+    <div class="list" id="tunGfx"></div>
+  </details>
+  <div class="actions">
+    <button class="btn btn-pri" id="btnSaveCfg">Save Settings</button>
+    <button class="btn btn-sec" id="btnResetCfg">Reset Defaults</button>
+  </div>
 </section>
+
+<!-- TAB 2: VISUALS -->
 <section class="pane" id="pane2">
-<div class="sec">
-<div class="sec-h"><span class="sec-t">Color, Exposure &amp; PostFX</span><span class="sec-note">Instant live</span></div>
-<div class="list" id="sliders"></div>
-<div class="actions"><button class="btn btn-sec" id="btnResetSliders">Reset Sliders</button>
-</div>
-</div>
+  <div class="sec">
+    <div class="sec-h"><span class="sec-t">Timecycle Visual Profiles</span><span class="sec-note">Instant live &middot; zero flicker</span></div>
+    <div class="grid-vis" id="presets"></div>
+  </div>
+  <div class="sec">
+    <div class="sec-h"><span class="sec-t">Color, Exposure &amp; PostFX</span><span class="sec-note">Instant live</span></div>
+    <div class="list" id="sliders"></div>
+    <div class="actions"><button class="btn btn-sec" id="btnResetSliders">Reset Sliders</button></div>
+  </div>
+  <div class="sec">
+    <div class="sec-h"><span class="sec-t">Camera &amp; Anti-Downgrade</span><span class="sec-note">Instant live</span></div>
+    <div class="list" id="camRows"></div>
+    <div class="actions"><button class="btn btn-sec" id="btnResetCam">Reset Camera &amp; Anti-Downgrade</button></div>
+  </div>
 </section>
+
+<!-- TAB 3: SYSTEM -->
 <section class="pane" id="pane3">
-<div class="sec">
-<div class="sec-h"><span class="sec-t">Camera &amp; Anti-Downgrade</span><span class="sec-note">Instant live</span></div>
-<div class="list" id="camRows"></div>
-<div class="actions"><button class="btn btn-sec" id="btnResetCam">Reset Camera &amp; Anti-Downgrade</button>
-</div>
-</div>
-<div class="sec">
-<div class="sec-h"><span class="sec-t">Live Frame-Time &amp; Telemetry</span><span class="sec-note">16.7 ms = 60 FPS &middot; 33.3 ms = 30 FPS</span></div>
-<div class="ft-box">
-<div class="ft-hdr" id="infoTxt">Telemetry loading...</div>
-<canvas id="ftCvs" width="600" height="78"></canvas>
-</div>
-</div>
+  <div class="sec">
+    <div class="sec-h"><span class="sec-t">Live Frame-Time &amp; Telemetry</span><span class="sec-note">16.7 ms = 60 FPS &middot; 25 ms = 40 FPS</span></div>
+    <div class="ft-box">
+      <div class="ft-hdr" id="infoTxt">Telemetry loading...</div>
+      <canvas id="ftCvs" width="600" height="90"></canvas>
+    </div>
+  </div>
+  <div class="sec">
+    <div class="sec-h"><span class="sec-t">Runtime Diagnostics</span><span class="sec-note">Live hook &amp; memory status</span></div>
+    <div class="list">
+      <div class="diag-grid" id="diagGrid"><div class="d-item">Status<b>Tap Refresh</b></div></div>
+    </div>
+    <div class="actions"><button class="btn btn-sec" id="btnRefDiag">Refresh Diagnostics</button></div>
+  </div>
+  <div class="sec">
+    <div class="sec-h"><span class="sec-t">DualSense In-Game Shortcuts</span><span class="sec-note" id="scNote">Hold L1 + R1 (L2/R2 released)</span></div>
+    <div class="list" id="scList">
+      <div class="row"><div><div class="rl">L1 + R1 + D-Pad Up</div><div class="rs">Cycle FrameGen mode (Low-Latency / Smooth 2x / Smooth 3x)</div></div></div>
+      <div class="row"><div><div class="rl">L1 + R1 + D-Pad Down</div><div class="rs">Toggle 30 FPS Minigame Mode (when FPS cap &gt; 30)</div></div></div>
+      <div class="row"><div><div class="rl">L1 + R1 + D-Pad Left / Right</div><div class="rs">Cycle all 16 ReShade visual profiles live</div></div></div>
+      <div class="row"><div><div class="rl">L1 + R1 + R3</div><div class="rs">Cycle live Render Scale % (45% up to boot ceiling; needs res_pct &gt; 0)</div></div></div>
+    </div>
+  </div>
+  <div class="sec">
+    <div class="sec-h"><span class="sec-t">Support &amp; Config Sharing</span><span class="sec-note">No FTP needed &middot; LAN IP auto-redacted</span></div>
+    <div class="actions">
+      <button class="btn btn-pri" id="btnCopyRep">Copy Report (Discord)</button>
+      <button class="btn btn-sec" id="btnDlRep">Download Report (.txt)</button>
+      <button class="btn btn-sec" id="btnGhIssue">Open GitHub Issue</button>
+      <button class="btn btn-sec" id="btnCopyCfg">Copy Config</button>
+      <button class="btn btn-sec" id="btnImpCfg">Import Config</button>
+    </div>
+  </div>
 </section>
 </div>
+
 <div class="toast" id="toast"></div>
 <script>
-const BASE_PRESETS=[{n:'40 &rarr; 80 FrameGen',d:'50% Res &middot; LOD 80% &middot; 120Hz VRR &middot; Smooth FG &middot; LowShad/Refl/Vol',t:'Best FG',c:{fps:40,fg:1,fg_mode:1,refresh_hz:0,res_pct:50,output_res:0,motion_blur:0,low_shadows:1,low_reflections:1,low_volumetric:1,low_bvh:0,lod_scale:80,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},{n:'30 &rarr; 60 FrameGen',d:'50% Res &middot; LOD 80% &middot; Smooth FG &middot; Best for 60Hz TVs &amp; 30 FPS',t:'60 Hz TV',c:{fps:30,fg:1,fg_mode:1,refresh_hz:0,res_pct:50,output_res:0,motion_blur:0,low_shadows:1,low_reflections:1,low_volumetric:1,low_bvh:0,lod_scale:80,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},{n:'Locked 40 FPS',d:'55% Res &middot; 120Hz Auto &middot; Native (No FG) &middot; NoMB',t:'120 Hz',c:{fps:40,fg:0,refresh_hz:0,res_pct:55,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},{n:'Unlocked 60 FPS',d:'50% Res (1080p&rarr;4K) &middot; 60Hz VRR &middot; No FG',t:'VRR 60',c:{fps:60,fg:0,refresh_hz:60,res_pct:50,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}}];
-const PRO_PRESETS=[{n:'40 &rarr; 80 FrameGen',d:'60% Res (PSSR) &middot; 120Hz VRR &middot; Smooth FG',t:'Best FG',c:{fps:40,fg:1,fg_mode:1,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},{n:'30 &rarr; 60 FrameGen',d:'60% Res (PSSR) &middot; Smooth FG &middot; Best for 60Hz TVs &amp; 30 FPS',t:'60 Hz TV',c:{fps:30,fg:1,fg_mode:1,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},{n:'Locked 40 FPS',d:'60% Res &middot; 120Hz Auto &middot; Native PSSR',t:'120 Hz',c:{fps:40,fg:0,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},{n:'Unlocked 60 FPS',d:'55% Res (PSSR) &middot; 60Hz VRR &middot; No FG',t:'VRR 60',c:{fps:60,fg:0,refresh_hz:60,res_pct:55,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},{n:'HighRes 80%',d:'3072&times;1728 PSSR &middot; Pro HighRes &middot; 40 FPS',t:'Quality',c:{fps:40,fg:0,refresh_hz:0,res_pct:80,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:1,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}}];
-const VIS_PRESETS=[{id:0,n:'Stock',d:'Original Rockstar lighting &amp; colors',c:'#8e8e93'},{id:1,n:'Vice City Neon',d:'Vibrant neon glow &amp; magenta/cyan pop',c:'#f472b6'},{id:2,n:'Crisp &amp; Clear',d:'Clean lens (no grain/vignette) + far LOD',c:'#38bdf8'},{id:3,n:'Filmic Cinema',d:'Hable filmic curve with deeper contrast',c:'#f59e0b'},{id:4,n:'Clear Night',d:'2.5x stars &amp; neon reflections at night',c:'#818cf8'},{id:5,n:'Miami Sunset',d:'Warm golden-hour amber &amp; tropical bloom',c:'#fb923c'},{id:6,n:'OLED True Black',d:'Deep OLED blacks &amp; punchy highlights',c:'#0a84ff'},{id:7,n:'Natural Daylight',d:'Neutral photorealistic balance',c:'#34d399'},{id:8,n:'Gritty Liberty',d:'Cool desaturated GTA IV atmosphere',c:'#64748b'},{id:9,n:'Neo-Noir B&amp;W',d:'High-contrast monochrome cinema',c:'#e4e4e7'},{id:10,n:'Cyberpunk 2084',d:'Cool cyan nights &amp; 2.8x neon reflections',c:'#06b6d4'},{id:11,n:'80s VHS Retro',d:'Warm analog tape glow, grain &amp; lifted blacks',c:'#c084fc'},{id:12,n:'Tropical HDR',d:'Bright Leonida beach colors &amp; far horizon',c:'#2dd4bf'},{id:13,n:'Teal &amp; Orange',d:'Hollywood blockbuster filmic color grading',c:'#ea580c'},{id:14,n:'Vintage Sepia',d:'Warm sun-bleached analog film postcard',c:'#b45309'},{id:15,n:'Emerald Cinema',d:'Cool emerald-green film tint &amp; deep shadows',c:'#22c55e'}];
-const FG_CFG=[{k:'fg',l:'Frame Generation',s:'2x FPS via PS5 Oberon shader (enable before launch to reserve 64 MB buffer; pause/resume live once active)',t:'sw'},{k:'fg_mode',l:'FG Mode',s:'Low-Latency 2x: 0 lag &middot; Smooth 2x: N-1&harr;N (30&rarr;60 / 40&rarr;80) &middot; Smooth 3x: experimental 40&rarr;120 FPS (120 Hz)',t:'seg',vals:[0,1,2],names:['Low-Latency','Smooth 2x','Smooth 3x'],dis:()=>!+state.config.fg?'Enable Frame Generation to pick a mode':''},{k:'atw',l:'DualSense ATW',s:'Live right-stick camera prediction on generated frames (-8 to 12.5 ms camera latency)',t:'sw',dis:()=>!+state.config.fg?'Enable Frame Generation to use ATW':''},{k:'reflex',l:'PS5 Reflex / Anti-Lag',s:'Caps CPU render queue to 1 frame via GPU EOP fence (-15 to 25 ms lag; requires active FG, best when GPU-bound ~99% e.g. Low-Latency 2x)',t:'sw',dis:()=>!+state.config.fg?'Enable Frame Generation runtime to use Reflex':''},{k:'fg_sharpness',l:'PS5 GPU RCAS Sharpness',s:'Native Oberon gfx1013 Motion-Aware RCAS (uniform on real + FG frames in Smooth 2x; ~0.12 ms, 0 ms when OFF)',t:'sel',vals:[0,20,35,50,70,85,100],names:['OFF','20%','35%','50%','70%','85%','100%'],dis:()=>!+state.config.fg?'Enable Frame Generation to use GPU Post-Processing':''},{k:'fg_depth_fx',l:'Depth-Based GPU Effect',s:'Requires active FG (R32F depth): FG Sharpen (foreground-only RCAS, requires RCAS Sharpness > 0%) or Depth DoF (background bokeh)',t:'seg',vals:[0,1,2],names:['OFF','FG Sharpen','Depth DoF'],dis:()=>!+state.config.fg?'Enable Frame Generation to use Depth GPU Effects':''},{k:'fg_dof_focus',l:'DoF Focus Distance',s:'Reversed-Z focal plane for Depth DoF (Near = character close-up, Far = street/cars)',t:'sel',vals:[20,35,50,65,80],names:['Very Near','Near','Balanced','Medium','Far'],dis:()=>!(+state.config.fg&&+state.config.fg_depth_fx===2)?'Select Depth DoF above to tune focus':''}];
-const LIVE_CFG=[{k:'fps',l:'FPS Cap',s:'30 for 30&rarr;60 FG, 40 for 120Hz, 60 for VRR',t:'seg',vals:[30,40,60],names:['30','40','60']},{k:'lfc',l:'VRR LFC',s:'Repeats real frames at the display so 120Hz VRR stays smooth below the FPS cap range. No GPU cost',t:'sw',dis:()=>+state.config.fg&&!state.no_fg?'Not used while Frame Generation is on':(state.vrr_on===0?'PS5 HDMI VRR is OFF (enable VRR in PS5 Settings &rarr; Screen and Video)':'')},{k:'weather_fix',l:'Dynamic Weather',s:'Switches the seasonal weather cycle — changes gradually over a few minutes (not instant)',t:'sel',vals:[0,1,2,3,4,5],names:['OFF','Auto (Chapter)','Foggy Cycle','Rainy Cycle','Sunny Cycle','Stormy Cycle']},{k:'drs',l:'Dynamic Resolution (DRS)',s:'Scales render % down live to hold target FPS (needs res_pct > 0)',t:'seg',vals:[0,30,40,60],names:['OFF','30 FPS','40 FPS','60 FPS']},{k:'shortcuts',l:'DualSense Shortcuts',s:'L1+R1+D-Pad live shortcuts (disable when entering phone cheat codes)',t:'sw'}];
-const BOOT_CFG=[{k:'refresh_hz',l:'HDMI Refresh Rate',s:'Auto enables 120Hz when TV supports it',t:'seg',vals:[0,60,120],names:['Auto','60 Hz','120 Hz']},{k:'res_pct',l:'Render Scale %',s:'55-60% ideal for FG; >66% needs HighRes Heap',t:'sel',vals:[0,45,50,55,60,65,70,80,90,100],names:['Stock','45%','50%','55%','60%','65%','70%','80%','90%','100%']},{k:'output_res',l:'Output Resolution',s:'4K recommended; match PS5 &amp; in-game HDR if using 1080p on 4K TV',t:'seg',vals:[0,1440,1080],names:['4K','1440p','1080p']},{k:'motion_blur',l:'Motion Blur',s:'OFF recommended for FrameGen &amp; sharp pans',t:'sw'},{k:'low_shadows',l:'Low Shadows Tier',s:'Tier 1 = 1280 map (best look); 2-3 = aggressive cuts',t:'seg',vals:[0,1,2,3],names:['Stock','Tier 1','Tier 2','Tier 3']},{k:'low_reflections',l:'Low Reflections',s:'128px reflection map for extra GPU headroom',t:'sw'},{k:'low_volumetric',l:'Low Volumetrics',s:'Lighter clouds &amp; fog raymarching',t:'sw'},{k:'low_bvh',l:'Low RT BVH',s:'Lighter RT acceleration structure',t:'sw'},{k:'lod_scale',l:'Boot LOD Scale',s:'Draw distance % (Stock = default)',t:'sel',vals:[0,60,70,80,90,100],names:['Stock','60%','70%','80%','90%','100%']},{k:'pro_highres',l:'PS5 Pro HighRes Heap',s:'Required for res_pct > 66% on PS5 Pro',t:'sw',m:'pro'},{k:'base_highres',l:'Base PS5 HighRes Heap',s:'Experimental heap expansion on Base PS5 for res_pct &gt; 67% (incompatible with Frame Generation)',t:'sw',m:'base',dis:()=>+state.config.fg?'Incompatible with Frame Generation (requires 64 MB pool)':''},{k:'pro_rt_half',l:'PS5 Pro Half-Res RT',s:'Base PS5 RT tier on Pro for higher FPS',t:'sw',m:'pro'},{k:'pro_taa2u',l:'PS5 Pro Upscaler',s:'Use TAA2U instead of PSSR on PS5 Pro',t:'seg',vals:[0,1],names:['PSSR','TAA2U'],m:'pro'},{k:'close_fix',l:'CE-108255-1 Close Fix',s:'Prevents crash when closing GTA VI',t:'sw'}];
-const SLIDER_DEF=[{k:'saturation',l:'Saturation',s:'Color vibrancy (0.00 = B&amp;W)',min:0,max:1.8,step:0.05},{k:'exposure',l:'Exposure',s:'Brightness offset',min:-1.5,max:1.5,step:0.05},{k:'color_temp',l:'Color Temperature',s:'Negative = cool blue, positive = warm sunset',min:-1.0,max:1.0,step:0.05},{k:'bloom',l:'Bloom',s:'Glow intensity',min:0,max:2.5,step:0.1}];
-const TOG_DEF=[{k:'no_vignette',l:'Disable Vignette',s:'Removes dark screen corners'},{k:'no_grain',l:'Disable Film Grain',s:'Cleaner image without noise'},{k:'no_ca',l:'Disable Chromatic Aberration',s:'Removes RGB edge fringing'},{k:'no_lens_dist',l:'Disable Lens Distortion',s:'Removes subtle fish-eye edge warp (great with high FOV)'}];
+const BASE_PRESETS=[
+  {n:'40 &rarr; 80 FrameGen',d:'50% Res &middot; LOD 80% &middot; 120Hz VRR &middot; Smooth 2x &middot; LowShad/Refl/Vol',t:'Recommended',c:{fps:40,fg:1,fg_mode:1,refresh_hz:0,res_pct:50,output_res:0,motion_blur:0,low_shadows:1,low_reflections:1,low_volumetric:1,low_bvh:0,lod_scale:80,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
+  {n:'30 &rarr; 60 FrameGen',d:'50% Res &middot; LOD 80% &middot; Smooth 2x &middot; Best for 60Hz TVs',t:'60 Hz TV',c:{fps:30,fg:1,fg_mode:1,refresh_hz:0,res_pct:50,output_res:0,motion_blur:0,low_shadows:1,low_reflections:1,low_volumetric:1,low_bvh:0,lod_scale:80,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
+  {n:'Locked 40 FPS',d:'55% Res &middot; 120Hz Auto &middot; Native (No FG) &middot; NoMB',t:'120 Hz',c:{fps:40,fg:0,refresh_hz:0,res_pct:55,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
+  {n:'Unlocked 60 FPS',d:'50% Res (1080p&rarr;4K) &middot; 60Hz VRR &middot; Native',t:'VRR 60',c:{fps:60,fg:0,refresh_hz:60,res_pct:50,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}}
+];
+const PRO_PRESETS=[
+  {n:'40 &rarr; 80 FrameGen',d:'60% Res (PSSR) &middot; 120Hz VRR &middot; Smooth 2x',t:'Recommended',c:{fps:40,fg:1,fg_mode:1,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
+  {n:'30 &rarr; 60 FrameGen',d:'60% Res (PSSR) &middot; Smooth 2x &middot; Best for 60Hz TVs',t:'60 Hz TV',c:{fps:30,fg:1,fg_mode:1,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
+  {n:'Locked 40 FPS',d:'60% Res &middot; 120Hz Auto &middot; Native PSSR',t:'120 Hz',c:{fps:40,fg:0,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
+  {n:'HighRes 80%',d:'3072&times;1728 PSSR &middot; Pro HighRes &middot; 40 FPS',t:'Quality',c:{fps:40,fg:0,refresh_hz:0,res_pct:80,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:1,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}}
+];
+const VIS_PRESETS=[
+  {id:0,n:'Stock',d:'Original Rockstar lighting &amp; colors',c:'#8e8e93'},
+  {id:1,n:'Vice City Neon',d:'Vibrant neon glow &amp; magenta/cyan pop',c:'#f472b6'},
+  {id:2,n:'Crisp & Clear',d:'Clean lens (no grain/vignette) + far LOD',c:'#38bdf8'},
+  {id:3,n:'Filmic Cinema',d:'Hable filmic curve with deeper contrast',c:'#f59e0b'},
+  {id:4,n:'Clear Night',d:'2.5x stars &amp; neon reflections at night',c:'#818cf8'},
+  {id:5,n:'Miami Sunset',d:'Warm golden-hour amber &amp; tropical bloom',c:'#fb923c'},
+  {id:6,n:'OLED True Black',d:'Deep OLED blacks &amp; punchy highlights',c:'#0a84ff'},
+  {id:7,n:'Natural Daylight',d:'Neutral photorealistic balance',c:'#34d399'},
+  {id:8,n:'Gritty Liberty',d:'Cool desaturated GTA IV atmosphere',c:'#64748b'},
+  {id:9,n:'Neo-Noir B&W',d:'High-contrast monochrome cinema',c:'#e4e4e7'},
+  {id:10,n:'Cyberpunk 2084',d:'Cool cyan nights &amp; 2.8x neon reflections',c:'#06b6d4'},
+  {id:11,n:'80s VHS Retro',d:'Warm analog tape glow, grain &amp; lifted blacks',c:'#c084fc'},
+  {id:12,n:'Tropical HDR',d:'Bright Leonida beach colors &amp; far horizon',c:'#2dd4bf'},
+  {id:13,n:'Teal & Orange',d:'Hollywood blockbuster filmic color grading',c:'#ea580c'},
+  {id:14,n:'Vintage Sepia',d:'Warm sun-bleached analog film postcard',c:'#b45309'},
+  {id:15,n:'Emerald Cinema',d:'Cool emerald-green film tint &amp; deep shadows',c:'#22c55e'}
+];
+const QUICK_CFG=[
+  {k:'fg',l:'Frame Generation',s:'Enable before launch (64 MB pool); pause/resume live once active',t:'sw',live:1},
+  {k:'fg_mode',l:'FrameGen Mode',s:'Smooth 2x recommended &middot; Low-Latency (0 holdback) &middot; Smooth 3x (30&rarr;90 / 40&rarr;120)',t:'seg',vals:[0,1,2],names:['Low-Lat','Smooth 2x','Smooth 3x'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'fg_sharpness',l:'GPU RCAS Sharpness',s:'Motion-Aware RCAS (uniform in Smooth 2x; 20-35% recommended)',t:'seg',vals:[0,20,35,50,70],names:['OFF','20%','35%','50%','70%'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'weather_fix',l:'Dynamic Weather',s:'Switches seasonal weather cycle gradually over a few minutes',t:'sel',vals:[0,1,2,3,4,5],names:['OFF','Auto (Chapter)','Foggy','Rainy','Sunny','Stormy'],live:1}
+];
+const TUN_DISP=[
+  {k:'fps',l:'FPS Cap',s:'30 for 30&rarr;60/90 FG, 40 for 120Hz, 60 for VRR',t:'seg',vals:[30,40,60],names:['30','40','60'],live:1},
+  {k:'res_pct',l:'Render Scale %',s:'50-60% ideal for FG; &gt;66% needs HighRes Heap (&le;90% safe; 100% OOM risk)',t:'sel',vals:[0,45,50,55,60,65,70,80,90,100],names:['Stock','45%','50%','55%','60%','65%','70%','80%','90%','100%']},
+  {k:'output_res',l:'Output Resolution',s:'4K recommended; match PS5 &amp; in-game HDR if using 1080p',t:'seg',vals:[0,1440,1080],names:['4K','1440p','1080p']},
+  {k:'refresh_hz',l:'HDMI Refresh Rate',s:'Auto enables 120Hz when TV supports it',t:'seg',vals:[0,60,120],names:['Auto','60 Hz','120 Hz']},
+  {k:'drs',l:'Dynamic Resolution (DRS)',s:'Scales render % down live (clamped &le; FPS cap; needs res_pct &gt; 0; active downscaling can offset mirrors)',t:'seg',vals:[0,30,40,60],names:['OFF','30','40','60'],live:1},
+  {k:'lfc',l:'VRR LFC',s:'Zero-cost flip-rate LFC for 120Hz VRR when FG is OFF',t:'sw',live:1,dis:()=>+state.config.fg&&!state.no_fg?'Not used while Frame Generation is on':(state.vrr_on===0?'PS5 HDMI VRR is OFF':'')}
+];
+const TUN_FG=[
+  {k:'fg',l:'Frame Generation',s:'Native PS5 Oberon GPU compute shader (enable before launch)',t:'sw',live:1},
+  {k:'fg_mode',l:'FG Mode',s:'Low-Latency 2x &middot; Smooth 2x (recommended) &middot; Smooth 3x (30&rarr;90 / 40&rarr;120)',t:'seg',vals:[0,1,2],names:['Low-Lat','Smooth 2x','Smooth 3x'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'atw',l:'DualSense ATW',s:'Right-stick camera prediction in Low-Latency mode (-8 to 12.5 ms)',t:'sw',live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'reflex',l:'PS5 Reflex / Anti-Lag',s:'Caps CPU render queue to 1 frame via GPU EOP fence',t:'sw',live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'fg_sharpness',l:'PS5 GPU RCAS Sharpness',s:'Motion-Aware RCAS (uniform on real + FG frames in Smooth 2x; 0 ms when OFF)',t:'sel',vals:[0,20,35,50,70,85,100],names:['OFF','20%','35%','50%','70%','85%','100%'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'fg_depth_fx',l:'Depth-Based GPU Effect',s:'FG Sharpen (requires RCAS &gt; 0%; 50%+ can accentuate silhouette edges) or Depth DoF',t:'seg',vals:[0,1,2],names:['OFF','FG Sharpen','Depth DoF'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'fg_dof_focus',l:'DoF Focus Distance',s:'Reversed-Z focal plane for Depth DoF',t:'sel',vals:[20,35,50,65,80],names:['Very Near','Near','Balanced','Medium','Far'],live:1,dis:()=>!(+state.config.fg&&+state.config.fg_depth_fx===2)?'Select Depth DoF above':''}
+];
+const TUN_GFX=[
+  {k:'motion_blur',l:'Motion Blur',s:'OFF recommended for FrameGen &amp; sharp pans',t:'sw'},
+  {k:'low_shadows',l:'Low Shadows Tier',s:'Tier 1 = 1280 map (best look); 2-3 = aggressive cuts',t:'seg',vals:[0,1,2,3],names:['Stock','T1','T2','T3']},
+  {k:'low_reflections',l:'Low Reflections',s:'128px reflection map for extra GPU headroom',t:'sw'},
+  {k:'low_volumetric',l:'Low Volumetrics',s:'Lighter clouds &amp; fog raymarching',t:'sw'},
+  {k:'low_bvh',l:'Low RT BVH',s:'Lighter RT acceleration structure',t:'sw'},
+  {k:'lod_scale',l:'Boot LOD Scale',s:'Draw distance % (Stock = default)',t:'sel',vals:[0,60,70,80,90,100],names:['Stock','60%','70%','80%','90%','100%']},
+  {k:'pro_highres',l:'PS5 Pro HighRes Heap',s:'Required for res_pct &gt; 66% on PS5 Pro',t:'sw',m:'pro'},
+  {k:'base_highres',l:'Base PS5 HighRes Heap',s:'Experimental heap expansion for res_pct &gt; 67% (incompatible with FG)',t:'sw',m:'base',dis:()=>+state.config.fg?'Incompatible with Frame Generation':''},
+  {k:'pro_rt_half',l:'PS5 Pro Half-Res RT',s:'Base PS5 RT tier on Pro for higher FPS',t:'sw',m:'pro'},
+  {k:'pro_taa2u',l:'PS5 Pro Upscaler',s:'Use TAA2U instead of PSSR on PS5 Pro',t:'seg',vals:[0,1],names:['PSSR','TAA2U'],m:'pro'},
+  {k:'close_fix',l:'CE-108255-1 Close Fix',s:'Prevents crash when closing GTA VI',t:'sw'},
+  {k:'shortcuts',l:'DualSense Shortcuts',s:'L1+R1 + D-Pad / R3 live shortcuts (disable for phone cheat codes; see System tab)',t:'sw',live:1}
+];
+const SLIDER_DEF=[
+  {k:'saturation',l:'Saturation',s:'Color vibrancy (0.00 = B&amp;W)',min:0,max:1.8,step:0.05},
+  {k:'exposure',l:'Exposure',s:'Brightness offset',min:-1.5,max:1.5,step:0.05},
+  {k:'color_temp',l:'Color Temperature',s:'Negative = cool blue, positive = warm sunset',min:-1.0,max:1.0,step:0.05},
+  {k:'bloom',l:'Bloom',s:'Glow intensity',min:0,max:2.5,step:0.1}
+];
+const TOG_DEF=[
+  {k:'no_vignette',l:'Disable Vignette',s:'Removes dark screen corners'},
+  {k:'no_grain',l:'Disable Film Grain',s:'Cleaner image without noise'},
+  {k:'no_ca',l:'Disable Chromatic Aberration',s:'Removes RGB edge fringing'},
+  {k:'no_lens_dist',l:'Disable Lens Distortion',s:'Removes subtle fish-eye edge warp'}
+];
 const ASP_DEF=[{v:0,n:'16:9'},{v:1,n:'21:9'},{v:2,n:'32:9'}];
+
 let state={preset:0,sliders:{},config:{},camera:{fov_scale:1,aspect_mode:0},lod_lock:0,sky_fix:0,quality_lock:0,is_pro:0,tab:0,no_fg:0,vrr_on:-1};
 const ftHist=[];
+
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),1800);}
-function setTab(i){state.tab=(i+4)%4;document.querySelectorAll('.tab').forEach((b,idx)=>b.classList.toggle('active',idx===state.tab));document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===state.tab));}document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>setTab(+b.dataset.tab));
+function setTab(i){state.tab=(i+4)%4;document.querySelectorAll('.tab').forEach((b,idx)=>b.classList.toggle('active',idx===state.tab));document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===state.tab));if(state.tab===3)loadDiag();}
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>setTab(+b.dataset.tab));
+
 async function saveCfg(msg){await fetch('/api/config',{method:'POST',body:Object.entries(state.config).map(([k,v])=>k+'='+v).join('&')});if(msg)toast(msg);}
-function renderPresetTiles(elId,list){const el=document.getElementById(elId);el.innerHTML='';list.forEach(p=>{const b=document.createElement('button');b.className='tile';
-const match=Object.entries(p.c).every(([k,v])=>(state.config[k]!=null?+state.config[k]:-99)===v);if(match)b.classList.add('sel');b.innerHTML='<div class="tile-top"><div class="tile-n">'+p.n+'</div><span class="tile-tag">'+(match?'Active':p.t)+'</span></div><div class="tile-d">'+p.d+'</div>';b.onclick=async()=>{Object.assign(state.config,p.c);renderPerf();await saveCfg('Applied: '+b.querySelector('.tile-n').textContent);};el.appendChild(b);});}
-function renderCfgRows(elId,list,autoSave){const el=document.getElementById(elId);el.innerHTML='';list.forEach(d=>{if(d.m==='pro'&&!state.is_pro)return;if(d.m==='base'&&state.is_pro)return;
-const defVal=d.vals?d.vals[0]:0;
-const cur=state.config[d.k]!=null?+state.config[d.k]:defVal;
-const dis=d.dis?d.dis():'';const r=document.createElement('div');r.className='row'+(dis?' dis':'');r.innerHTML='<div><div class="rl">'+d.l+'</div><div class="rs">'+(dis||d.s)+'</div></div>';if(d.t==='sw'){const sw=document.createElement('button');sw.className='sw'+(cur?' on':'');sw.disabled=!!dis;sw.onclick=async()=>{state.config[d.k]=cur?0:1;renderPerf();if(autoSave)await saveCfg(d.l+': '+(cur?'OFF':'ON'));};r.appendChild(sw);}else if(d.t==='sel'){const s=document.createElement('select');s.className='sel-box';d.vals.forEach((v,idx)=>{const o=document.createElement('option');o.value=v;o.textContent=d.names[idx];if(cur===v)o.selected=true;s.appendChild(o);});s.onchange=async()=>{state.config[d.k]=+s.value;renderPerf();if(autoSave)await saveCfg(d.l+': '+s.options[s.selectedIndex].text);};r.appendChild(s);}else{const sg=document.createElement('div');sg.className='seg';d.vals.forEach((v,idx)=>{const pb=document.createElement('button');pb.className='seg-b'+(cur===v?' on':'');pb.textContent=d.names[idx];pb.disabled=!!dis;pb.onclick=async()=>{state.config[d.k]=v;renderPerf();if(autoSave)await saveCfg(d.l+': '+d.names[idx]);};sg.appendChild(pb);});r.appendChild(sg);}el.appendChild(r);});}
-function renderPerf(){document.getElementById('secBase').style.display=state.is_pro?'none':'';
-document.getElementById('secPro').style.display=state.is_pro?'':'none';renderPresetTiles('pBase',BASE_PRESETS);renderPresetTiles('pPro',PRO_PRESETS);renderCfgRows('fgCfg',FG_CFG,true);renderCfgRows('liveCfg',LIVE_CFG,true);renderCfgRows('bootCfg',BOOT_CFG,false);}
-function renderVis(){const el=document.getElementById('presets');el.innerHTML='';VIS_PRESETS.forEach(p=>{const b=document.createElement('button');b.className='tile'+(state.preset===p.id?' sel':'');b.innerHTML='<div class="tile-top"><div class="tile-n">'+p.n+'</div><span class="swatch" style="background:'+p.c+'"></span></div><div class="tile-d">'+p.d+'</div>';b.onclick=async()=>{state.preset=p.id;await fetch('/api/preset',{method:'POST',body:'preset='+p.id});await loadStatus(true);toast('Profile: '+b.querySelector('.tile-n').textContent);};el.appendChild(b);});}
-function renderSliders(){const el=document.getElementById('sliders');el.innerHTML='';SLIDER_DEF.forEach(d=>{const cur=state.sliders[d.k]!=null?+state.sliders[d.k]:1;
-const r=document.createElement('div');r.className='row';r.innerHTML='<div><div class="rl">'+d.l+'</div><div class="rs">'+d.s+'</div></div><div class="rng-wrap"><button class="stp" type="button">&minus;</button><input type="range" min="'+d.min+'" max="'+d.max+'" step="'+d.step+'" value="'+cur+'"><button class="stp" type="button">+</button><span class="val">'+cur.toFixed(2)+'</span></div>';
-const inp=r.querySelector('input'),vl=r.querySelector('.val'),bs=r.querySelectorAll('.stp');
-const apply=v=>{v=Math.round(Math.max(d.min,Math.min(d.max,v))*100)/100;inp.value=v;state.sliders[d.k]=v;vl.textContent=v.toFixed(2);fetch('/api/sliders',{method:'POST',body:d.k+'='+v.toFixed(2)});};inp.oninput=()=>apply(+inp.value);bs[0].onclick=()=>apply(+inp.value-d.step);bs[1].onclick=()=>apply(+inp.value+d.step);el.appendChild(r);});TOG_DEF.forEach(t=>{const on=!!state.sliders[t.k];
-const r=document.createElement('div');r.className='row';r.innerHTML='<div><div class="rl">'+t.l+'</div><div class="rs">'+t.s+'</div></div>';
-const sw=document.createElement('button');sw.className='sw'+(on?' on':'');sw.onclick=()=>{state.sliders[t.k]=on?0:1;renderSliders();fetch('/api/sliders',{method:'POST',body:t.k+'='+(on?0:1)});};r.appendChild(sw);el.appendChild(r);});}
-function renderCam(){const el=document.getElementById('camRows');el.innerHTML='';
-const fov=state.camera.fov_scale!=null?+state.camera.fov_scale:1;
-const r1=document.createElement('div');r1.className='row';r1.innerHTML='<div><div class="rl">Camera FOV Multiplier</div><div class="rs">Wider field of view (0.70x &ndash; 1.40x)</div></div><div class="rng-wrap"><button class="stp" type="button">&minus;</button><input type="range" min="0.70" max="1.40" step="0.05" value="'+fov+'"><button class="stp" type="button">+</button><span class="val">'+fov.toFixed(2)+'x</span></div>';
-const fi=r1.querySelector('input'),fv=r1.querySelector('.val'),fb=r1.querySelectorAll('.stp');
-const applyFov=v=>{v=Math.round(Math.max(0.70,Math.min(1.40,v))*100)/100;fi.value=v;state.camera.fov_scale=v;fv.textContent=v.toFixed(2)+'x';fetch('/api/camera',{method:'POST',body:'fov_scale='+v.toFixed(2)});};fi.oninput=()=>applyFov(+fi.value);fb[0].onclick=()=>applyFov(+fi.value-0.05);fb[1].onclick=()=>applyFov(+fi.value+0.05);el.appendChild(r1);
-const r2=document.createElement('div');r2.className='row';r2.innerHTML='<div><div class="rl">Ultrawide Aspect Ratio</div><div class="rs">Fix 3D proportions on 21:9 / 32:9 monitors</div></div><div class="seg"></div>';ASP_DEF.forEach(a=>{const b=document.createElement('button');b.className='seg-b'+(state.camera.aspect_mode===a.v?' on':'');b.textContent=a.n;b.onclick=()=>{state.camera.aspect_mode=a.v;renderCam();fetch('/api/camera',{method:'POST',body:'aspect_mode='+a.v});toast('Aspect: '+a.n);};r2.querySelector('.seg').appendChild(b);});el.appendChild(r2);[{k:'sky_fix',l:'Sky &amp; Side Darkening Fix',s:'Removes edge darkening (POSTFX_DynamicGradient)'},{k:'lod_lock',l:'LOD Lock 1.0',s:'Stops background LOD cuts (may cause driving rubberbanding — keep OFF if noticed)'},{k:'quality_lock',l:'Action-Mode Quality Lock',s:'Blocks shadow/fog cuts during chases &amp; action'}].forEach(x=>{const on=!!state[x.k];
-const r=document.createElement('div');r.className='row';r.innerHTML='<div><div class="rl">'+x.l+'</div><div class="rs">'+x.s+'</div></div>';
-const sw=document.createElement('button');sw.className='sw'+(on?' on':'');sw.onclick=()=>{state[x.k]=on?0:1;renderCam();fetch('/api/antidowngrade',{method:'POST',body:x.k+'='+(on?0:1)});};r.appendChild(sw);el.appendChild(r);});}
-function drawFt(){const cv=document.getElementById('ftCvs');if(!cv)return;
-const ctx=cv.getContext('2d');
-const w=cv.width,h=cv.height;ctx.clearRect(0,0,w,h);ctx.strokeStyle='rgba(255,255,255,0.08)';ctx.lineWidth=1;[16.7,33.3].forEach(ms=>{const y=h-(ms/50)*h;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();});if(ftHist.length<2)return;ctx.strokeStyle='#0a84ff';ctx.lineWidth=2;ctx.beginPath();ftHist.forEach((ms,i)=>{const x=(i/(60-1))*w;
-const y=h-Math.min(50,Math.max(0,ms))/50*h;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();}
+function renderPresetTiles(elId,list){
+  const el=document.getElementById(elId);el.innerHTML='';
+  list.forEach(p=>{
+    const b=document.createElement('button');b.className='tile';
+    const match=Object.entries(p.c).every(([k,v])=>(state.config[k]!=null?+state.config[k]:-99)===v);
+    if(match)b.classList.add('sel');
+    b.innerHTML='<div class="tile-top"><div class="tile-n">'+p.n+'</div><span class="tile-tag">'+(match?'Active':p.t)+'</span></div><div class="tile-d">'+p.d+'</div>';
+    b.onclick=async()=>{Object.assign(state.config,p.c);renderAllCfg();await saveCfg('Applied: '+b.querySelector('.tile-n').textContent);};
+    el.appendChild(b);
+  });
+}
+function renderCfgRows(elId,list){
+  const el=document.getElementById(elId);el.innerHTML='';
+  list.forEach(d=>{
+    if(d.m==='pro'&&!state.is_pro)return;
+    if(d.m==='base'&&state.is_pro)return;
+    const defVal=d.vals?d.vals[0]:0;
+    const cur=state.config[d.k]!=null?+state.config[d.k]:defVal;
+    const dis=d.dis?d.dis():'';
+    const r=document.createElement('div');r.className='row'+(dis?' dis':'');
+    r.innerHTML='<div><div class="rl">'+d.l+'</div><div class="rs">'+(dis||d.s)+'</div></div>';
+    if(d.t==='sw'){
+      const sw=document.createElement('button');sw.className='sw'+(cur?' on':'');sw.disabled=!!dis;
+      sw.onclick=async()=>{state.config[d.k]=cur?0:1;renderAllCfg();if(d.live)await saveCfg(d.l+': '+(cur?'OFF':'ON'));};
+      r.appendChild(sw);
+    }else if(d.t==='sel'){
+      const s=document.createElement('select');s.className='sel-box';s.disabled=!!dis;
+      d.vals.forEach((v,idx)=>{const o=document.createElement('option');o.value=v;o.textContent=d.names[idx];if(cur===v)o.selected=true;s.appendChild(o);});
+      s.onchange=async()=>{state.config[d.k]=+s.value;renderAllCfg();if(d.live)await saveCfg(d.l+': '+s.options[s.selectedIndex].text);};
+      r.appendChild(s);
+    }else{
+      const sg=document.createElement('div');sg.className='seg';
+      d.vals.forEach((v,idx)=>{
+        const pb=document.createElement('button');pb.className='seg-b'+(cur===v?' on':'');pb.textContent=d.names[idx];pb.disabled=!!dis;
+        pb.onclick=async()=>{state.config[d.k]=v;renderAllCfg();if(d.live)await saveCfg(d.l+': '+d.names[idx]);};
+        sg.appendChild(pb);
+      });
+      r.appendChild(sg);
+    }
+    el.appendChild(r);
+  });
+}
+function renderAllCfg(){
+  document.getElementById('secBase').style.display=state.is_pro?'none':'';
+  document.getElementById('secPro').style.display=state.is_pro?'':'none';
+  renderPresetTiles('pBase',BASE_PRESETS);renderPresetTiles('pPro',PRO_PRESETS);
+  renderCfgRows('quickLive',QUICK_CFG);
+  renderCfgRows('tunDisp',TUN_DISP);renderCfgRows('tunFg',TUN_FG);renderCfgRows('tunGfx',TUN_GFX);
+  const scOn=state.config.shortcuts==null||+state.config.shortcuts!==0;
+  const scL=document.getElementById('scList'),scN=document.getElementById('scNote');
+  if(scL)scL.style.opacity=scOn?'1':'.45';
+  if(scN)scN.textContent=scOn?'Hold L1 + R1 (L2/R2 released) \u00b7 Active':'Disabled in Tuning \u2192 Graphics & Extras';
+}
+function renderVis(){
+  const el=document.getElementById('presets');el.innerHTML='';
+  VIS_PRESETS.forEach(p=>{
+    const b=document.createElement('button');b.className='tile'+(state.preset===p.id?' sel':'');
+    b.innerHTML='<div class="tile-top"><div class="tile-n">'+p.n+'</div><span class="swatch" style="background:'+p.c+'"></span></div><div class="tile-d">'+p.d+'</div>';
+    b.onclick=async()=>{state.preset=p.id;await fetch('/api/preset',{method:'POST',body:'preset='+p.id});await loadStatus(true);toast('Profile: '+b.querySelector('.tile-n').textContent);};
+    el.appendChild(b);
+  });
+}
+function renderSliders(){
+  const el=document.getElementById('sliders');el.innerHTML='';
+  SLIDER_DEF.forEach(d=>{
+    const cur=state.sliders[d.k]!=null?+state.sliders[d.k]:1;
+    const r=document.createElement('div');r.className='row';
+    r.innerHTML='<div><div class="rl">'+d.l+'</div><div class="rs">'+d.s+'</div></div><div class="rng-wrap"><button class="stp" type="button">&minus;</button><input type="range" min="'+d.min+'" max="'+d.max+'" step="'+d.step+'" value="'+cur+'"><button class="stp" type="button">+</button><span class="val">'+cur.toFixed(2)+'</span></div>';
+    const inp=r.querySelector('input'),vl=r.querySelector('.val'),bs=r.querySelectorAll('.stp');
+    const apply=v=>{v=Math.round(Math.max(d.min,Math.min(d.max,v))*100)/100;inp.value=v;state.sliders[d.k]=v;vl.textContent=v.toFixed(2);fetch('/api/sliders',{method:'POST',body:d.k+'='+v.toFixed(2)});};
+    inp.oninput=()=>apply(+inp.value);bs[0].onclick=()=>apply(+inp.value-d.step);bs[1].onclick=()=>apply(+inp.value+d.step);
+    el.appendChild(r);
+  });
+  TOG_DEF.forEach(t=>{
+    const on=!!state.sliders[t.k];
+    const r=document.createElement('div');r.className='row';
+    r.innerHTML='<div><div class="rl">'+t.l+'</div><div class="rs">'+t.s+'</div></div>';
+    const sw=document.createElement('button');sw.className='sw'+(on?' on':'');
+    sw.onclick=()=>{state.sliders[t.k]=on?0:1;renderSliders();fetch('/api/sliders',{method:'POST',body:t.k+'='+(on?0:1)});};
+    r.appendChild(sw);el.appendChild(r);
+  });
+}
+function renderCam(){
+  const el=document.getElementById('camRows');el.innerHTML='';
+  const fov=state.camera.fov_scale!=null?+state.camera.fov_scale:1;
+  const r1=document.createElement('div');r1.className='row';
+  r1.innerHTML='<div><div class="rl">Camera FOV Multiplier</div><div class="rs">Wider field of view (0.70x &ndash; 1.40x)</div></div><div class="rng-wrap"><button class="stp" type="button">&minus;</button><input type="range" min="0.70" max="1.40" step="0.05" value="'+fov+'"><button class="stp" type="button">+</button><span class="val">'+fov.toFixed(2)+'x</span></div>';
+  const fi=r1.querySelector('input'),fv=r1.querySelector('.val'),fb=r1.querySelectorAll('.stp');
+  const applyFov=v=>{v=Math.round(Math.max(0.70,Math.min(1.40,v))*100)/100;fi.value=v;state.camera.fov_scale=v;fv.textContent=v.toFixed(2)+'x';fetch('/api/camera',{method:'POST',body:'fov_scale='+v.toFixed(2)});};
+  fi.oninput=()=>applyFov(+fi.value);fb[0].onclick=()=>applyFov(+fi.value-0.05);fb[1].onclick=()=>applyFov(+fi.value+0.05);
+  el.appendChild(r1);
+  const r2=document.createElement('div');r2.className='row';
+  r2.innerHTML='<div><div class="rl">Ultrawide Aspect Ratio</div><div class="rs">Fix 3D proportions on 21:9 / 32:9 monitors</div></div><div class="seg"></div>';
+  ASP_DEF.forEach(a=>{
+    const b=document.createElement('button');b.className='seg-b'+(state.camera.aspect_mode===a.v?' on':'');b.textContent=a.n;
+    b.onclick=()=>{state.camera.aspect_mode=a.v;renderCam();fetch('/api/camera',{method:'POST',body:'aspect_mode='+a.v});toast('Aspect: '+a.n);};
+    r2.querySelector('.seg').appendChild(b);
+  });
+  el.appendChild(r2);
+  [
+    {k:'sky_fix',l:'Sky &amp; Side Darkening Fix',s:'Removes edge darkening (POSTFX_DynamicGradient)'},
+    {k:'lod_lock',l:'LOD Lock 1.0',s:'Stops background LOD cuts (may cause driving rubberbanding &mdash; keep OFF if noticed)'},
+    {k:'quality_lock',l:'Action-Mode Quality Lock',s:'Blocks shadow/fog cuts during chases &amp; action'}
+  ].forEach(x=>{
+    const on=!!state[x.k];
+    const r=document.createElement('div');r.className='row';
+    r.innerHTML='<div><div class="rl">'+x.l+'</div><div class="rs">'+x.s+'</div></div>';
+    const sw=document.createElement('button');sw.className='sw'+(on?' on':'');
+    sw.onclick=()=>{state[x.k]=on?0:1;renderCam();fetch('/api/antidowngrade',{method:'POST',body:x.k+'='+(on?0:1)});};
+    r.appendChild(sw);el.appendChild(r);
+  });
+}
+function drawFt(){
+  const cv=document.getElementById('ftCvs');if(!cv)return;
+  const ctx=cv.getContext('2d'),w=cv.width,h=cv.height;
+  ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle='rgba(255,255,255,0.08)';ctx.lineWidth=1;
+  [16.7,25,33.3].forEach(ms=>{const y=h-(ms/50)*h;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();});
+  if(ftHist.length<2)return;
+  ctx.strokeStyle='#38bdf8';ctx.lineWidth=2;ctx.beginPath();
+  ftHist.forEach((ms,i)=>{const x=(i/(60-1))*w,y=h-Math.min(50,Math.max(0,ms))/50*h;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});
+  ctx.stroke();
+}
+function hkTxt(v){return v===0?'Installed':(v===1?'Stock/Ready':(v===-2?'Cave Busy':'Error ('+v+')'));}
+function hkCls(v){return v>=0?'d-ok':(v===-2?'d-warn':'d-err');}
+async function loadDiag(){
+  try{
+    const d=await fetch('/api/diagnostics?dry_run=1').then(r=>r.json());
+    const h=d.hooks||{};
+    const items=[
+      ['Dry-Run Check',d.dry_ok?'Pass':'Mismatch',d.dry_ok?'d-ok':'d-warn'],
+      ['Timecycle Hook',hkTxt(h.timecycle),hkCls(h.timecycle)],
+      ['Camera FOV',hkTxt(h.cam_fov),hkCls(h.cam_fov)],
+      ['Camera Aspect',hkTxt(h.cam_aspect),hkCls(h.cam_aspect)],
+      ['FG Status',d.fg&&d.fg.enabled?(d.fg.flips+' flips / '+d.fg.skips+' skips'):'OFF',d.fg&&d.fg.enabled?'d-ok':''],
+      ['Compat Flags',d.compat_flags?('0x'+d.compat_flags.toString(16)):'Clean',d.compat_flags?'d-warn':'d-ok']
+    ];
+    document.getElementById('diagGrid').innerHTML=items.map(x=>'<div class="d-item '+x[2]+'">'+x[0]+'<b>'+x[1]+'</b></div>').join('');
+  }catch(e){}
+}
+document.getElementById('btnRefDiag').onclick=()=>loadDiag().then(()=>toast('Diagnostics refreshed'));
 document.getElementById('btnSaveCfg').onclick=()=>saveCfg('Saved to /data/vicetuner/config.txt');
-document.getElementById('btnResetCfg').onclick=async()=>{state.config={fps:60,fg:0,fg_mode:1,fg_sharpness:0,fg_depth_fx:0,fg_dof_focus:50,reflex:0,atw:1,lfc:0,shortcuts:1,drs:0,refresh_hz:0,res_pct:50,output_res:0,weather_fix:0,auto_fps:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,motion_blur:1,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1};renderPerf();await saveCfg('Config reset to defaults');};
+document.getElementById('btnResetCfg').onclick=async()=>{
+  state.config={fps:60,fg:0,fg_mode:1,fg_sharpness:0,fg_depth_fx:0,fg_dof_focus:50,reflex:0,atw:1,lfc:0,shortcuts:1,drs:0,refresh_hz:0,res_pct:50,output_res:0,weather_fix:0,auto_fps:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,motion_blur:1,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1};
+  renderAllCfg();await saveCfg('Config reset to defaults');
+};
 document.getElementById('btnResetSliders').onclick=async()=>{await fetch('/api/preset',{method:'POST',body:'preset=0'});await loadStatus(true);toast('Sliders reset');};
-document.getElementById('btnResetCam').onclick=async()=>{state.camera={fov_scale:1,aspect_mode:0};state.sky_fix=0;state.lod_lock=0;state.quality_lock=0;await fetch('/api/camera',{method:'POST',body:'fov_scale=1.00&aspect_mode=0'});await fetch('/api/antidowngrade',{method:'POST',body:'sky_fix=0&lod_lock=0&quality_lock=0'});renderCam();toast('Camera &amp; Anti-Downgrade reset');};
-async function loadStatus(full=true){try{const r=await fetch('/api/status');
-const j=await r.json();
-document.getElementById('ver').textContent='v'+j.version;
-const fgAct=j.config&&j.config.fg===1&&j.fg_flips>0;
-const fgMult=(j.config&&j.config.fg_mode===2)?3:2;document.getElementById('fps').textContent=j.live_fps>0?(fgAct?(Math.round(j.live_fps)+' \u2192 '+Math.round(j.live_fps*fgMult)+' FPS'):(j.live_fps.toFixed(1)+' FPS')):'-- FPS';
-const te=document.getElementById('tmp');if(j.cpu_temp_c>0){te.style.display='inline-flex';te.innerHTML=j.cpu_temp_c+'&deg;C';}else{te.style.display='none';}
-document.getElementById('dot').className='dot'+(j.game_attached?' ok':'');
-document.getElementById('st').textContent=j.game_attached?'GTA VI (PID '+j.pid+')':'Waiting for GTA VI';
-document.getElementById('warnBar').classList.toggle('show',!!j.fg_conflict);
-const mdl=j.is_pro?'PS5 Pro':'PS5 Fat / Slim';
-const fw=j.fw_str&&j.fw_str!=='0.00'?'FW '+j.fw_str:'FW --';
-const hz=j.game_attached?(j.hz120?'120 Hz':'60 Hz'):'Display --';
-const vrrTag=j.vrr_on===1?(' &middot; <b>VRR ON</b>'+(j.vrr_min_hz&&j.vrr_max_hz?' ('+j.vrr_min_hz+'-'+j.vrr_max_hz+'Hz)':'')):(j.vrr_on===0?' &middot; VRR OFF':'');
-const th=j.cpu_temp_c>0?('CPU '+j.cpu_temp_c+'&deg;C'+(j.soc_temp_c>0?' / SoC '+j.soc_temp_c+'&deg;C':'')):'';
-document.getElementById('sysBar').innerHTML='<span><b>'+mdl+'</b> &middot; '+fw+(j.title_id?' &middot; <b>'+j.title_id+'</b>':'')+' &middot; '+hz+vrrTag+'</span>'+(th?'<span><b>'+th+'</b></span>':'');
-const ftMs=j.fg_avg_dt_us>0?(j.fg_avg_dt_us/1000):(j.live_fps>0?(1000/j.live_fps):0);if(ftMs>0){ftHist.push(ftMs);if(ftHist.length>60)ftHist.shift();drawFt();}
-const fgLbl=j.config&&j.config.fg?(j.config.fg_mode===2?'ON (Smooth 3x)':(j.config.fg_mode===1?'ON (Smooth 2x)':'ON (Low-Latency)')):'OFF';
-document.getElementById('infoTxt').innerHTML='<span>FrameTime: <b>'+(ftMs>0?ftMs.toFixed(1)+' ms':'--')+'</b> &middot; FG: <b>'+fgLbl+'</b> &middot; Flips: <b>'+(j.fg_flips||0)+'</b> &middot; Skips: <b>'+(j.fg_skips||0)+'</b>'+(j.lfc_rate>=0?' &middot; VRR LFC: <b>flip rate '+j.lfc_rate+'</b> ('+(j.lfc_changes||0)+' changes)':'')+(th?' &middot; <b>'+th+'</b>':'')+'</span>'+(j.drs_pct>0?'<span>DRS: <b>'+j.drs_pct+'%</b></span>':'');const noFg=j.game_attached&&!j.fg_reg_state?1:0;const vrrOn=typeof j.vrr_on==='number'?j.vrr_on:-1;if(noFg!==state.no_fg||vrrOn!==state.vrr_on){state.no_fg=noFg;state.vrr_on=vrrOn;if(!full)renderPerf();}if(full){state.preset=j.preset;state.sliders=j.sliders;state.config=j.config;state.is_pro=j.is_pro?1:0;state.camera=j.camera||state.camera;state.lod_lock=j.lod_lock||0;state.sky_fix=j.sky_fix||0;state.quality_lock=j.quality_lock||0;state.vrr_on=vrrOn;renderPerf();renderVis();renderSliders();renderCam();}}catch(e){}}document.addEventListener('keydown',e=>{if(e.key==='PageUp')setTab(state.tab-1);else if(e.key==='PageDown')setTab(state.tab+1);});
+document.getElementById('btnResetCam').onclick=async()=>{state.camera={fov_scale:1,aspect_mode:0};state.sky_fix=0;state.lod_lock=0;state.quality_lock=0;await fetch('/api/camera',{method:'POST',body:'fov_scale=1.00&aspect_mode=0'});await fetch('/api/antidowngrade',{method:'POST',body:'sky_fix=0&lod_lock=0&quality_lock=0'});renderCam();toast('Camera & Anti-Downgrade reset');};
+
+function cfgText(){return Object.entries(state.config).map(([k,v])=>k+'='+v).join('\n');}
+function copyText(txt,msg){if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(()=>toast(msg),()=>fallbackCopy(txt,msg));}else fallbackCopy(txt,msg);}
+function fallbackCopy(txt,msg){const ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');toast(msg);}catch(e){toast('Copy failed — use Download Report');}document.body.removeChild(ta);}
+async function buildReport(){
+  const [dg,lg]=await Promise.all([fetch('/api/diagnostics?dry_run=1').then(r=>r.text()).catch(()=>'{}'),fetch('/api/log').then(r=>r.text()).catch(()=>'')]);
+  return 'ViceTuner '+document.getElementById('ver').textContent+' Bug Report\nSystem: '+document.getElementById('sysBar').textContent+'\n\n--- config.txt ---\n'+cfgText()+'\n\n--- diagnostics ---\n'+dg+'\n\n--- vicetuner.log (tail) ---\n'+lg;
+}
+document.getElementById('btnCopyRep').onclick=async()=>{const rep=await buildReport();copyText(rep,'Report copied for Discord');};
+document.getElementById('btnDlRep').onclick=async()=>{const rep=await buildReport();const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([rep],{type:'text/plain'}));a.download='vicetuner-report.txt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1500);toast('Downloaded vicetuner-report.txt');};
+document.getElementById('btnGhIssue').onclick=async()=>{const rep=await buildReport();const body=rep.length>5500?rep.slice(0,5500)+'\n...(truncated — attach downloaded vicetuner-report.txt for full log)':rep;window.open('https://github.com/HSgod/ViceTuner/issues/new?title='+encodeURIComponent('[Bug '+document.getElementById('ver').textContent+'] ')+'&body='+encodeURIComponent('Describe what happened:\n\n```text\n'+body+'\n```'),'_blank');};
+document.getElementById('btnCopyCfg').onclick=()=>copyText(cfgText(),'Config copied to clipboard');
+document.getElementById('btnImpCfg').onclick=async()=>{
+  const raw=prompt('Paste config.txt lines (key=value):');if(!raw)return;
+  let n=0;raw.split(/\r?\n/).forEach(l=>{const m=l.trim().match(/^([a-z0-9_]+)\s*=\s*([^\s#]+)/i);if(!m)return;const k=m[1],v=m[2];if(k in state.config){state.config[k]=(v==='auto'?0:+v);n++;}});
+  if(n>0){renderAllCfg();await saveCfg('Imported '+n+' setting(s)');}else toast('No valid config keys found');
+};
+
+async function loadStatus(full=true){
+  try{
+    const j=await fetch('/api/status').then(r=>r.json());
+    document.getElementById('ver').textContent='v'+j.version;
+    const fgAct=j.config&&j.config.fg===1&&j.fg_flips>0;
+    const fgMult=(j.config&&j.config.fg_mode===2)?3:2;
+    document.getElementById('fps').textContent=j.live_fps>0?(fgAct?(Math.round(j.live_fps)+' \u2192 '+Math.round(j.live_fps*fgMult)+' FPS'):(j.live_fps.toFixed(1)+' FPS')):'-- FPS';
+    const te=document.getElementById('tmp');
+    if(j.cpu_temp_c>0){te.style.display='inline-flex';te.innerHTML=j.cpu_temp_c+'&deg;C';}else te.style.display='none';
+    document.getElementById('dot').className='dot'+(j.game_attached?' ok':'');
+    document.getElementById('st').textContent=j.game_attached?'GTA VI (PID '+j.pid+')':'Waiting for GTA VI';
+    document.getElementById('warnBar').classList.toggle('show',!!j.fg_conflict);
+    const cb=document.getElementById('compatBar');
+    if(j.compat_warn){cb.innerHTML='<b>Config notice:</b> '+j.compat_warn;cb.classList.add('show');}else cb.classList.remove('show');
+    const mdl=j.is_pro?'PS5 Pro':'PS5 Fat / Slim';
+    const fw=j.fw_str&&j.fw_str!=='0.00'?'FW '+j.fw_str:'FW --';
+    const hz=j.game_attached?(j.hz120?'120 Hz':'60 Hz'):'Display --';
+    const vrrTag=j.vrr_on===1?(' &middot; <b>VRR ON</b>'+(j.vrr_min_hz&&j.vrr_max_hz?' ('+j.vrr_min_hz+'-'+j.vrr_max_hz+'Hz)':'')):(j.vrr_on===0?' &middot; VRR OFF':'');
+    const th=j.cpu_temp_c>0?('CPU '+j.cpu_temp_c+'&deg;C'+(j.soc_temp_c>0?' / SoC '+j.soc_temp_c+'&deg;C':'')):'';
+    document.getElementById('sysBar').innerHTML='<span><b>'+mdl+'</b> &middot; '+fw+(j.title_id?' &middot; <b>'+j.title_id+'</b>':'')+' &middot; '+hz+vrrTag+'</span>'+(th?'<span><b>'+th+'</b></span>':'');
+    const ftMs=j.fg_avg_dt_us>0?(j.fg_avg_dt_us/1000):(j.live_fps>0?(1000/j.live_fps):0);
+    if(ftMs>0){ftHist.push(ftMs);if(ftHist.length>60)ftHist.shift();drawFt();}
+    const fgLbl=j.config&&j.config.fg?(j.config.fg_mode===2?'ON (Smooth 3x)':(j.config.fg_mode===1?'ON (Smooth 2x)':'ON (Low-Latency)')):'OFF';
+    document.getElementById('infoTxt').innerHTML='<span>FrameTime: <b>'+(ftMs>0?ftMs.toFixed(1)+' ms':'--')+'</b> &middot; FG: <b>'+fgLbl+'</b> &middot; Flips: <b>'+(j.fg_flips||0)+'</b> &middot; Skips: <b>'+(j.fg_skips||0)+'</b>'+(j.lfc_rate>=0?' &middot; LFC: <b>rate '+j.lfc_rate+'</b> ('+(j.lfc_changes||0)+')':'')+'</span>'+(j.drs_pct>0?'<span>Scale: <b>'+j.drs_pct+'%</b></span>':'');
+    const noFg=j.game_attached&&!j.fg_reg_state?1:0;
+    const vrrOn=typeof j.vrr_on==='number'?j.vrr_on:-1;
+    if(noFg!==state.no_fg||vrrOn!==state.vrr_on){state.no_fg=noFg;state.vrr_on=vrrOn;if(!full)renderAllCfg();}
+    if(full){
+      state.preset=j.preset;state.sliders=j.sliders;state.config=j.config;state.is_pro=j.is_pro?1:0;
+      state.camera=j.camera||state.camera;state.lod_lock=j.lod_lock||0;state.sky_fix=j.sky_fix||0;state.quality_lock=j.quality_lock||0;state.vrr_on=vrrOn;
+      renderAllCfg();renderVis();renderSliders();renderCam();
+    }
+  }catch(e){}
+}
+document.addEventListener('keydown',e=>{
+  if(e.key==='PageUp'||e.keyCode===33){e.preventDefault();setTab(state.tab-1);}
+  else if(e.key==='PageDown'||e.keyCode===34){e.preventDefault();setTab(state.tab+1);}
+});
+let gpPrevL=false,gpPrevR=false;
+setInterval(()=>{
+  if(!navigator.getGamepads)return;
+  const pads=navigator.getGamepads();
+  for(let i=0;i<pads.length;i++){
+    const p=pads[i];if(!p||!p.buttons||p.buttons.length<6)continue;
+    const l=!!p.buttons[4].pressed,r=!!p.buttons[5].pressed;
+    if(l&&!gpPrevL)setTab(state.tab-1);
+    if(r&&!gpPrevR)setTab(state.tab+1);
+    gpPrevL=l;gpPrevR=r;break;
+  }
+},80);
 loadStatus(true);
 setInterval(()=>loadStatus(false),1000);
-</script></body></html>
+</script>
+</body>
+</html>

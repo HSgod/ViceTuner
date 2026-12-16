@@ -4,6 +4,17 @@
 
 #include <stdint.h>
 
+enum heap_op_state {
+    HEAP_OP_IDLE = 0,
+    HEAP_OP_PREPARED,
+    HEAP_OP_APPLYING,
+    HEAP_OP_COMMITTED,
+    HEAP_OP_ROLLBACK,
+    HEAP_OP_FAILED_RECOVERY
+};
+
+enum heap_op_state heap_last_op_state(void);
+void heap_reset_op_state(void);
 int verify_main_pool(uint32_t pid, uint64_t base, const char *tag);
 int write_main_pool(uint32_t pid, uint64_t base, uint64_t pool_new, const char *tag);
 int apply_highres_heap(uint32_t pid, uint64_t base, uint32_t heap_pages, uint32_t fg_enabled);

@@ -28,6 +28,29 @@ struct vt_bridge_io {
     vt_hook_pad_fn  hook_pad_fn;
 };
 
+enum vt_hook_rc {
+    VT_HOOK_OK            =  0,
+    VT_HOOK_ALREADY       =  1,
+    VT_HOOK_MISMATCH      = -1,
+    VT_HOOK_CAVE_BUSY     = -2,
+    VT_HOOK_WRITE_FAIL    = -3,
+    VT_HOOK_ROLLBACK_FAIL = -4
+};
+
+enum vt_hook_rc vt_install_cave_hook(vt_mem_read_fn read_mem, vt_mem_write_fn write_mem,
+                                     uint32_t pid,
+                                     uint64_t cave_addr, const uint8_t *cave_bytes, uint32_t cave_len,
+                                     uint64_t site_addr, const uint8_t *orig_bytes,
+                                     const uint8_t *patch_bytes, uint32_t site_len);
+
+enum vt_hook_rc vt_restore_hook_site(vt_mem_read_fn read_mem, vt_mem_write_fn write_mem,
+                                     uint32_t pid, uint64_t site_addr,
+                                     const uint8_t *orig_bytes, const uint8_t *patch_bytes,
+                                     uint32_t site_len);
+
+/* Runtime Diagnostics Mode: formats JSON report (hook states, compat flags, dry-run check). */
+int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run);
+
 int  vt_bridge_init(const struct vt_bridge_io *io, struct vt_config *out_cfg,
                     char *out_url, size_t url_cap);
 void vt_bridge_set_sysinfo(int is_pro, uint32_t fw_ver);
