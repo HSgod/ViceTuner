@@ -98,7 +98,7 @@ All options below default to **`0`** and require loading the payload **before** 
 | **`low_volumetric`** | `0` / `1` | `0` | Lowers volumetric clouds and fog quality (raymarch + lighting) for extra GPU FPS. |
 | **`lod_scale`** | `0`, or `50`–`100` | `0` | Draw distance % (`0` = stock `100%`). Cuts **CPU and GPU** load in dense city scenes. |
 | **`low_bvh`** | `0` / `1` | `0` | Lowers RT BVH geometry tree quality to cut **CPU and GPU** RT overhead. |
-| **`base_highres`** | `0` / `1` | `0` | *(Base PS5, incompatible with `fg=1`)* Expands base PS5 video memory at startup for higher `res_pct` without FrameGen (e.g. `output_res=1440` + `res_pct=75-80`; `75` is sweet spot, `80` dips below 30 FPS, `90-100` crashes). Automatically skipped when `fg=1` is active to prevent `CE-108255-1`. |
+| **`base_highres`** | `0` / `1` | `0` | *(Base PS5, incompatible with `fg=1`)* Expands base PS5 video memory at startup for higher `res_pct` without FrameGen (e.g. `output_res=1440` + `res_pct=75-80`; `75` is the sweet spot, `80` dips below 30 FPS, `90-100` crashes). Automatically skipped when `fg=1` is active to prevent `CE-108255-1`. |
 
 ---
 
