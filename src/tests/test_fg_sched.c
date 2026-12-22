@@ -53,6 +53,19 @@ static uint32_t pack_shader_pp_word(uint32_t bidi_mode, uint32_t pp_flags) {
 }
 
 int main(void) {
+    /* Re-registration changes layout, scene content never does. */
+    uint8_t attr[80] = {0};
+    assert(fg_swap_flags(NULL) == FG_BUFFER_UNSUPPORTED);
+    assert(fg_swap_flags(attr) == FG_BUFFER_UNSUPPORTED);
+    attr[0x23] = 0x22;
+    attr[0x27] = 0x80;
+    assert(fg_swap_flags(attr) == FG_BUFFER_SDR);
+    attr[0x27] = 0x81;
+    assert(fg_swap_flags(attr) == 0u);
+    attr[0x27] = 0xc0;
+    assert(fg_swap_flags(attr) == FG_BUFFER_UNSUPPORTED);
+    attr[0x27] = 0x80;
+    assert(fg_swap_flags(attr) == FG_BUFFER_SDR);
     struct fg_pace_ctl ctl;
     uint64_t t = 1000000ull;
     unsigned i;
@@ -223,6 +236,18 @@ int main(void) {
      *   pp_flags[24]  = reflex (CPU-only, must NOT bleed into dt[51]) */
     {
         uint32_t pp = 0x01a5035au; /* reflex=1, dof=0xa5, depth_fx=3, sharp=0x5a */
+        for (uint32_t phase = 0; phase <= 12; ++phase) {
+            uint32_t legacy = pack_shader_pp_word(phase, pp);
+            for (uint32_t flags = 0; flags < 4; ++flags) {
+                for (uint32_t sdr = 0; sdr < 2; ++sdr) {
+                    uint32_t actual = fg_shader_flags(phase, pp | (flags << 25), sdr);
+                    uint32_t expected = legacy;
+                    if ((phase == 1 || phase == 9) && (flags & 1))
+                        expected |= ((flags | (sdr ? 0u : 4u)) << 19);
+                    assert(actual == expected);
+                }
+            }
+        }
         uint32_t w0 = pack_shader_pp_word(0u, pp);
         uint32_t w3 = pack_shader_pp_word(3u, pp);
         uint32_t w4 = pack_shader_pp_word(4u, pp);

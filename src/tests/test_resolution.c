@@ -138,16 +138,21 @@ int main(void) {
         assert(vt_config_set_kv(&cfg, "fg", "1") == 0 && cfg.fg == 1u);
         assert(vt_config_set_kv(&cfg, "lfc", "7") == 0 && cfg.lfc == 1u);
         assert(vt_config_set_kv(&cfg, "daemon", "1") == 0);
-        assert(vt_config_set_kv(&cfg, "fg_mode", "1") == 0);
+        assert(cfg.fg_mode == 1 && !cfg.fg_enhanced_hud);
+        assert(vt_config_set_kv(&cfg, "fg_mode", "4") == 0 && cfg.fg_mode == 1);
+        assert(vt_config_set_kv(&cfg, "fg_mode", "3") == 0);
+        assert(vt_config_set_kv(&cfg, "fg_enhanced_hud", "1") == 0);
         assert(vt_config_set_kv(&cfg, "unknown_key", "1") == -1);
         assert(vt_config_save(&cfg, tmp_cfg) == 0);
         vt_config_defaults(&cfg2);
         assert(vt_config_load(&cfg2, tmp_cfg) == 0);
+        assert(cfg2.fg_mode == 3 && cfg2.fg_enhanced_hud == 1);
         assert(cfg2.fps == cfg.fps && cfg2.refresh_hz == cfg.refresh_hz &&
                cfg2.drs == cfg.drs && cfg2.fg == cfg.fg && cfg2.lfc == cfg.lfc);
         remove(tmp_cfg);
         int jlen = vt_config_to_json(&cfg, json, sizeof(json));
         assert(jlen > 20 && jlen < (int)sizeof(json));
+        assert(strstr(json, "\"fg_mode\":3,\"fg_enhanced_hud\":1") != NULL);
         assert(strstr(json, "\"drs\":40") != NULL);
 
         struct vt_sliders sl;
@@ -176,15 +181,19 @@ int main(void) {
         vt_camera_build_shm(&cshm, &cam);
         assert(cshm.fov_scale <= 1.41f && cshm.aspect_scale > 1.30f && cshm.aspect_scale < 1.35f);
 
-        /* Verify all 41 reversible Anti-Downgrade patch sites */
-        const struct vt_patch_site *groups[3] = {
-            VT_SKY_FIX_SITES, VT_LOD_LOCK_SITES, VT_QUALITY_LOCK_SITES
+        /* Verify all 82 reversible Anti-Downgrade patch sites (01.002 + 01.003.001) */
+        const struct vt_patch_site *groups[6] = {
+            VT_SKY_FIX_SITES, VT_SKY_FIX_SITES_003,
+            VT_LOD_LOCK_SITES, VT_LOD_LOCK_SITES_003,
+            VT_QUALITY_LOCK_SITES, VT_QUALITY_LOCK_SITES_003
         };
-        const size_t counts[3] = {
-            VT_SKY_FIX_COUNT, VT_LOD_LOCK_COUNT, VT_QUALITY_LOCK_COUNT
+        const size_t counts[6] = {
+            VT_SKY_FIX_COUNT, VT_SKY_FIX_COUNT,
+            VT_LOD_LOCK_COUNT, VT_LOD_LOCK_COUNT,
+            VT_QUALITY_LOCK_COUNT, VT_QUALITY_LOCK_COUNT
         };
         int g;
-        for (g = 0; g < 3; g++) {
+        for (g = 0; g < 6; g++) {
             size_t idx;
             for (idx = 0; idx < counts[g]; idx++) {
                 const struct vt_patch_site *s = &groups[g][idx];

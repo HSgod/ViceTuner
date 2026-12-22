@@ -3,16 +3,14 @@
  * jailbroken PS5 / PS5 Pro.
  *
  * What this payload does:
- *   - loads settings from /data/gtavi-unlockfps/fps.txt (defaults: fps=60,
- *     res_pct=50 [1920x1080 internal on 4K], refresh_hz=auto, close_fix=1),
+ *   - loads settings from /data/vicetuner/config.txt (defaults: fps=60,
+ *     res_pct=50 [1920x1080 internal on 4K], refresh_hz=auto),
  *   - watches eboot.bin processes strictly for supported GTAVI Title IDs
  *     without touching memory of any other app or system process,
  *   - resolves eboot.bin's ASLR base address and verifies 64 bytes of context
  *     around every patch site before writing anything,
- *   - unlocks the 30 FPS cap (0x3f73e51, 0x40d2be1), lowers fwTimer's floor
- *     to 1/3000s (1.0x speed), and scales TAA2U (PS5) & PSSR (PS5 Pro) with
- *     multiple-of-4 resolution rounding,
- *   - fixes the CE-108255-1 close-game error (SPACECHECK00.dat bypass),
+ *   - unlocks the 30 FPS cap, lowers fwTimer's floor to 1/3000s (1.0x speed),
+ *     and scales TAA2U (PS5) & PSSR (PS5 Pro) with multiple-of-4 rounding,
  *   - negotiates HDMI 120 Hz automatically via a fast direct-GOT
  *     sceVideoOutOpen hook with safe 60 Hz fallback (refresh_hz=auto/120),
  *   - supports optional boot-time tweaks via SIGSTOP/SIGCONT freeze
@@ -39,6 +37,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "fg_runtime.h"
+#include "build_profile.h"
 #include "patch_data.h"
 #include "proc_io.h"
 #include "ps5_sys.h"
@@ -57,7 +56,7 @@ extern int vt_bridge_pause120_active(void);
 static inline int vt_bridge_pause120_active(void) { return 0; }
 #endif
 
-#define TOOL_VERSION "2.4.0"
+#define TOOL_VERSION "2.4.1"
 
 /* Process name shown by payload managers (PLDMGR lists names ending in .elf;
  * kernel keeps at most 19 chars). */
@@ -108,7 +107,6 @@ static struct vt_config g_cfg = {
     .lod_scale = DEFAULT_LOD_SCALE,
     .low_bvh = DEFAULT_LOW_BVH,
     .motion_blur = DEFAULT_MOTION_BLUR,
-    .close_fix = DEFAULT_CLOSE_FIX,
     .weather_fix = DEFAULT_WEATHER_FIX,
     .fg = DEFAULT_FG_PROBE,
 };
@@ -157,11 +155,36 @@ static int ctx_matches_site(const uint8_t cur[64], const struct patch_site *s) {
                    64u - CTX_OFF - s->len);
 }
 
-static int verify_site(uint32_t pid, uint64_t base, const struct patch_site *s) {
+static int ctx_matches_site_fuzzy(const uint8_t cur[64], const struct patch_site *s) {
+    unsigned i, matched = 0, total = 0;
+    if (!s || !s->ctx || s->len == 0u || CTX_OFF + s->len > 64u)
+        return 0;
+    for (i = 0; i < 64u; i++) {
+        if (i >= CTX_OFF && i < CTX_OFF + s->len)
+            continue;
+        total++;
+        if (cur[i] == s->ctx[i])
+            matched++;
+    }
+    if (total == 0u || matched * 100u < total * 55u)
+        return 0;
+    if (memcmp(cur + CTX_OFF, s->patch, s->len) == 0)
+        return 1;
+    if (s->len == 1u)
+        return cur[CTX_OFF] == s->ctx[CTX_OFF];
+    /* Non-RIP sites match full stock bytes; RIP-bearing sites match opcode prefix (>=2 B). */
+    return cur[CTX_OFF] == s->ctx[CTX_OFF] && cur[CTX_OFF + 1u] == s->ctx[CTX_OFF + 1u];
+}
+
+static int verify_site_mode(uint32_t pid, uint64_t base, const struct patch_site *s, int exact_ctx) {
     uint8_t ctx[64];
     if (proc_read(pid, base + s->rva - CTX_OFF, ctx, 64))
         return -1;
-    return ctx_matches_site(ctx, s) ? 1 : 0;
+    return (exact_ctx ? ctx_matches_site(ctx, s) : ctx_matches_site_fuzzy(ctx, s)) ? 1 : 0;
+}
+
+static int verify_site(uint32_t pid, uint64_t base, const struct patch_site *s) {
+    return verify_site_mode(pid, base, s, vt_profile_get()->exact_ctx);
 }
 
 /* Pure helper: scan buf[0..buf_len-1] for a 64-byte masked patch_site signature.
@@ -186,12 +209,13 @@ static int aob_relocate_site(uint32_t pid, uint64_t base, struct patch_site *s) 
     uint32_t min_rva, max_rva, pos;
     uint32_t found_rva = 0;
     unsigned matches = 0;
+    uint32_t text_max = vt_profile_get()->text_max_rva;
     if (!s || !s->ctx || s->rva < VT_TEXT_MIN_RVA)
         return 0;
     min_rva = (s->rva > VT_AOB_WINDOW_BYTES + VT_TEXT_MIN_RVA)
                   ? (s->rva - VT_AOB_WINDOW_BYTES) : VT_TEXT_MIN_RVA;
-    max_rva = (s->rva + VT_AOB_WINDOW_BYTES < VT_TEXT_MAX_RVA)
-                  ? (s->rva + VT_AOB_WINDOW_BYTES) : VT_TEXT_MAX_RVA;
+    max_rva = (s->rva + VT_AOB_WINDOW_BYTES < text_max)
+                  ? (s->rva + VT_AOB_WINDOW_BYTES) : text_max;
     for (pos = min_rva; pos + 64u <= max_rva; pos += 16384u) {
         uint32_t want = max_rva - pos;
         size_t off_start = 0;
@@ -234,22 +258,40 @@ static int verify_gtavi_process(uint32_t pid, struct patch_site sites[2],
     unsigned tries;
     for (tries = 1; tries <= RESOLVE_TRIES; tries++) {
         if (!eboot_base(pid, &base)) {
-            int r0 = verify_site(pid, base, &sites[0]);
-            if (r0 == 0 && aob_relocate_site(pid, base, &sites[0]))
-                r0 = 1;
-            if (r0 == 0)
-                return 0;
-            if (r0 == 1) {
-                int r1 = verify_site(pid, base, &sites[1]);
-                if (r1 == 0 && aob_relocate_site(pid, base, &sites[1]))
+            size_t pi, nprof = vt_profile_count();
+            int saw_unreadable = 0;
+            for (pi = 0; pi < nprof; pi++) {
+                const struct vt_build_profile *prof = vt_profile_by_index(pi);
+                struct patch_site s0 = sites[0], s1 = sites[1];
+                int r0, r1;
+                s0.rva = prof->site1_rva;
+                s1.rva = prof->site2_rva;
+                r0 = verify_site_mode(pid, base, &s0, prof->exact_ctx);
+                if (r0 == 0 && prof->exact_ctx && aob_relocate_site(pid, base, &s0))
+                    r0 = 1;
+                if (r0 < 0) {
+                    saw_unreadable = 1;
+                    continue;
+                }
+                if (r0 != 1)
+                    continue;
+                r1 = verify_site_mode(pid, base, &s1, prof->exact_ctx);
+                if (r1 == 0 && prof->exact_ctx && aob_relocate_site(pid, base, &s1))
                     r1 = 1;
-                if (r1 == 0)
-                    return 0;
+                if (r1 < 0) {
+                    saw_unreadable = 1;
+                    continue;
+                }
                 if (r1 == 1) {
+                    vt_profile_set(prof);
+                    sites[0].rva = s0.rva;
+                    sites[1].rva = s1.rva;
                     *out_base = base;
                     return 1;
                 }
             }
+            if (!saw_unreadable)
+                return 0;
         }
         usleep(RESOLVE_USEC);
     }
@@ -288,6 +330,7 @@ static int apply_site(uint32_t pid, uint64_t base, const struct patch_site *s,
 /* Update live RAM globals so both the FPS unlock and normal 1.0x game speed
  * (fwTimer min delta-time floor) take effect immediately, even mid-session. */
 static void update_live_globals(uint32_t pid, uint64_t base) {
+    const struct vt_build_profile *prof = vt_profile_get();
     uint32_t cur_us = 0;
     uint32_t want_us = 1000000u / g_cfg.fps;
     uint8_t auto_lock = 0xffu;
@@ -297,14 +340,14 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
     /* Set fwTimer min/target frame floor to 1/3000s (0x39aec33e, native RAGE value) */
     {
         uint8_t orig_min[4];
-        int have_orig = (proc_read(pid, base + G_MIN_FRAME_SEC_RVA, orig_min, 4) == 0);
+        int have_orig = (proc_read(pid, base + prof->g_min_frame_sec_rva, orig_min, 4) == 0);
         put32le(floor_buf, 0x39aec33eu);
-        if (!proc_write(pid, base + G_MIN_FRAME_SEC_RVA, floor_buf, 4)) {
-            if (!proc_write(pid, base + G_TARGET_FRAME_SEC_RVA, floor_buf, 4)) {
+        if (!proc_write(pid, base + prof->g_min_frame_sec_rva, floor_buf, 4)) {
+            if (!proc_write(pid, base + prof->g_target_frame_sec_rva, floor_buf, 4)) {
                 logmsg("OK", "updated fwTimer min/target frame floor to 1/3000s (1.0x speed)");
             } else {
                 if (have_orig)
-                    proc_write(pid, base + G_MIN_FRAME_SEC_RVA, orig_min, 4);
+                    proc_write(pid, base + prof->g_min_frame_sec_rva, orig_min, 4);
                 logmsg("WARN", "could not update fwTimer target floor; rolled back min floor");
             }
         } else {
@@ -314,14 +357,14 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
 
     if (!g_cfg.motion_blur) {
         uint8_t zero = 0;
-        if (!proc_write(pid, base + G_MOTION_BLUR_RVA, &zero, 1))
+        if (!proc_write(pid, base + prof->g_motion_blur_rva, &zero, 1))
             logmsg("OK", "disabled live MotionBlur global");
     }
 
     if (vt_bridge_pause120_active())
         return;
 
-    if (proc_read(pid, base + G_TARGET_FRAMETIME_US_RVA, buf, 4))
+    if (proc_read(pid, base + prof->g_target_frametime_us_rva, buf, 4))
         return;
     cur_us = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
              ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
@@ -332,11 +375,11 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
         uint8_t orig_us[4];
         memcpy(orig_us, buf, 4);
         put32le(buf, want_us);
-        if (!proc_write(pid, base + G_TARGET_FRAMETIME_US_RVA, buf, 4)) {
-            if (!proc_write(pid, base + G_REQUESTED_FRAMELOCK_RVA, &auto_lock, 1)) {
+        if (!proc_write(pid, base + prof->g_target_frametime_us_rva, buf, 4)) {
+            if (!proc_write(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1)) {
                 logmsg("OK", "updated live g_TargetFrameTimeUs: %u -> %u us", cur_us, want_us);
             } else {
-                proc_write(pid, base + G_TARGET_FRAMETIME_US_RVA, orig_us, 4);
+                proc_write(pid, base + prof->g_target_frametime_us_rva, orig_us, 4);
                 logmsg("WARN", "could not trigger framelock recalc; rolled back g_TargetFrameTimeUs");
             }
         } else {
@@ -346,8 +389,9 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
 }
 
 static void trigger_fliprate_recalc(uint32_t pid, uint64_t base) {
+    const struct vt_build_profile *prof = vt_profile_get();
     uint8_t auto_lock = 0xffu;
-    if (!proc_write(pid, base + G_REQUESTED_FRAMELOCK_RVA, &auto_lock, 1))
+    if (!proc_write(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1))
         logmsg("OK", "triggered SetFlipRate recalculation for 120 Hz");
 }
 
@@ -385,10 +429,9 @@ int apply_base_highres_heap(uint32_t pid, uint64_t base, uint32_t base_highres,
                             uint32_t res_pct, uint32_t fg_enabled) {
     (void)pid; (void)base; (void)base_highres; (void)res_pct; (void)fg_enabled; return 0;
 }
-int apply_weather_cycle_fix(uint32_t pid, uint64_t base, int *already) {
-    (void)pid; (void)base; (void)already; return 0;
+int apply_weather_classic_fix(uint32_t pid, uint64_t base, int enable, int *already) {
+    (void)pid; (void)base; (void)enable; (void)already; return 0;
 }
-void weather_chapter_tick(uint32_t pid, uint64_t base, uint32_t mode) { (void)pid; (void)base; (void)mode; }
 #endif
 
 static int is_skipped_pid(const uint32_t *skipped, unsigned n, uint32_t pid) {
@@ -427,8 +470,6 @@ struct patch_bundle {
     struct patch_site hz[9];
     struct patch_site out[3];
     struct patch_site pro_rt_half[4];
-    struct patch_site close_fix;
-    struct patch_site weather_fix;
     struct patch_site pro_taa2u;
     struct patch_site low_shadows;
     struct patch_site low_shadows2;
@@ -646,16 +687,17 @@ static void compute_resolution(void) {
 }
 
 static void patch_taa2u_disp32(struct patch_site *s) {
-    uint32_t disp = (uint32_t)(VT_DRS_SCALE_RVA - (s->rva + 9u));
+    uint32_t disp = (uint32_t)(vt_profile_get()->vt_drs_scale_rva - (s->rva + 9u));
     put32le(s->patch + 5, disp);
 }
 
 static void patch_pssr_disp32(struct patch_site *s) {
-    uint32_t disp = (uint32_t)(VT_DRS_SCALE_RVA - (s->rva + 8u));
+    uint32_t disp = (uint32_t)(vt_profile_get()->vt_drs_scale_rva - (s->rva + 8u));
     put32le(s->patch + 4, disp);
 }
 
 static void build_patches(struct patch_bundle *b) {
+    const struct vt_build_profile *prof = vt_profile_get();
     memset(b, 0, sizeof(*b));
     compute_resolution();
 
@@ -663,7 +705,7 @@ static void build_patches(struct patch_bundle *b) {
      *   Site 1 (6B): mov eax, <fps>; nop          -> b8 <imm32> 90
      *   Site 2 (7B): mov eax, <fps>; xchg ax, ax  -> b8 <imm32> 66 90 */
     b->fps[0].name = "fps_writer1";
-    b->fps[0].rva = SITE1_RVA;
+    b->fps[0].rva = prof->site1_rva;
     b->fps[0].len = SITE1_LEN;
     b->fps[0].ctx = SITE1_CTX;
     b->fps[0].patch[0] = 0xb8;
@@ -671,7 +713,7 @@ static void build_patches(struct patch_bundle *b) {
     b->fps[0].patch[5] = 0x90;
 
     b->fps[1].name = "fps_writer2";
-    b->fps[1].rva = SITE2_RVA;
+    b->fps[1].rva = prof->site2_rva;
     b->fps[1].len = SITE2_LEN;
     b->fps[1].ctx = SITE2_CTX;
     b->fps[1].patch[0] = 0xb8;
@@ -679,11 +721,9 @@ static void build_patches(struct patch_bundle *b) {
     b->fps[1].patch[5] = 0x66;
     b->fps[1].patch[6] = 0x90;
 
-    /* fwTimer floor patches (prevents game speed-up above 30 FPS):
-     *   0x3f73ecd (6B): mov eax, 3000; nop -> 1/3000s (0x39aec33e)
-     *   0x41ec831 (8B): nop*8 -> prevent overwriting 0xabab4a0 later */
+    /* fwTimer floor patches (prevents game speed-up above 30 FPS): */
     b->timestep.name = "fwtimer_floor";
-    b->timestep.rva = TIMESTEP_RVA;
+    b->timestep.rva = prof->timestep_rva;
     b->timestep.len = TIMESTEP_LEN;
     b->timestep.ctx = TIMESTEP_CTX;
     b->timestep.patch[0] = 0xb8;
@@ -691,23 +731,17 @@ static void build_patches(struct patch_bundle *b) {
     b->timestep.patch[5] = 0x90;
 
     b->timestep2.name = "fwtimer_floor2";
-    b->timestep2.rva = TIMESTEP2_RVA;
+    b->timestep2.rva = prof->timestep2_rva;
     b->timestep2.len = TIMESTEP2_LEN;
     b->timestep2.ctx = TIMESTEP2_CTX;
     memset(b->timestep2.patch, 0x90, TIMESTEP2_LEN);
 
-    /* TAA2U::Update() 18-byte replacement (PS5 Fat/Slim):
-     *   b8 <float32>         mov eax, <res_pct / 100.0f>
-     *   89 87 90 00 00 00    mov dword ptr [rdi + 0x90], eax
-     *   89 87 94 00 00 00    mov dword ptr [rdi + 0x94], eax
-     *   c3                   ret */
+    /* TAA2U::Update() 18-byte replacement (PS5 Fat/Slim): */
     b->taa2u.name = "taa2u_scale";
-    b->taa2u.rva = TAA2U_RVA;
+    b->taa2u.rva = prof->taa2u_rva;
     b->taa2u.len = TAA2U_LEN;
     b->taa2u.ctx = TAA2U_CTX;
     if (g_cfg.res_pct > 0) {
-        /* vbroadcastss xmm0, dword ptr [rip + disp32] (reads live float at VT_DRS_SCALE_RVA);
-         * vmovlps qword ptr [rdi+0x90], xmm0; ret (18 bytes total, zero code cave) */
         static const uint8_t taa_hdr[5]  = { 0xc4,0xe2,0x79,0x18,0x05 };
         static const uint8_t taa_tail[9] = { 0xc5,0xf8,0x13,0x87,0x90,0x00,0x00,0x00,0xc3 };
         memcpy(b->taa2u.patch, taa_hdr, sizeof(taa_hdr));
@@ -715,12 +749,9 @@ static void build_patches(struct patch_bundle *b) {
         memcpy(b->taa2u.patch + 9, taa_tail, sizeof(taa_tail));
     }
 
-    /* PSSR::GetRenderDimensions() 11-byte override at 0x62e6bc5 (PS5 Pro):
-     *   c5 fa 10 05 <disp32>  vmovss xmm0, dword ptr [rip + disp32] (VT_DRS_SCALE_RVA)
-     *   eb 38                 jmp 0x62e6c07 (stock multiply + store + epilogue)
-     *   90                    nop */
+    /* PSSR::GetRenderDimensions() 11-byte override (PS5 Pro): */
     b->pssr.name = "pssr_scale";
-    b->pssr.rva = PSSR_RVA;
+    b->pssr.rva = prof->pssr_rva;
     b->pssr.len = PSSR_LEN;
     b->pssr.ctx = PSSR_CTX;
     if (g_cfg.res_pct > 0) {
@@ -731,18 +762,16 @@ static void build_patches(struct patch_bundle *b) {
         memcpy(b->pssr.patch + 8, pssr_tail, sizeof(pssr_tail));
     }
 
-    /* 120 Hz flip-rate constants (3 sites: 0x3c -> 0x78 [120], 0x3d -> 0x79 [121],
-     * plus mov edx, 4 -> 2 fallback [hz[6..8]] when fg=0 so 120 Hz + 30 FPS calls
-     * SetFlipRate(1) [60 Hz] instead of invalid SetFlipRate(3) which crashes PS5). */
-    b->hz[0].name = "hz1_div"; b->hz[0].rva = HZ1_A_RVA; b->hz[0].len = 1; b->hz[0].ctx = HZ1_A_CTX; b->hz[0].patch[0] = 0x78;
-    b->hz[1].name = "hz1_cmp"; b->hz[1].rva = HZ1_B_RVA; b->hz[1].len = 1; b->hz[1].ctx = HZ1_B_CTX; b->hz[1].patch[0] = 0x79;
-    b->hz[2].name = "hz2_div"; b->hz[2].rva = HZ2_A_RVA; b->hz[2].len = 1; b->hz[2].ctx = HZ2_A_CTX; b->hz[2].patch[0] = 0x78;
-    b->hz[3].name = "hz2_cmp"; b->hz[3].rva = HZ2_B_RVA; b->hz[3].len = 1; b->hz[3].ctx = HZ2_B_CTX; b->hz[3].patch[0] = 0x79;
-    b->hz[4].name = "hz3_div"; b->hz[4].rva = HZ3_A_RVA; b->hz[4].len = 1; b->hz[4].ctx = HZ3_A_CTX; b->hz[4].patch[0] = 0x78;
-    b->hz[5].name = "hz3_cmp"; b->hz[5].rva = HZ3_B_RVA; b->hz[5].len = 1; b->hz[5].ctx = HZ3_B_CTX; b->hz[5].patch[0] = 0x79;
-    b->hz[6].name = "hz1_max"; b->hz[6].rva = HZ1_C_RVA; b->hz[6].len = 1; b->hz[6].ctx = HZ1_C_CTX; b->hz[6].patch[0] = 0x02;
-    b->hz[7].name = "hz2_max"; b->hz[7].rva = HZ2_C_RVA; b->hz[7].len = 1; b->hz[7].ctx = HZ2_C_CTX; b->hz[7].patch[0] = 0x02;
-    b->hz[8].name = "hz3_max"; b->hz[8].rva = HZ3_C_RVA; b->hz[8].len = 1; b->hz[8].ctx = HZ3_C_CTX; b->hz[8].patch[0] = 0x02;
+    /* 120 Hz flip-rate constants */
+    b->hz[0].name = "hz1_div"; b->hz[0].rva = prof->hz1_a_rva; b->hz[0].len = 1; b->hz[0].ctx = HZ1_A_CTX; b->hz[0].patch[0] = 0x78;
+    b->hz[1].name = "hz1_cmp"; b->hz[1].rva = prof->hz1_b_rva; b->hz[1].len = 1; b->hz[1].ctx = HZ1_B_CTX; b->hz[1].patch[0] = 0x79;
+    b->hz[2].name = "hz2_div"; b->hz[2].rva = prof->hz2_a_rva; b->hz[2].len = 1; b->hz[2].ctx = HZ2_A_CTX; b->hz[2].patch[0] = 0x78;
+    b->hz[3].name = "hz2_cmp"; b->hz[3].rva = prof->hz2_b_rva; b->hz[3].len = 1; b->hz[3].ctx = HZ2_B_CTX; b->hz[3].patch[0] = 0x79;
+    b->hz[4].name = "hz3_div"; b->hz[4].rva = prof->hz3_a_rva; b->hz[4].len = 1; b->hz[4].ctx = HZ3_A_CTX; b->hz[4].patch[0] = 0x78;
+    b->hz[5].name = "hz3_cmp"; b->hz[5].rva = prof->hz3_b_rva; b->hz[5].len = 1; b->hz[5].ctx = HZ3_B_CTX; b->hz[5].patch[0] = 0x79;
+    b->hz[6].name = "hz1_max"; b->hz[6].rva = prof->hz1_c_rva; b->hz[6].len = 1; b->hz[6].ctx = HZ1_C_CTX; b->hz[6].patch[0] = 0x02;
+    b->hz[7].name = "hz2_max"; b->hz[7].rva = prof->hz2_c_rva; b->hz[7].len = 1; b->hz[7].ctx = HZ2_C_CTX; b->hz[7].patch[0] = 0x02;
+    b->hz[8].name = "hz3_max"; b->hz[8].rva = prof->hz3_c_rva; b->hz[8].len = 1; b->hz[8].ctx = HZ3_C_CTX; b->hz[8].patch[0] = 0x02;
 
     /* Swapchain output width/height overrides in CSettingsManager::ApplySettings: */
     if (g_cfg.output_res == 1440 || g_cfg.output_res == 1080) {
@@ -750,7 +779,7 @@ static void build_patches(struct patch_bundle *b) {
         uint32_t out_h = g_cfg.output_res;
 
         b->out[0].name = "out_width";
-        b->out[0].rva = OUT_W_RVA;
+        b->out[0].rva = prof->out_w_rva;
         b->out[0].len = OUT_LEN;
         b->out[0].ctx = OUT_W_CTX;
         b->out[0].patch[0] = 0xb8; /* mov eax, out_w; nop */
@@ -758,7 +787,7 @@ static void build_patches(struct patch_bundle *b) {
         b->out[0].patch[5] = 0x90;
 
         b->out[1].name = "out_height1";
-        b->out[1].rva = OUT_H1_RVA;
+        b->out[1].rva = prof->out_h1_rva;
         b->out[1].len = OUT_LEN;
         b->out[1].ctx = OUT_H1_CTX;
         b->out[1].patch[0] = 0xb8; /* mov eax, out_h; nop */
@@ -766,7 +795,7 @@ static void build_patches(struct patch_bundle *b) {
         b->out[1].patch[5] = 0x90;
 
         b->out[2].name = "out_height2";
-        b->out[2].rva = OUT_H2_RVA;
+        b->out[2].rva = prof->out_h2_rva;
         b->out[2].len = OUT_LEN;
         b->out[2].ctx = OUT_H2_CTX;
         b->out[2].patch[0] = 0xb9; /* mov ecx, out_h; nop */
@@ -776,7 +805,7 @@ static void build_patches(struct patch_bundle *b) {
 
     /* PS5 Pro GlobalIlluminationQuality (0xc6c) -> Tier 0 across all 4 readers: */
     b->pro_rt_half[0].name = "pro_rt_half1";
-    b->pro_rt_half[0].rva = PRO_RT_HALF_RVA;
+    b->pro_rt_half[0].rva = prof->pro_rt_half_rva[0];
     b->pro_rt_half[0].len = PRO_RT_HALF_LEN;
     b->pro_rt_half[0].ctx = PRO_RT_HALF_CTX;
     b->pro_rt_half[0].patch[0] = 0x31; /* xor ecx, ecx; nop */
@@ -784,7 +813,7 @@ static void build_patches(struct patch_bundle *b) {
     b->pro_rt_half[0].patch[2] = 0x90;
 
     b->pro_rt_half[1].name = "pro_rt_half2";
-    b->pro_rt_half[1].rva = PRO_RT_HALF2_RVA;
+    b->pro_rt_half[1].rva = prof->pro_rt_half_rva[1];
     b->pro_rt_half[1].len = PRO_RT_HALF2_LEN;
     b->pro_rt_half[1].ctx = PRO_RT_HALF2_CTX;
     b->pro_rt_half[1].patch[0] = 0x45; /* xor r15d, r15d; nop */
@@ -793,7 +822,7 @@ static void build_patches(struct patch_bundle *b) {
     b->pro_rt_half[1].patch[3] = 0x90;
 
     b->pro_rt_half[2].name = "pro_rt_half3";
-    b->pro_rt_half[2].rva = PRO_RT_HALF3_RVA;
+    b->pro_rt_half[2].rva = prof->pro_rt_half_rva[2];
     b->pro_rt_half[2].len = PRO_RT_HALF3_LEN;
     b->pro_rt_half[2].ctx = PRO_RT_HALF3_CTX;
     b->pro_rt_half[2].patch[0] = 0x31; /* xor edi, edi; nop*4 */
@@ -801,69 +830,43 @@ static void build_patches(struct patch_bundle *b) {
     memset(b->pro_rt_half[2].patch + 2, 0x90, 4);
 
     b->pro_rt_half[3].name = "pro_rt_half4";
-    b->pro_rt_half[3].rva = PRO_RT_HALF4_RVA;
+    b->pro_rt_half[3].rva = prof->pro_rt_half_rva[3];
     b->pro_rt_half[3].len = PRO_RT_HALF4_LEN;
     b->pro_rt_half[3].ctx = PRO_RT_HALF4_CTX;
     b->pro_rt_half[3].patch[0] = 0x31; /* xor edi, edi; nop*4 */
     b->pro_rt_half[3].patch[1] = 0xff;
     memset(b->pro_rt_half[3].patch + 2, 0x90, 4);
 
-    /* Close-game CE-108255-1 fix (0x65742c0, 7B: lea rbx, [rbp-0x1ac] -> xor ebx, ebx; jmp 0x6574710): */
-    b->close_fix.name = "close_fix";
-    b->close_fix.rva = CLOSE_FIX_RVA;
-    b->close_fix.len = CLOSE_FIX_LEN;
-    b->close_fix.ctx = CLOSE_FIX_CTX;
-    b->close_fix.patch[0] = 0x31;
-    b->close_fix.patch[1] = 0xdb;
-    b->close_fix.patch[2] = 0xe9;
-    b->close_fix.patch[3] = 0x49;
-    b->close_fix.patch[4] = 0x04;
-    b->close_fix.patch[5] = 0x00;
-    b->close_fix.patch[6] = 0x00;
-
-    /* Dynamic weather cycle fix (weather_fix=1):
-     * CWeatherForecast::GetForecastForDate (0x53bb0f0) -> xor eax, eax; ret (3 bytes)
-     * Forces CWeather to use the native Leonida regional random cycle instead of
-     * the broken 01.002.001 calendar forecast lock. */
-    b->weather_fix.name = "weather_fix";
-    b->weather_fix.rva = WEATHER_FIX_RVA;
-    b->weather_fix.len = WEATHER_FIX_LEN;
-    b->weather_fix.ctx = WEATHER_FIX_CTX;
-    b->weather_fix.patch[0] = 0x31; /* xor eax, eax */
-    b->weather_fix.patch[1] = 0xc0;
-    b->weather_fix.patch[2] = 0xc3; /* ret */
-
-    /* PS5 Pro PSSR -> TAA2U switch (0x2afc2c9, 3B: call [rax+0x10] -> nop*3): */
+    /* PS5 Pro PSSR -> TAA2U switch: */
     b->pro_taa2u.name = "pro_taa2u";
-    b->pro_taa2u.rva = PRO_TAA2U_RVA;
+    b->pro_taa2u.rva = prof->pro_taa2u_rva;
     b->pro_taa2u.len = PRO_TAA2U_LEN;
     b->pro_taa2u.ctx = PRO_TAA2U_CTX;
     b->pro_taa2u.patch[0] = 0x90;
     b->pro_taa2u.patch[1] = 0x90;
     b->pro_taa2u.patch[2] = 0x90;
 
-    /* Low Shadow Map tier (0x3f74417, 6B: mov eax, [rbx+0xc64] -> mov eax, 1; nop -> 1280.0): */
+    /* Low Shadow Map tier: */
     b->low_shadows.name = "low_shadows";
-    b->low_shadows.rva = LOW_SHADOWS_RVA;
+    b->low_shadows.rva = prof->low_shadows_rva;
     b->low_shadows.len = LOW_SHADOWS_LEN;
     b->low_shadows.ctx = LOW_SHADOWS_CTX;
     b->low_shadows.patch[0] = 0xb8;
     put32le(b->low_shadows.patch + 1, 1u);
     b->low_shadows.patch[5] = 0x90;
 
-    /* Fast Soft Shadows for low_shadows>=2 (0x3f74350, 6B: mov eax, [rax+0x568] -> xor eax, eax; nop*4 -> filter 2): */
+    /* Fast Soft Shadows for low_shadows>=2: */
     b->low_shadows2.name = "low_shadows2";
-    b->low_shadows2.rva = LOW_SHADOWS2_RVA;
+    b->low_shadows2.rva = prof->low_shadows2_rva;
     b->low_shadows2.len = LOW_SHADOWS2_LEN;
     b->low_shadows2.ctx = LOW_SHADOWS2_CTX;
     b->low_shadows2.patch[0] = 0x31;
     b->low_shadows2.patch[1] = 0xc0;
     memset(b->low_shadows2.patch + 2, 0x90, 4);
 
-    /* Disable RT Shadows for low_shadows>=3 (RtDynamicShadows 0x41bc678 & RtLODLightShadows 0x2f2e07d):
-     * Uses mov cl, 0; nop*4 (b1 00 90*4) so CPU flags (used by je at 0x2f2e088) stay untouched. */
+    /* Disable RT Shadows for low_shadows>=3: */
     b->rt_shadows[0].name = "rt_dyn_shadows";
-    b->rt_shadows[0].rva = RT_DYN_SHADOWS_RVA;
+    b->rt_shadows[0].rva = prof->rt_dyn_shadows_rva;
     b->rt_shadows[0].len = RT_SHADOWS_LEN;
     b->rt_shadows[0].ctx = RT_DYN_SHADOWS_CTX;
     b->rt_shadows[0].patch[0] = 0xb1;
@@ -871,25 +874,25 @@ static void build_patches(struct patch_bundle *b) {
     memset(b->rt_shadows[0].patch + 2, 0x90, 4);
 
     b->rt_shadows[1].name = "rt_lod_shadows";
-    b->rt_shadows[1].rva = RT_LOD_SHADOWS_RVA;
+    b->rt_shadows[1].rva = prof->rt_lod_shadows_rva;
     b->rt_shadows[1].len = RT_SHADOWS_LEN;
     b->rt_shadows[1].ctx = RT_LOD_SHADOWS_CTX;
     b->rt_shadows[1].patch[0] = 0xb1;
     b->rt_shadows[1].patch[1] = 0x00;
     memset(b->rt_shadows[1].patch + 2, 0x90, 4);
 
-    /* ReflectionQuality map 256 -> 128 (0x3f73f11, 7B: cmp [rbx+0xc88], 0 -> cmp eax, eax; nop*5): */
+    /* ReflectionQuality map 256 -> 128: */
     b->low_reflections.name = "low_reflections";
-    b->low_reflections.rva = LOW_REFLECTIONS_RVA;
+    b->low_reflections.rva = prof->low_reflections_rva;
     b->low_reflections.len = LOW_REFLECTIONS_LEN;
     b->low_reflections.ctx = LOW_REFLECTIONS_CTX;
     b->low_reflections.patch[0] = 0x39;
     b->low_reflections.patch[1] = 0xc0;
     memset(b->low_reflections.patch + 2, 0x90, 5);
 
-    /* True Volumetrics (VolumetricsRaymarchQuality 0x3f741b9 & VolumetricsLightingQuality 0x3f741c5 -> Tier 0): */
+    /* True Volumetrics -> Tier 0: */
     b->low_vol[0].name = "low_vol_raymarch";
-    b->low_vol[0].rva = LOW_VOL1_RVA;
+    b->low_vol[0].rva = prof->low_vol1_rva;
     b->low_vol[0].len = LOW_VOL_LEN;
     b->low_vol[0].ctx = LOW_VOL1_CTX;
     b->low_vol[0].patch[0] = 0x31;
@@ -897,22 +900,22 @@ static void build_patches(struct patch_bundle *b) {
     memset(b->low_vol[0].patch + 2, 0x90, 4);
 
     b->low_vol[1].name = "low_vol_lighting";
-    b->low_vol[1].rva = LOW_VOL2_RVA;
+    b->low_vol[1].rva = prof->low_vol2_rva;
     b->low_vol[1].len = LOW_VOL_LEN;
     b->low_vol[1].ctx = LOW_VOL2_CTX;
     b->low_vol[1].patch[0] = 0x31;
     b->low_vol[1].patch[1] = 0xc0;
     memset(b->low_vol[1].patch + 2, 0x90, 4);
 
-    /* LodScale (0x3f73f47, 16B: mov eax, <f32>; vmovd xmm0, eax; mov [0xd796908], eax; nop): */
+    /* LodScale 16-byte load+store: */
     b->lod_scale.name = "lod_scale";
-    b->lod_scale.rva = LOD_SCALE_RVA;
+    b->lod_scale.rva = prof->lod_scale_rva;
     b->lod_scale.len = LOD_SCALE_LEN;
     b->lod_scale.ctx = LOD_SCALE_CTX;
     if (g_cfg.lod_scale > 0) {
         static const uint8_t tail[11] = {
             0xc5,0xf9,0x6e,0xc0,             /* vmovd xmm0, eax           */
-            0x89,0x05,0xb2,0x29,0x82,0x09,   /* mov [rip+0x98229b2], eax  (0xd796908) */
+            0x89,0x05,0xb2,0x29,0x82,0x09,   /* mov [rip+disp32], eax     */
             0x90                             /* nop                       */
         };
         float lod_f = (float)g_cfg.lod_scale / 100.0f;
@@ -921,18 +924,18 @@ static void build_patches(struct patch_bundle *b) {
         memcpy(b->lod_scale.patch + 5, tail, sizeof(tail));
     }
 
-    /* BvhQuality -> Tier 0 (0x3f7444f, 6B: mov eax, [rbx+0xcbc] -> xor eax, eax; nop*4): */
+    /* BvhQuality -> Tier 0: */
     b->low_bvh.name = "low_bvh";
-    b->low_bvh.rva = LOW_BVH_RVA;
+    b->low_bvh.rva = prof->low_bvh_rva;
     b->low_bvh.len = LOW_BVH_LEN;
     b->low_bvh.ctx = LOW_BVH_CTX;
     b->low_bvh.patch[0] = 0x31;
     b->low_bvh.patch[1] = 0xc0;
     memset(b->low_bvh.patch + 2, 0x90, 4);
 
-    /* MotionBlur off (0x4067792 & 0x64bbf36, 6B each: mov al, [rax+0x528] -> xor al, al; nop*4): */
+    /* MotionBlur off: */
     b->motion_blur[0].name = "motion_blur1";
-    b->motion_blur[0].rva = MOTION_BLUR1_RVA;
+    b->motion_blur[0].rva = prof->motion_blur1_rva;
     b->motion_blur[0].len = MOTION_BLUR_LEN;
     b->motion_blur[0].ctx = MOTION_BLUR1_CTX;
     b->motion_blur[0].patch[0] = 0x30;
@@ -940,7 +943,7 @@ static void build_patches(struct patch_bundle *b) {
     memset(b->motion_blur[0].patch + 2, 0x90, 4);
 
     b->motion_blur[1].name = "motion_blur2";
-    b->motion_blur[1].rva = MOTION_BLUR2_RVA;
+    b->motion_blur[1].rva = prof->motion_blur2_rva;
     b->motion_blur[1].len = MOTION_BLUR_LEN;
     b->motion_blur[1].ctx = MOTION_BLUR2_CTX;
     b->motion_blur[1].patch[0] = 0x30;
@@ -1017,10 +1020,7 @@ static void on_vt_cfg_change(const struct vt_config *c, int live_only) {
         update_live_globals(g_active_pid, g_active_base);
         if (!paused120)
             trigger_fliprate_recalc(g_active_pid, g_active_base);
-        if (g_cfg.weather_fix) {
-            int dummy = 0;
-            apply_weather_cycle_fix(g_active_pid, g_active_base, &dummy);
-        }
+        apply_weather_classic_fix(g_active_pid, g_active_base, g_cfg.weather_fix ? 1 : 0, NULL);
         logmsg("INFO", "vt: applied live config (fps=%u, mb=%u, weather_fix=%u%s)",
                g_cfg.fps, g_cfg.motion_blur, g_cfg.weather_fix,
                paused120 ? ", pause120 active" : "");
@@ -1129,7 +1129,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     int taa2u_applied = 0, taa2u_alr = 0;
     int hz_alr = 0, force120_hooked = 0, force120_alr = 0, hz_active = 0;
     int out_alr = 0, rt_half_alr = 0;
-    int close_alr = 0, weather_alr = 0, pro_taa2u_alr = 0, low_shad_alr = 0, low_shad2_alr = 0, rt_shad_alr = 0;
+    int weather_alr = 0, pro_taa2u_alr = 0, low_shad_alr = 0, low_shad2_alr = 0, rt_shad_alr = 0;
     int low_refl_alr = 0, low_vol_alr = 0, lod_alr = 0, low_bvh_alr = 0, mb_alr = 0;
     int fg_probe_hooked = 0, fg_probe_alr = 0;
     unsigned long found_ms = elapsed_ms();
@@ -1150,40 +1150,51 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         notify("couldn't read %s memory. Nothing changed.", titleid);
         return EXIT_NO_TARGET;
     }
-    logmsg("OK", "GTAVI verified: %s pid %u base 0x%llx", titleid, pid,
-           (unsigned long long)base);
+    {
+        uint32_t fps_rva0 = b->fps[0].rva;
+        uint32_t fps_rva1 = b->fps[1].rva;
+        build_patches(b);
+        b->fps[0].rva = fps_rva0;
+        b->fps[1].rva = fps_rva1;
+    }
+    const struct vt_build_profile *prof = vt_profile_get();
+    logmsg("OK", "GTAVI verified: %s pid %u base 0x%llx (profile: %s)", titleid, pid,
+           (unsigned long long)base, prof->name);
+    int rw_scratch_ok = verify_rw_scratch_page(pid, base, prof->vt_tc_shm_rva, 0x1000u);
 
     heap_reset_op_state();
     int fg_pool_reserved = 0;
-    if (g_heap_pages) {
-        if (apply_highres_heap(pid, base, g_heap_pages, g_cfg.fg)) {
-            fg_pool_reserved = 1;
-        } else {
-            /* Heap could not be enlarged: fall back to the largest mod-4 size below stock,
-             * preserving any AOB-relocated FPS RVAs discovered during verify_gtavi_process(). */
-            uint32_t fps_rva0 = b->fps[0].rva;
-            uint32_t fps_rva1 = b->fps[1].rva;
-            g_cfg.res_pct = 66u;
-            g_cfg.pro_highres = 0u;
-            build_patches(b);
-            b->fps[0].rva = fps_rva0;
-            b->fps[1].rva = fps_rva1;
-            notify("high-res heap not applied; using %ux%u. Start GTAVI after this payload.",
-                   g_res_w, g_res_h);
+    if (prof->has_heap_patch) {
+        if (g_heap_pages) {
+            if (apply_highres_heap(pid, base, g_heap_pages, g_cfg.fg)) {
+                fg_pool_reserved = 1;
+            } else {
+                uint32_t fps_rva0 = b->fps[0].rva;
+                uint32_t fps_rva1 = b->fps[1].rva;
+                g_cfg.res_pct = 66u;
+                g_cfg.pro_highres = 0u;
+                build_patches(b);
+                b->fps[0].rva = fps_rva0;
+                b->fps[1].rva = fps_rva1;
+                notify("high-res heap not applied; using %ux%u. Start GTAVI after this payload.",
+                       g_res_w, g_res_h);
+            }
+        } else if (g_cfg.base_highres) {
+            if (!apply_base_highres_heap(pid, base, g_cfg.base_highres, g_cfg.res_pct, g_cfg.fg))
+                logmsg("WARN", "base_highres heap expansion not applied; continuing with stock heap");
         }
-    } else if (g_cfg.base_highres) {
-        if (!apply_base_highres_heap(pid, base, g_cfg.base_highres, g_cfg.res_pct, g_cfg.fg))
-            logmsg("WARN", "base_highres heap expansion not applied; continuing with stock heap");
-    }
-    if (g_cfg.fg && !fg_pool_reserved) {
-        if (verify_main_pool(pid, base, "fg_rt")) {
-            if (write_main_pool(pid, base, POOL_STOCK - 0x04000000ull, "fg_rt"))
-                logmsg("OK", "fg_rt: reserved 64 MB from main pool (%llu -> %llu MB)",
-                       (unsigned long long)(POOL_STOCK >> 20),
-                       (unsigned long long)((POOL_STOCK - 0x04000000ull) >> 20));
-            else
-                logmsg("WARN", "fg_rt: failed to reserve 64 MB from main pool; continuing");
+        if (g_cfg.fg && prof->has_fg_runtime && rw_scratch_ok && !fg_pool_reserved) {
+            if (verify_main_pool(pid, base, "fg_rt")) {
+                if (write_main_pool(pid, base, POOL_STOCK - 0x04000000ull, "fg_rt"))
+                    logmsg("OK", "fg_rt: reserved 64 MB from main pool (%llu -> %llu MB)",
+                           (unsigned long long)(POOL_STOCK >> 20),
+                           (unsigned long long)((POOL_STOCK - 0x04000000ull) >> 20));
+                else
+                    logmsg("WARN", "fg_rt: failed to reserve 64 MB from main pool; continuing");
+            }
         }
+    } else if (g_heap_pages || g_cfg.base_highres) {
+        logmsg("INFO", "heap_patch: not yet mapped for build %s; skipping", prof->name);
     }
     if (g_cfg.res_pct > 0)
         logmsg("INFO", "internal resolution %ux%u (scale %.5f)", g_res_w, g_res_h,
@@ -1199,14 +1210,14 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
 
     if (g_cfg.res_pct > 0) {
         int pssr_alr = 0;
-        /* Seed live DRS float in .bss BEFORE patching TAA2U/PSSR so it is never 0.0f */
+        /* Seed live DRS float BEFORE patching TAA2U/PSSR so it is never 0.0f */
         uint8_t sb[4];
         put32le(sb, float_bits(g_scale));
-        if (proc_write(pid, base + VT_DRS_SCALE_RVA, sb, 4) != 0) {
+        if (proc_write(pid, base + prof->vt_drs_scale_rva, sb, 4) != 0) {
             logmsg("WARN", "DRS scale seed write failed; skipping TAA2U/PSSR scale patch");
         } else {
             int tvr = verify_site(pid, base, &b->taa2u);
-            if (tvr == 0 && aob_relocate_site(pid, base, &b->taa2u)) {
+            if (tvr == 0 && prof->exact_ctx && aob_relocate_site(pid, base, &b->taa2u)) {
                 patch_taa2u_disp32(&b->taa2u);
                 tvr = 1;
             }
@@ -1220,7 +1231,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             }
             {
                 int pvr = verify_site(pid, base, &b->pssr);
-                if (pvr == 0 && aob_relocate_site(pid, base, &b->pssr)) {
+                if (pvr == 0 && prof->exact_ctx && aob_relocate_site(pid, base, &b->pssr)) {
                     patch_pssr_disp32(&b->pssr);
                     pvr = 1;
                 }
@@ -1248,8 +1259,19 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         apply_optional_site(pid, base, &b->low_reflections, &low_refl_alr);
     if (g_cfg.low_volumetric)
         apply_site_group(pid, base, b->low_vol, 2, "low_volumetric", &low_vol_alr);
-    if (g_cfg.lod_scale > 0)
+    if (g_cfg.lod_scale > 0) {
+        if (!prof->exact_ctx) {
+            uint8_t lod_cur[16];
+            if (!proc_read(pid, base + b->lod_scale.rva, lod_cur, 16) &&
+                lod_cur[8] == 0xc5u && lod_cur[9] == 0xfau &&
+                lod_cur[10] == 0x11u && lod_cur[11] == 0x05u) {
+                uint32_t orig_disp = (uint32_t)lod_cur[12] | ((uint32_t)lod_cur[13] << 8) |
+                                     ((uint32_t)lod_cur[14] << 16) | ((uint32_t)lod_cur[15] << 24);
+                put32le(b->lod_scale.patch + 11, orig_disp + 1u);
+            }
+        }
         apply_optional_site(pid, base, &b->lod_scale, &lod_alr);
+    }
     if (g_cfg.low_bvh)
         apply_optional_site(pid, base, &b->low_bvh, &low_bvh_alr);
     if (!g_cfg.motion_blur)
@@ -1263,24 +1285,22 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     apply_optional_site(pid, base, &b->timestep, &already_ts);
     apply_optional_site(pid, base, &b->timestep2, &already_ts2);
 
-    if (g_cfg.close_fix)
-        apply_optional_site(pid, base, &b->close_fix, &close_alr);
     if (g_cfg.weather_fix)
-        apply_weather_cycle_fix(pid, base, &weather_alr);
+        apply_weather_classic_fix(pid, base, 1, &weather_alr);
 
     uint32_t cur_us = 0;
     {
         uint8_t tmp[4];
-        if (!proc_read(pid, base + G_TARGET_FRAMETIME_US_RVA, tmp, 4))
+        if (!proc_read(pid, base + prof->g_target_frametime_us_rva, tmp, 4))
             cur_us = (uint32_t)tmp[0] | ((uint32_t)tmp[1] << 8) |
                      ((uint32_t)tmp[2] << 16) | ((uint32_t)tmp[3] << 24);
     }
 
     int hz_prev_active = 0;
-    if (g_cfg.refresh_hz != REFRESH_HZ_60) {
+    if (g_cfg.refresh_hz != REFRESH_HZ_60 && rw_scratch_ok) {
         uint8_t tmp[4];
         uint32_t prev_st = 0;
-        if (!proc_read(pid, base + FORCE120_STATUS_RVA, tmp, 4))
+        if (!proc_read(pid, base + prof->force120_status_rva, tmp, 4))
             prev_st = (uint32_t)tmp[0] | ((uint32_t)tmp[1] << 8) |
                       ((uint32_t)tmp[2] << 16) | ((uint32_t)tmp[3] << 24);
         if (prev_st == 1u) {
@@ -1298,7 +1318,11 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     }
 
     if (g_cfg.fg) {
-        if (already_open && cur_us != 0 && !fg_runtime_cave_va(pid, base)) {
+        if (!prof->has_fg_runtime) {
+            logmsg("INFO", "fg_rt: not yet mapped for build %s; skipping", prof->name);
+        } else if (!rw_scratch_ok) {
+            logmsg("WARN", "fg_rt: scratch 0x%x not writable; skipping FrameGen", prof->fg_rt_ctx_rva);
+        } else if (already_open && cur_us != 0 && !fg_runtime_cave_va(pid, base)) {
             logmsg("WARN", "fg_rt: GTAVI already open; start GTAVI after this payload for FrameGen");
         } else {
             fg_probe_hooked = install_fg_runtime(pid, base, frozen, &fg_probe_alr, g_cfg.output_res);
@@ -1315,7 +1339,10 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
 #ifndef HOST_TEST
     g_active_pid = pid;
     g_active_base = base;
-    vt_bridge_attach(pid, base);
+    if (rw_scratch_ok)
+        vt_bridge_attach(pid, base);
+    else
+        logmsg("WARN", "vt: skipping Timecycle/RW hooks (scratch 0x%x not writable)", prof->vt_tc_shm_rva);
 #endif
     logmsg("OK", "boot patches applied in %lu ms", elapsed_ms() - found_ms);
     ps5_log_flush();
@@ -1328,7 +1355,8 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     }
 #endif
 
-    hook_fg_rt_upscalers(pid, base);
+    if (rw_scratch_ok)
+        hook_fg_rt_upscalers(pid, base);
 
     if (force120_hooked) {
         uint32_t st = wait_force120hz_result(pid, base);
@@ -1347,12 +1375,14 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
 
     format_opt_flags(flags, sizeof(flags), hz_active, fg_probe_hooked || fg_probe_alr);
 #ifndef HOST_TEST
-    vt_bridge_set_compat(hz_active, (g_cfg.fg && !(fg_probe_hooked || fg_probe_alr)) ? 1 : 0, titleid);
+    vt_bridge_set_compat(hz_active,
+        (g_cfg.fg && prof->has_fg_runtime && rw_scratch_ok && !(fg_probe_hooked || fg_probe_alr)) ? 1 : 0,
+        titleid);
     vt_bridge_set_drs_bounds(g_cfg.res_pct, g_cfg.output_res);
 #endif
     if (fps_alr && (!g_cfg.res_pct || taa2u_alr) &&
         (!hz_active || (hz_alr && force120_alr)) && (!g_cfg.output_res || out_alr) &&
-        (!g_cfg.pro_rt_half || rt_half_alr) && (!g_cfg.close_fix || close_alr) && (!g_cfg.weather_fix || weather_alr) &&
+        (!g_cfg.pro_rt_half || rt_half_alr) && (!g_cfg.weather_fix || weather_alr) &&
         (!g_cfg.pro_taa2u || pro_taa2u_alr) && (!g_cfg.low_shadows || low_shad_alr) &&
         (g_cfg.low_shadows < 2 || low_shad2_alr) && (g_cfg.low_shadows < 3 || rt_shad_alr) &&
         (!g_cfg.low_reflections || low_refl_alr) && (!g_cfg.low_volumetric || low_vol_alr) &&
@@ -1366,7 +1396,8 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     }
 
 #ifndef HOST_TEST
-    start_lfc(pid, base, hz_active, already_open);
+    if (rw_scratch_ok)
+        start_lfc(pid, base, hz_active, already_open);
 #endif
 
     if (fg_probe_hooked)
@@ -1429,10 +1460,10 @@ int main(void) {
             notify_raw("ViceTuner v%s\nReady at %s", TOOL_VERSION, vt_url);
     }
 #endif
-    logmsg("INFO", "ViceTuner v%s started (fps=%u, res_pct=%u%%, hz=%s, out=%u, mb=%u, pro_hr=%u, pro_rt=%u, pro_taa=%u, shad=%u, refl=%u, vol=%u, lod=%u, bvh=%u, base_hr=%u, close=%u, fg=%u, lfc=%u)",
+    logmsg("INFO", "ViceTuner v%s started (fps=%u, res_pct=%u%%, hz=%s, out=%u, mb=%u, pro_hr=%u, pro_rt=%u, pro_taa=%u, shad=%u, refl=%u, vol=%u, lod=%u, bvh=%u, base_hr=%u, fg=%u, lfc=%u)",
            TOOL_VERSION, g_cfg.fps, g_cfg.res_pct, refresh_hz_str(g_cfg.refresh_hz), g_cfg.output_res, g_cfg.motion_blur,
            g_cfg.pro_highres, g_cfg.pro_rt_half, g_cfg.pro_taa2u, g_cfg.low_shadows, g_cfg.low_reflections,
-           g_cfg.low_volumetric, g_cfg.lod_scale, g_cfg.low_bvh, g_cfg.base_highres, g_cfg.close_fix, g_cfg.fg, g_cfg.lfc);
+           g_cfg.low_volumetric, g_cfg.lod_scale, g_cfg.low_bvh, g_cfg.base_highres, g_cfg.fg, g_cfg.lfc);
 #ifndef HOST_TEST
     logmsg("INFO", "console firmware %x.%02x", kernel_get_fw_version() >> 24,
            (kernel_get_fw_version() >> 16) & 0xff);
@@ -1451,8 +1482,6 @@ int main(void) {
             if (kill((pid_t)patched_pid, 0) == 0) {
 #ifndef HOST_TEST
                 vt_bridge_poll(50);
-                if (g_cfg.weather_fix && g_active_base)
-                    weather_chapter_tick(patched_pid, g_active_base, g_cfg.weather_fix);
 #else
                 usleep(IDLE_POLL_USEC);
 #endif
@@ -1497,10 +1526,10 @@ int main(void) {
                 vt_bridge_reload_config();
                 sync_from_vt_config(vt_bridge_config());
 #endif
-                logmsg("INFO", "reloaded settings for new launch (fps=%u, res_pct=%u%%, hz=%s, out=%u, mb=%u, pro_hr=%u, pro_rt=%u, pro_taa=%u, shad=%u, refl=%u, vol=%u, lod=%u, bvh=%u, base_hr=%u, close=%u, fg=%u, lfc=%u)",
+                logmsg("INFO", "reloaded settings for new launch (fps=%u, res_pct=%u%%, hz=%s, out=%u, mb=%u, pro_hr=%u, pro_rt=%u, pro_taa=%u, shad=%u, refl=%u, vol=%u, lod=%u, bvh=%u, base_hr=%u, fg=%u, lfc=%u)",
                        g_cfg.fps, g_cfg.res_pct, refresh_hz_str(g_cfg.refresh_hz), g_cfg.output_res, g_cfg.motion_blur,
                        g_cfg.pro_highres, g_cfg.pro_rt_half, g_cfg.pro_taa2u, g_cfg.low_shadows, g_cfg.low_reflections,
-                       g_cfg.low_volumetric, g_cfg.lod_scale, g_cfg.low_bvh, g_cfg.base_highres, g_cfg.close_fix, g_cfg.fg, g_cfg.lfc);
+                       g_cfg.low_volumetric, g_cfg.lod_scale, g_cfg.low_bvh, g_cfg.base_highres, g_cfg.fg, g_cfg.lfc);
             }
             /* Always rebuild boot patches from latest g_cfg (covers Web UI edits before first launch) */
             build_patches(&patches);

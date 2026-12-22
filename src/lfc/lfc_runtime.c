@@ -45,12 +45,12 @@ __asm__(
     ".previous\n"
 );
 
-/* Same XOM-safe 64-bit base discovery as fg_runtime.c: the payload patches the
- * imm64 with eboot.bin's map base so this blob can run from any 64-bit PF_X cave. */
+/* Same XOM-safe 64-bit discovery as fg_runtime.c: the host patches the imm64
+ * with (base + profile->lfc_rt_ctx_rva) so one blob works across all game builds. */
 static __attribute__((noinline)) struct lfc_rt_ctx *lfc_ctx(void) {
-    uintptr_t base;
-    __asm__("movabsq $" FG_RT_BASE_MAGIC_ASM ", %0" : "=r"(base));
-    return (struct lfc_rt_ctx *)(base + (uint64_t)LFC_RT_CTX_RVA);
+    uintptr_t ctx_va;
+    __asm__("movabsq $" FG_RT_BASE_MAGIC_ASM ", %0" : "=r"(ctx_va));
+    return (struct lfc_rt_ctx *)ctx_va;
 }
 
 /* The fields of the ctx that two threads of the game, or the game and the payload,

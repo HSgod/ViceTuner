@@ -7,7 +7,6 @@
  *     0x08f6b4b0 .. 0x08f6b4da : VT_CAM_FOV_CAVE_RVA ( 43 B, Camera FOV + TAA sync)
  *     0x08f6b4e0 .. 0x08f6b4fb : VT_CAM_ASP_CAVE_RVA ( 28 B, Ultrawide Aspect hook)
  *     0x08f6b500 .. 0x08f6b56e : FORCE120_CAVE_RVA   (111 B, HDMI 120 Hz GOT hook)
- *     0x08f6b570 .. 0x08f6b5b7 : WFIX_CAVE_RVA       ( 72 B, hybrid weather mailbox)
  *     0x08f6b5c0 .. 0x08f6b5ff : PAUSE120_CAVE_RVA   ( 64 B, TAA2U/PSSR exec counter when FG=0)
  *     0x08f6b600 .. 0x08f6b62f : PAD_CAVE_RVA        ( 48 B, DualSense shortcut stub when FG=0)
  *     0x08f6a9c0 .. 0x08f6c000 : Fallback only (FG & LFC prefer private app0 PRX .text tails)
@@ -32,15 +31,12 @@
 #define VT_TEXT_MIN_RVA        0x00004000u
 #define VT_TEXT_MAX_RVA        0x08f60000u
 
-/* Built-in HDMI 120 Hz hook & hybrid weather fix RVAs */
+/* Built-in HDMI 120 Hz hook, Pause/Map 120 FPS & DualSense shortcut cave RVAs */
 #define FORCE120_CAVE_RVA      0x08f6b500u
 #define FORCE120_SYM_RVA       0x0a3eda00u
 #define FORCE120_STATUS_RVA    0x0dc86600u
-#define WFIX_CAVE_RVA          0x08f6b570u
 #define PAUSE120_CAVE_RVA      0x08f6b5c0u
 #define PAD_CAVE_RVA           0x08f6b600u
-#define WFIX_SITE_RVA          0x0151bf25u
-#define WFIX_MAILBOX_RVA       0x0e7c7f00u
 
 /* FrameGen runtime & game globals */
 #define FG_RT_CAVE_MIN_RVA     0x08f69300u
@@ -65,7 +61,6 @@
 #define VT_TC_SHM_RVA          0x0dc86000u  /* unused zero RW space in .bss (4 KB) */
 #define VT_TC_UPDATE_RVA       0x0d799580u  /* update-thread 1407-float array */
 #define VT_TC_RENDER_RVA       0x0d79ac40u  /* render-thread 1407-float double buffer */
-#define VT_FWTIMER_FPS_RVA     0x0e76ac94u  /* fwTimer computed 1.0f / dt float */
 
 /* ViceTuner Camera FOV & Ultrawide Aspect hooks */
 #define VT_CAM_FOV_RVA         0x00a7a35bu  /* vmovss xmm0, dword ptr [rbp - 0xe30] (8B) */

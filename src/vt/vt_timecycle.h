@@ -115,6 +115,13 @@ extern const uint8_t VT_TC_HOOK_ORIG[7];
 extern const uint8_t VT_TC_HOOK_PATCH[7];
 extern const uint8_t VT_TC_CAVE_BYTES[160];
 
+void vt_tc_build_hook(uint32_t hook_rva, uint32_t cave_rva,
+                      uint32_t shm_rva, uint32_t update_rva, uint32_t render_rva,
+                      uint32_t var_count, uint32_t canary_rva,
+                      uint8_t out_orig[7], uint8_t out_patch[7], uint8_t out_cave[160]);
+
+uint16_t vt_tc_map_idx(uint16_t idx, uint8_t idx_mode);
+
 void vt_sliders_defaults(struct vt_sliders *sl);
 void vt_sliders_from_preset(struct vt_sliders *sl, uint32_t preset_id);
 void vt_sliders_clamp(struct vt_sliders *sl);

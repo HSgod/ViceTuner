@@ -1,5 +1,6 @@
 /* fg_host.c -- Host-side Frame Generation runtime installer & telemetry dumper. */
 #include "fg_host.h"
+#include "build_profile.h"
 #include "fg_runtime.h"
 #include "fg_sched.h"
 #include "patch_data.h"
@@ -125,7 +126,8 @@ static int fg_find_eboot_cave_rva(const uint8_t *tail, size_t tail_sz,
     _Static_assert(FG_PASS2_END_RVA < VT_TC_CAVE_RVA &&
                    FG_PASS2_END_RVA > FG_RT_CAVE_MIN_RVA,
                    "FG_PASS2_END_RVA must sit cleanly below VT_TC_CAVE_RVA");
-    const size_t max_sz = (size_t)(FG_PASS2_END_RVA - FG_RT_CAVE_MIN_RVA);
+    const struct vt_build_profile *prof = vt_profile_get();
+    const size_t max_sz = (size_t)(prof->fg_pass2_end_rva - prof->fg_rt_cave_min_rva);
     size_t off;
 
     if (tail_sz > max_sz)
@@ -138,7 +140,7 @@ static int fg_find_eboot_cave_rva(const uint8_t *tail, size_t tail_sz,
         if (is_clean_padding(tail + off, blob_sz) ||
             (patched_blob && matches_our_blob(tail + off, patched_blob, blob_sz, magic_off))) {
             if (out_rva)
-                *out_rva = FG_RT_CAVE_MIN_RVA + (uint32_t)off;
+                *out_rva = prof->fg_rt_cave_min_rva + (uint32_t)off;
             return 1;
         }
         if (off < 0x40u)
@@ -149,10 +151,13 @@ static int fg_find_eboot_cave_rva(const uint8_t *tail, size_t tail_sz,
 }
 
 uint64_t fg_runtime_cave_va(uint32_t pid, uint64_t base) {
+    const struct vt_build_profile *prof = vt_profile_get();
     uint64_t reg = 0, flip = 0;
 
-    if (proc_read(pid, base + VO_REG_BUFS2_GOT_RVA, (uint8_t *)&reg, 8) ||
-        proc_read(pid, base + VO_SUBMIT_FLIP_GOT_RVA, (uint8_t *)&flip, 8))
+    if (!prof->vo_reg_bufs2_got_rva || !prof->vo_submit_flip_got_rva)
+        return 0;
+    if (proc_read(pid, base + prof->vo_reg_bufs2_got_rva, (uint8_t *)&reg, 8) ||
+        proc_read(pid, base + prof->vo_submit_flip_got_rva, (uint8_t *)&flip, 8))
         return 0;
     if (reg != 0ull && (reg & 7ull) == 0ull &&
         flip == reg - FG_ENTRY_REG_BUFS2 + FG_ENTRY_SUBMIT_FLIP)
@@ -178,19 +183,20 @@ static int hook_got_slot(uint32_t pid, uint64_t slot_va,
  * mismatch; failure of any mandatory hook rolls back all previously hooked slots. */
 FG_HOST_TESTABLE int fg_commit_vo_gots(uint32_t pid, uint64_t base, uint64_t cave_va,
                              const struct fg_rt_syms *syms) {
+    const struct vt_build_profile *prof = vt_profile_get();
     uint64_t hook_reg  = cave_va + FG_ENTRY_REG_BUFS2;
     uint64_t hook_flip = cave_va + FG_ENTRY_SUBMIT_FLIP;
     uint64_t hook_fst  = cave_va + FG_ENTRY_GET_FLIP_STATUS;
     int sfr_hooked = 0;
 
-    if (!hook_got_slot(pid, base + VO_REG_BUFS2_GOT_RVA, syms->fn_reg_bufs2, hook_reg)) {
+    if (!hook_got_slot(pid, base + prof->vo_reg_bufs2_got_rva, syms->fn_reg_bufs2, hook_reg)) {
         logmsg("WARN", "fg_rt: RegisterBuffers2 GOT hook failed");
         return 0;
     }
     logmsg("OK", "fg_rt: hooked RegisterBuffers2 -> 0x%llx", (unsigned long long)hook_reg);
 
-    if (!hook_got_slot(pid, base + VO_SUBMIT_FLIP_GOT_RVA, syms->fn_submit_flip, hook_flip)) {
-        proc_write(pid, base + VO_REG_BUFS2_GOT_RVA, (const uint8_t *)&syms->fn_reg_bufs2, 8);
+    if (!hook_got_slot(pid, base + prof->vo_submit_flip_got_rva, syms->fn_submit_flip, hook_flip)) {
+        proc_write(pid, base + prof->vo_reg_bufs2_got_rva, (const uint8_t *)&syms->fn_reg_bufs2, 8);
         logmsg("WARN", "fg_rt: SubmitFlip GOT hook failed (rolled back RegisterBuffers2)");
         return 0;
     }
@@ -199,9 +205,9 @@ FG_HOST_TESTABLE int fg_commit_vo_gots(uint32_t pid, uint64_t base, uint64_t cav
     if (syms->fn_set_flip_rate) {
         uint64_t cur_sfr = 0;
         uint64_t hook_sfr = cave_va + FG_ENTRY_SET_FLIP_RATE;
-        if (!proc_read(pid, base + VO_SET_FLIP_RATE_GOT_RVA, (uint8_t *)&cur_sfr, 8) &&
+        if (!proc_read(pid, base + prof->vo_set_flip_rate_got_rva, (uint8_t *)&cur_sfr, 8) &&
             cur_sfr == syms->fn_set_flip_rate) {
-            if (hook_got_slot(pid, base + VO_SET_FLIP_RATE_GOT_RVA,
+            if (hook_got_slot(pid, base + prof->vo_set_flip_rate_got_rva,
                               syms->fn_set_flip_rate, hook_sfr)) {
                 sfr_hooked = 1;
                 logmsg("OK", "fg_rt: hooked SetFlipRate -> 0x%llx", (unsigned long long)hook_sfr);
@@ -212,12 +218,12 @@ FG_HOST_TESTABLE int fg_commit_vo_gots(uint32_t pid, uint64_t base, uint64_t cav
     }
 
     if (!syms->fn_get_flip_st ||
-        !hook_got_slot(pid, base + VO_GET_FLIP_STATUS_GOT_RVA, syms->fn_get_flip_st, hook_fst)) {
+        !hook_got_slot(pid, base + prof->vo_get_flip_status_got_rva, syms->fn_get_flip_st, hook_fst)) {
         if (sfr_hooked)
-            proc_write(pid, base + VO_SET_FLIP_RATE_GOT_RVA,
+            proc_write(pid, base + prof->vo_set_flip_rate_got_rva,
                        (const uint8_t *)&syms->fn_set_flip_rate, 8);
-        proc_write(pid, base + VO_SUBMIT_FLIP_GOT_RVA, (const uint8_t *)&syms->fn_submit_flip, 8);
-        proc_write(pid, base + VO_REG_BUFS2_GOT_RVA, (const uint8_t *)&syms->fn_reg_bufs2, 8);
+        proc_write(pid, base + prof->vo_submit_flip_got_rva, (const uint8_t *)&syms->fn_submit_flip, 8);
+        proc_write(pid, base + prof->vo_reg_bufs2_got_rva, (const uint8_t *)&syms->fn_reg_bufs2, 8);
         logmsg("WARN", "fg_rt: GetFlipStatus GOT hook failed (rolled back RegisterBuffers2/SubmitFlip%s)",
                sfr_hooked ? "/SetFlipRate" : "");
         return 0;
@@ -233,6 +239,7 @@ FG_HOST_TESTABLE int fg_commit_vo_gots(uint32_t pid, uint64_t base, uint64_t cav
  * over scePadRead; roll back BOTH sym_va and slot on any write/readback failure. */
 FG_HOST_TESTABLE int fg_hook_pad_got_slots(uint32_t pid, uint64_t base, uint64_t cave_va,
                                  uint64_t fn_rs, uint64_t fn_rd) {
+    const struct vt_build_profile *prof = vt_profile_get();
     uint64_t hook_rs, hook_rd;
     uint64_t page[512];
     uint32_t rva;
@@ -247,9 +254,9 @@ FG_HOST_TESTABLE int fg_hook_pad_got_slots(uint32_t pid, uint64_t base, uint64_t
     hook_rs = cave_va + FG_ENTRY_PAD_READ_STATE;
     hook_rd = cave_va + FG_ENTRY_PAD_READ;
 
-    for (rva = FORCE120_GOT_START; rva < FORCE120_GOT_END; rva += sizeof(page)) {
-        uint32_t chunk = (FORCE120_GOT_END - rva < sizeof(page))
-                         ? (FORCE120_GOT_END - rva) : (uint32_t)sizeof(page);
+    for (rva = prof->got_start_rva; rva < prof->got_end_rva; rva += sizeof(page)) {
+        uint32_t chunk = (prof->got_end_rva - rva < sizeof(page))
+                         ? (prof->got_end_rva - rva) : (uint32_t)sizeof(page);
         if (proc_read(pid, base + rva, (uint8_t *)page, chunk))
             continue;
         for (uint32_t i = 0; i < chunk / 8u; i++) {
@@ -279,7 +286,7 @@ FG_HOST_TESTABLE int fg_hook_pad_got_slots(uint32_t pid, uint64_t base, uint64_t
         if (!slot || !target_fn)
             return 0;
 
-        sym_va = base + FG_RT_SYMS_RVA + offsetof(struct fg_rt_syms, fn_pad_read_state);
+        sym_va = base + prof->fg_rt_syms_rva + offsetof(struct fg_rt_syms, fn_pad_read_state);
         if (proc_read(pid, sym_va, (uint8_t *)&prev_fn, 8))
             return 0;
 
@@ -514,7 +521,9 @@ static int find_private_prx_cave(uint32_t pid, uint64_t base,
 int find_clean_exec_cave(uint32_t pid, uint64_t base,
                          const uint8_t *patched_blob, size_t blob_sz,
                          size_t magic_off, uint64_t *out_va) {
+    const struct vt_build_profile *prof = vt_profile_get();
     uint8_t tail[FG_PASS2_END_RVA - FG_RT_CAVE_MIN_RVA];
+    size_t tail_sz = (size_t)(prof->fg_pass2_end_rva - prof->fg_rt_cave_min_rva);
     uint32_t rva = 0;
 
     /* Pass 1 (preferred): game-private app0 PRX .text tail. Keeps eboot.bin's
@@ -522,13 +531,14 @@ int find_clean_exec_cave(uint32_t pid, uint64_t base,
     if (find_private_prx_cave(pid, base, patched_blob, blob_sz, magic_off, out_va))
         return 1;
 
-    /* Pass 2 (fallback): eboot.bin .text tail strictly below VT_TC_CAVE_RVA
-     * (0x08f69300..0x08f6b3b0 = 8,368 B; never overlaps 0x08f6b400..0x08f6c000). */
-    if (blob_sz == 0u || blob_sz > sizeof(tail))
+    /* Pass 2 (fallback): eboot.bin .text tail strictly below tc_cave_rva. */
+    if (tail_sz > sizeof(tail))
+        tail_sz = sizeof(tail);
+    if (blob_sz == 0u || blob_sz > tail_sz)
         return 0;
-    if (proc_read(pid, base + FG_RT_CAVE_MIN_RVA, tail, (uint32_t)sizeof(tail)))
+    if (proc_read(pid, base + prof->fg_rt_cave_min_rva, tail, (uint32_t)tail_sz))
         return 0;
-    if (fg_find_eboot_cave_rva(tail, sizeof(tail), patched_blob, blob_sz, magic_off, &rva)) {
+    if (fg_find_eboot_cave_rva(tail, tail_sz, patched_blob, blob_sz, magic_off, &rva)) {
         logmsg("OK", "exec_cave: fallback to eboot .text cave 0x%x (%u B)",
                rva, (unsigned)blob_sz);
         *out_va = base + rva;
@@ -636,6 +646,7 @@ static int verify_agc_driver_addrs(uint32_t pid, uint64_t fn_compute, uint64_t f
 }
 
 int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, uint32_t output_res) {
+    const struct vt_build_profile *prof = vt_profile_get();
     struct fg_rt_syms syms;
     struct fg_rt_ctx zero_ctx;
     uint8_t cur_syms[sizeof(syms)];
@@ -655,9 +666,10 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
     memset(&syms, 0, sizeof(syms));
     syms.magic = FG_CTX_MAGIC;
     syms.flags = 15u; /* bit0: buf2, bit1: dma, bit2: pace, bit3: RDNA2 CS blend */
-    syms.base = base;
-    syms.fn_taa2u_exec = base + TAA2U_EXEC_RVA;
-    syms.fn_pssr_exec = base + PSSR_EXEC_RVA;
+    /* Store exact fg_rt_ctx VA in syms.base (XOM-safe multi-build addressing). */
+    syms.base = base + prof->fg_rt_ctx_rva;
+    syms.fn_taa2u_exec = base + prof->taa2u_exec_rva;
+    syms.fn_pssr_exec = base + prof->pssr_exec_rva;
     syms.out_w = out_w;
     syms.out_h = out_h;
     syms.inv_out_w_bits = float_bits(1.0f / (float)out_w);
@@ -675,9 +687,9 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
             syms.fn_set_flip_rate = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutSetFlipRate");
             syms.fn_unreg_bufs = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutUnregisterBuffers");
             if (syms.fn_reg_bufs2 && syms.fn_submit_flip && syms.fn_get_flip_st &&
-                !proc_read(pid, base + VO_REG_BUFS2_GOT_RVA, (uint8_t *)&cur_reg, 8) &&
-                !proc_read(pid, base + VO_SUBMIT_FLIP_GOT_RVA, (uint8_t *)&cur_flip, 8) &&
-                !proc_read(pid, base + VO_GET_FLIP_STATUS_GOT_RVA, (uint8_t *)&cur_fst, 8) &&
+                !proc_read(pid, base + prof->vo_reg_bufs2_got_rva, (uint8_t *)&cur_reg, 8) &&
+                !proc_read(pid, base + prof->vo_submit_flip_got_rva, (uint8_t *)&cur_flip, 8) &&
+                !proc_read(pid, base + prof->vo_get_flip_status_got_rva, (uint8_t *)&cur_fst, 8) &&
                 cur_reg != 0 && cur_flip != 0 && cur_fst != 0) {
                 /* Re-attach fast-path: if already hooked, break immediately. */
                 if ((cur_reg & 7ull) == 0ull &&
@@ -691,8 +703,8 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
                     (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.sprx", &agcd_h) == 0 && agcd_h != 0) ||
                     (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.prx", &agcd_h) == 0 && agcd_h != 0);
                 if (has_agcd &&
-                    !proc_read(pid, base + AGC_COMPUTE_GOT_RVA, (uint8_t *)&cur_agc_c, 8) &&
-                    !proc_read(pid, base + AGC_SUBMIT_DCB_GOT_RVA, (uint8_t *)&cur_agc_d, 8) &&
+                    !proc_read(pid, base + prof->agc_compute_got_rva, (uint8_t *)&cur_agc_c, 8) &&
+                    !proc_read(pid, base + prof->agc_submit_dcb_got_rva, (uint8_t *)&cur_agc_d, 8) &&
                     cur_agc_c != 0 && cur_agc_d != 0)
                     break;
             }
@@ -714,9 +726,9 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
     if (unfreezed && kill((pid_t)pid, SIGSTOP) == 0)
         *frozen = 1;
 
-    if (proc_read(pid, base + VO_REG_BUFS2_GOT_RVA, (uint8_t *)&cur_reg, 8) ||
-        proc_read(pid, base + VO_SUBMIT_FLIP_GOT_RVA, (uint8_t *)&cur_flip, 8) ||
-        proc_read(pid, base + VO_GET_FLIP_STATUS_GOT_RVA, (uint8_t *)&cur_fst, 8)) {
+    if (proc_read(pid, base + prof->vo_reg_bufs2_got_rva, (uint8_t *)&cur_reg, 8) ||
+        proc_read(pid, base + prof->vo_submit_flip_got_rva, (uint8_t *)&cur_flip, 8) ||
+        proc_read(pid, base + prof->vo_get_flip_status_got_rva, (uint8_t *)&cur_fst, 8)) {
         logmsg("WARN", "fg_rt: failed to read VideoOut GOT slots");
         return 0;
     }
@@ -755,8 +767,8 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
         if (kernel_dynlib_handle((pid_t)pid, "libScePad.sprx", &pad_h) == 0 && pad_h != 0)
             syms.fn_pad_read_state = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, pad_h, "scePadReadState");
     }
-    if (proc_read(pid, base + AGC_COMPUTE_GOT_RVA, (uint8_t *)&syms.fn_agc_compute, 8) ||
-        proc_read(pid, base + AGC_SUBMIT_DCB_GOT_RVA, (uint8_t *)&syms.fn_submit_dcb, 8)) {
+    if (proc_read(pid, base + prof->agc_compute_got_rva, (uint8_t *)&syms.fn_agc_compute, 8) ||
+        proc_read(pid, base + prof->agc_submit_dcb_got_rva, (uint8_t *)&syms.fn_submit_dcb, 8)) {
         logmsg("WARN", "fg_rt: failed to read AGC GOT slots");
         return 0;
     }
@@ -788,20 +800,20 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
            (unsigned long long)syms.fn_dmem_size, (unsigned long long)syms.fn_proc_time_us,
            (unsigned long long)syms.fn_agc_compute, (unsigned)sizeof(FG_RUNTIME_BLOB));
 
-    if (proc_read(pid, base + FG_RT_SYMS_RVA, cur_syms, (uint32_t)sizeof(cur_syms))) {
-        logmsg("WARN", "fg_rt: could not read RELRO padding at 0x%x", FG_RT_SYMS_RVA);
+    if (proc_read(pid, base + prof->fg_rt_syms_rva, cur_syms, (uint32_t)sizeof(cur_syms))) {
+        logmsg("WARN", "fg_rt: could not read RELRO padding at 0x%x", prof->fg_rt_syms_rva);
         return 0;
     }
     sym_st = region_clean_or_matches(cur_syms, (const uint8_t *)&syms, sizeof(syms));
     if (sym_st < 0) {
-        logmsg("WARN", "fg_rt: RELRO padding at 0x%x is not clean", FG_RT_SYMS_RVA);
+        logmsg("WARN", "fg_rt: RELRO padding at 0x%x is not clean", prof->fg_rt_syms_rva);
         return 0;
     }
 
     memcpy(blob, FG_RUNTIME_BLOB, sizeof(blob));
-    if (patch_fg_blob_base(blob, sizeof(blob), base, &magic_off) != 1) {
-        logmsg("WARN", "fg_rt: failed to relocate blob (expected 1 magic) for eboot base 0x%llx",
-               (unsigned long long)base);
+    if (patch_fg_blob_base(blob, sizeof(blob), base + prof->fg_rt_syms_rva, &magic_off) != 1) {
+        logmsg("WARN", "fg_rt: failed to relocate blob (expected 1 magic) for syms VA 0x%llx",
+               (unsigned long long)(base + prof->fg_rt_syms_rva));
         return 0;
     }
 
@@ -815,16 +827,16 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
            (unsigned long long)cave_va, (unsigned)sizeof(blob));
 
     if (sym_st == 0) {
-        if (proc_write(pid, base + FG_RT_SYMS_RVA, (const uint8_t *)&syms, (uint32_t)sizeof(syms)) ||
-            proc_read(pid, base + FG_RT_SYMS_RVA, cur_syms, (uint32_t)sizeof(cur_syms)) ||
+        if (proc_write(pid, base + prof->fg_rt_syms_rva, (const uint8_t *)&syms, (uint32_t)sizeof(syms)) ||
+            proc_read(pid, base + prof->fg_rt_syms_rva, cur_syms, (uint32_t)sizeof(cur_syms)) ||
             memcmp(cur_syms, &syms, sizeof(syms))) {
             logmsg("WARN", "fg_rt: RELRO syms write failed");
             return 0;
         }
     }
     memset(&zero_ctx, 0, sizeof(zero_ctx));
-    if (proc_write(pid, base + FG_RT_CTX_RVA, (const uint8_t *)&zero_ctx, (uint32_t)sizeof(zero_ctx))) {
-        logmsg("WARN", "fg_rt: ctx zero write failed at 0x%x", FG_RT_CTX_RVA);
+    if (proc_write(pid, base + prof->fg_rt_ctx_rva, (const uint8_t *)&zero_ctx, (uint32_t)sizeof(zero_ctx))) {
+        logmsg("WARN", "fg_rt: ctx zero write failed at 0x%x", prof->fg_rt_ctx_rva);
         return 0;
     }
 
@@ -845,9 +857,9 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
     if (syms.fn_submit_dcb) {
         uint64_t cur_dcb = 0;
         uint64_t hook_dcb = cave_va + FG_ENTRY_SUBMIT_DCB;
-        if (!proc_read(pid, base + AGC_SUBMIT_DCB_GOT_RVA, (uint8_t *)&cur_dcb, 8) &&
+        if (!proc_read(pid, base + prof->agc_submit_dcb_got_rva, (uint8_t *)&cur_dcb, 8) &&
             cur_dcb == syms.fn_submit_dcb) {
-            if (hook_got_slot(pid, base + AGC_SUBMIT_DCB_GOT_RVA, syms.fn_submit_dcb, hook_dcb))
+            if (hook_got_slot(pid, base + prof->agc_submit_dcb_got_rva, syms.fn_submit_dcb, hook_dcb))
                 logmsg("OK", "fg_rt: hooked SubmitDcb -> 0x%llx (read-only probe)",
                        (unsigned long long)hook_dcb);
             else
@@ -860,9 +872,9 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
         uint64_t page[512];
         uint32_t rva;
         int hooked = 0;
-        for (rva = FORCE120_GOT_START; rva < FORCE120_GOT_END && !hooked; rva += sizeof(page)) {
-            uint32_t chunk = (FORCE120_GOT_END - rva < sizeof(page))
-                             ? (FORCE120_GOT_END - rva) : (uint32_t)sizeof(page);
+        for (rva = prof->got_start_rva; rva < prof->got_end_rva && !hooked; rva += sizeof(page)) {
+            uint32_t chunk = (prof->got_end_rva - rva < sizeof(page))
+                             ? (prof->got_end_rva - rva) : (uint32_t)sizeof(page);
             if (proc_read(pid, base + rva, (uint8_t *)page, chunk))
                 continue;
             uint32_t i, n = chunk / 8u;
@@ -910,6 +922,7 @@ static int try_hook_pad_atw(uint32_t pid, uint64_t base) {
 }
 
 int try_hook_pad_shortcut(uint32_t pid, uint64_t base) {
+    const struct vt_build_profile *prof = vt_profile_get();
     static uint32_t s_last_pid = 0;
     static unsigned s_tries = 0;
     uint32_t pad_h = 0;
@@ -936,23 +949,23 @@ int try_hook_pad_shortcut(uint32_t pid, uint64_t base) {
     if (!fn_rs)
         return 0;
 
-    build_pad_btn_stub(stub, fn_rs, base + VT_PAD_BTN_RVA);
-    if (proc_read(pid, base + PAD_CAVE_RVA, cur_cave, sizeof(cur_cave)))
+    build_pad_btn_stub(stub, fn_rs, base + prof->vt_pad_btn_rva);
+    if (proc_read(pid, base + prof->pad_cave_rva, cur_cave, sizeof(cur_cave)))
         return 0;
     cave_st = region_clean_or_matches(cur_cave, stub, sizeof(stub));
     if (cave_st < 0)
         return 0;
     if (cave_st == 0) {
-        if (proc_write(pid, base + PAD_CAVE_RVA, stub, sizeof(stub)) ||
-            proc_read(pid, base + PAD_CAVE_RVA, cur_cave, sizeof(cur_cave)) ||
+        if (proc_write(pid, base + prof->pad_cave_rva, stub, sizeof(stub)) ||
+            proc_read(pid, base + prof->pad_cave_rva, cur_cave, sizeof(cur_cave)) ||
             memcmp(cur_cave, stub, sizeof(stub)) != 0)
             return 0;
     }
 
-    uint64_t hook_va = base + PAD_CAVE_RVA;
-    for (rva = FORCE120_GOT_START; rva < FORCE120_GOT_END; rva += sizeof(page)) {
-        uint32_t chunk = (FORCE120_GOT_END - rva < sizeof(page))
-                         ? (FORCE120_GOT_END - rva) : (uint32_t)sizeof(page);
+    uint64_t hook_va = base + prof->pad_cave_rva;
+    for (rva = prof->got_start_rva; rva < prof->got_end_rva; rva += sizeof(page)) {
+        uint32_t chunk = (prof->got_end_rva - rva < sizeof(page))
+                         ? (prof->got_end_rva - rva) : (uint32_t)sizeof(page);
         if (proc_read(pid, base + rva, (uint8_t *)page, chunk))
             continue;
         for (uint32_t i = 0; i < chunk / 8u; i++) {
@@ -972,6 +985,7 @@ int try_hook_pad_shortcut(uint32_t pid, uint64_t base) {
 }
 
 void hook_fg_rt_upscalers(uint32_t pid, uint64_t base) {
+    const struct vt_build_profile *prof = vt_profile_get();
     uint64_t cave_va = g_fg_cave_va;
     uint64_t hook_taa = 0, hook_pssr = 0;
     uint64_t cur_taa = 0, cur_pssr = 0;
@@ -984,42 +998,42 @@ void hook_fg_rt_upscalers(uint32_t pid, uint64_t base) {
         /* FG is OFF: install a 64-byte pass-through counter stub so Pause/Map 120 FPS
          * can reliably detect 3D upscaler pause/resume in VRR LFC and native modes. */
         uint8_t stub[64], cur_cave[64];
-        uint64_t cnt_va = base + FG_RT_CTX_RVA + offsetof(struct fg_rt_ctx, exec_count);
+        uint64_t cnt_va = base + prof->fg_rt_ctx_rva + offsetof(struct fg_rt_ctx, exec_count);
         int cave_st;
-        build_exec_cnt_stub(stub,      cnt_va, base + TAA2U_EXEC_RVA);
-        build_exec_cnt_stub(stub + 32, cnt_va, base + PSSR_EXEC_RVA);
-        if (proc_read(pid, base + PAUSE120_CAVE_RVA, cur_cave, sizeof(cur_cave)))
+        build_exec_cnt_stub(stub,      cnt_va, base + prof->taa2u_exec_rva);
+        build_exec_cnt_stub(stub + 32, cnt_va, base + prof->pssr_exec_rva);
+        if (proc_read(pid, base + prof->pause120_cave_rva, cur_cave, sizeof(cur_cave)))
             return;
         cave_st = region_clean_or_matches(cur_cave, stub, sizeof(stub));
         if (cave_st < 0)
             return;
         if (cave_st == 0) {
-            if (proc_write(pid, base + PAUSE120_CAVE_RVA, stub, sizeof(stub)) ||
-                proc_read(pid, base + PAUSE120_CAVE_RVA, cur_cave, sizeof(cur_cave)) ||
+            if (proc_write(pid, base + prof->pause120_cave_rva, stub, sizeof(stub)) ||
+                proc_read(pid, base + prof->pause120_cave_rva, cur_cave, sizeof(cur_cave)) ||
                 memcmp(cur_cave, stub, sizeof(stub)) != 0)
                 return;
         }
-        hook_taa  = base + PAUSE120_CAVE_RVA;
-        hook_pssr = base + PAUSE120_CAVE_RVA + 32u;
+        hook_taa  = base + prof->pause120_cave_rva;
+        hook_pssr = base + prof->pause120_cave_rva + 32u;
     }
 
     for (t = 0; t < FG_RT_REL_TRIES; t++) {
         if (kill((pid_t)pid, 0) != 0)
             return;
-        if (!proc_read(pid, base + TAA2U_EXEC_VTABLE_RVA, (uint8_t *)&cur_taa, 8) &&
-            !proc_read(pid, base + PSSR_EXEC_VTABLE_RVA, (uint8_t *)&cur_pssr, 8) &&
+        if (!proc_read(pid, base + prof->taa2u_exec_vtable_rva, (uint8_t *)&cur_taa, 8) &&
+            !proc_read(pid, base + prof->pssr_exec_vtable_rva, (uint8_t *)&cur_pssr, 8) &&
             cur_taa != 0 && cur_pssr != 0)
             break;
         usleep(FG_RT_REL_USEC);
     }
 
-    if (cur_taa == base + TAA2U_EXEC_RVA &&
-        hook_got_slot(pid, base + TAA2U_EXEC_VTABLE_RVA, base + TAA2U_EXEC_RVA, hook_taa))
+    if (cur_taa == base + prof->taa2u_exec_rva &&
+        hook_got_slot(pid, base + prof->taa2u_exec_vtable_rva, base + prof->taa2u_exec_rva, hook_taa))
         logmsg("OK", "%s: hooked TAA2U::Execute -> 0x%llx",
                cave_va ? "fg_rt" : "pause120", (unsigned long long)hook_taa);
 
-    if (cur_pssr == base + PSSR_EXEC_RVA &&
-        hook_got_slot(pid, base + PSSR_EXEC_VTABLE_RVA, base + PSSR_EXEC_RVA, hook_pssr))
+    if (cur_pssr == base + prof->pssr_exec_rva &&
+        hook_got_slot(pid, base + prof->pssr_exec_vtable_rva, base + prof->pssr_exec_rva, hook_pssr))
         logmsg("OK", "%s: hooked PSSR::Execute -> 0x%llx",
                cave_va ? "fg_rt" : "pause120", (unsigned long long)hook_pssr);
 
@@ -1028,6 +1042,7 @@ void hook_fg_rt_upscalers(uint32_t pid, uint64_t base) {
 }
 
 static int try_hook_dcb_set_flip(uint32_t pid, uint64_t base, uint64_t fg_buf_va) {
+    const struct vt_build_profile *prof = vt_profile_get();
     static const char *const names[] = {
         "sceAgcDcbSetFlip", "sceAgcAcbSetFlip", "sceAgcSetFlip"
     };
@@ -1056,9 +1071,9 @@ static int try_hook_dcb_set_flip(uint32_t pid, uint64_t base, uint64_t fg_buf_va
         return 0;
 
     hook_sf = g_fg_cave_va + FG_ENTRY_DCB_SET_FLIP;
-    for (rva = FORCE120_GOT_START; rva < FORCE120_GOT_END; rva += sizeof(page)) {
-        uint32_t chunk = (FORCE120_GOT_END - rva < sizeof(page))
-                         ? (FORCE120_GOT_END - rva) : (uint32_t)sizeof(page);
+    for (rva = prof->got_start_rva; rva < prof->got_end_rva; rva += sizeof(page)) {
+        uint32_t chunk = (prof->got_end_rva - rva < sizeof(page))
+                         ? (prof->got_end_rva - rva) : (uint32_t)sizeof(page);
         if (proc_read(pid, base + rva, (uint8_t *)page, chunk))
             continue;
         uint32_t i, n = chunk / 8u;
@@ -1082,6 +1097,7 @@ static int try_hook_dcb_set_flip(uint32_t pid, uint64_t base, uint64_t fg_buf_va
 }
 
 void wait_and_dump_fg_runtime(uint32_t pid, uint64_t base, uint32_t weather_fix) {
+    const struct vt_build_profile *prof = vt_profile_get();
     struct fg_rt_ctx ctx;
     unsigned t, pad_tries = 0, sf_tries = 0;
     int exited = 0, pad_hooked = g_fg_pad_hooked, sf_hooked = 0;
@@ -1092,7 +1108,7 @@ void wait_and_dump_fg_runtime(uint32_t pid, uint64_t base, uint32_t weather_fix)
             exited = 1;
             break;
         }
-        if (!proc_read(pid, base + FG_RT_CTX_RVA, (uint8_t *)&ctx, (uint32_t)sizeof(ctx))) {
+        if (!proc_read(pid, base + prof->fg_rt_ctx_rva, (uint8_t *)&ctx, (uint32_t)sizeof(ctx))) {
             /* 500 ms gate (25 * 20 ms) + 10-try cap on late GOT scans */
             if (!pad_hooked && ctx.exec_count >= 10u && (t % 25u) == 0u) {
                 pad_hooked = try_hook_pad_atw(pid, base);
@@ -1158,9 +1174,10 @@ void wait_and_dump_fg_runtime(uint32_t pid, uint64_t base, uint32_t weather_fix)
                 struct fg_rt_ctrl ctrl;
                 const char *mstr = "Low-Latency";
                 memset(&ctrl, 0, sizeof(ctrl));
-                if (!proc_read(pid, base + FG_RT_CTRL_RVA, (uint8_t *)&ctrl, (uint32_t)sizeof(ctrl))) {
+                if (!proc_read(pid, base + prof->fg_rt_ctrl_rva, (uint8_t *)&ctrl, (uint32_t)sizeof(ctrl))) {
                     if (ctrl.fg_mode == 1u) mstr = "Smooth 2x";
                     else if (ctrl.fg_mode == 2u) mstr = "Smooth 3x";
+                    else if (ctrl.fg_mode == 3u) mstr = "MOTION 2x";
                 }
                 uint32_t done_idx = (sched.held_head ? (sched.held_head - 1u) : 0u) & 3u;
                 logmsg("INFO", "fg_rt: setflip calls=%u dcb=%u q=%u/%u eop=0x%llx:0x%x (%s)",
@@ -1176,6 +1193,8 @@ void wait_and_dump_fg_runtime(uint32_t pid, uint64_t base, uint32_t weather_fix)
             uint32_t vh = vel_td[0] ? (((vel_td[2] >> 14) & 0x3fffu) + 1u) : 0u;
             logmsg("OK", "fg_rt: T# vel @+0x01fe0180 (%ux%u) swap=%ux%u (%s): %08x %08x %08x %08x %08x %08x %08x %08x",
                    vw, vh, (unsigned)(ctx.swap_w ? ctx.swap_w : 3840u), (unsigned)(ctx.swap_h ? ctx.swap_h : 2160u),
+                   (ctx.reg_state & FG_BUFFER_UNSUPPORTED) ? "unsupported" :
+                   !(ctx.reg_state & FG_BUFFER_REGISTERED) ? "pending" :
                    (ctx.reg_state & FG_BUFFER_SDR) ? "SDR" : "HDR",
                    vel_td[0], vel_td[1], vel_td[2], vel_td[3],
                    vel_td[4], vel_td[5], vel_td[6], vel_td[7]);
@@ -1216,10 +1235,10 @@ void wait_and_dump_fg_runtime(uint32_t pid, uint64_t base, uint32_t weather_fix)
             }
         }
     }
-    if (weather_fix) {
+    if (weather_fix && prof->fg_weather_state_rva) {
         int32_t w[28];
         memset(w, 0, sizeof(w));
-        if (!proc_read(pid, base + FG_WEATHER_STATE_RVA, (uint8_t *)w, (uint32_t)sizeof(w))) {
+        if (!proc_read(pid, base + prof->fg_weather_state_rva, (uint8_t *)w, (uint32_t)sizeof(w))) {
             float interp = 0.0f, t_interp = 0.0f, t_dur = 0.0f, t_el = 0.0f;
             memcpy(&interp, &w[2], 4);
             memcpy(&t_interp, &w[24], 4);
@@ -1236,13 +1255,17 @@ void wait_and_dump_fg_runtime(uint32_t pid, uint64_t base, uint32_t weather_fix)
 int find_clean_exec_cave(uint32_t pid, uint64_t base,
                          const uint8_t *patched_blob, size_t blob_sz,
                          size_t magic_off, uint64_t *out_va) {
+    const struct vt_build_profile *prof = vt_profile_get();
     uint8_t tail[FG_PASS2_END_RVA - FG_RT_CAVE_MIN_RVA];
+    size_t tail_sz = (size_t)(prof->fg_pass2_end_rva - prof->fg_rt_cave_min_rva);
     uint32_t rva = 0;
-    if (blob_sz == 0u || blob_sz > sizeof(tail))
+    if (tail_sz > sizeof(tail))
+        tail_sz = sizeof(tail);
+    if (blob_sz == 0u || blob_sz > tail_sz)
         return 0;
-    if (proc_read(pid, base + FG_RT_CAVE_MIN_RVA, tail, (uint32_t)sizeof(tail)))
+    if (proc_read(pid, base + prof->fg_rt_cave_min_rva, tail, (uint32_t)tail_sz))
         return 0;
-    if (fg_find_eboot_cave_rva(tail, sizeof(tail), patched_blob, blob_sz, magic_off, &rva)) {
+    if (fg_find_eboot_cave_rva(tail, tail_sz, patched_blob, blob_sz, magic_off, &rva)) {
         *out_va = base + rva;
         return 1;
     }

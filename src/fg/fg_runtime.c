@@ -82,14 +82,14 @@ __asm__(
 );
 
 /* PS5 .text is execute-only (XOM): return fg_rt_syms via a single host-patched
- * movabsq immediate of eboot.bin's 64-bit map base without ever reading .text. */
+ * movabsq immediate of (base + profile->fg_rt_syms_rva) so one blob serves all builds. */
 static FG_LEAF const struct fg_rt_syms *fg_syms(void) {
-    uintptr_t base;
-    __asm__("movabsq $" FG_RT_BASE_MAGIC_ASM ", %0" : "=r"(base));
-    return (const struct fg_rt_syms *)(base + (uint64_t)FG_RT_SYMS_RVA);
+    uintptr_t syms_va;
+    __asm__("movabsq $" FG_RT_BASE_MAGIC_ASM ", %0" : "=r"(syms_va));
+    return (const struct fg_rt_syms *)syms_va;
 }
 static inline struct fg_rt_ctx *fg_ctx(const struct fg_rt_syms *s) {
-    return (struct fg_rt_ctx *)(uintptr_t)(s->base + FG_RT_CTX_RVA);
+    return (struct fg_rt_ctx *)(uintptr_t)s->base;
 }
 static inline const volatile struct fg_rt_ctrl *fg_ctrl(const struct fg_rt_syms *s) {
     return (const volatile struct fg_rt_ctrl *)((const char *)s - sizeof(struct fg_rt_ctrl));
@@ -154,8 +154,8 @@ static FG_NOINLINE void drain_held_q(const struct fg_rt_syms *s, struct fg_rt_ct
     }
     __atomic_store_n(&sched->held_flush, 0u, __ATOMIC_RELEASE);
 }
-static FG_NOINLINE uint32_t target_frame_us(const struct fg_rt_syms *s, const struct fg_rt_ctx *c) {
-    uint32_t g_us = *(const volatile uint32_t *)(uintptr_t)(s->base + FG_TARGET_FT_US_RVA);
+static FG_NOINLINE uint32_t target_frame_us(const struct fg_rt_ctx *c) {
+    uint32_t g_us = *(const volatile uint32_t *)((const char *)c + (FG_TARGET_FT_US_RVA - FG_RT_CTX_RVA));
     if (g_us > 0u) {
         if ((g_us - 32000u) <= 3000u)
             return 33367u; /* 30 -> 60 FPS on 59.94/119.88 Hz HDMI */
@@ -318,7 +318,7 @@ static FG_NOINLINE void pace_smooth_slot(const struct fg_rt_syms *s, struct fg_r
         ? wait_fence(s, (const volatile uint32_t *)(uintptr_t)slot->eop_va, slot->eop_val, 1500u) : 0;
     const volatile struct fg_rt_ctrl *ctrl = fg_ctrl(s);
     uint32_t fmode_cfg = ctrl->fg_mode;
-    uint32_t base_us = target_frame_us(s, c);
+    uint32_t base_us = target_frame_us(c);
     int is_60hz = is_60hz_mode(c, base_us);
     uint32_t sm_us = base_us;
     if (!is_60hz) {
@@ -443,11 +443,11 @@ static void *fg_pace_thread(void *arg) {
             note_skip(c, sched, SKIP_PEND);
             goto ll_done;
         }
-        uint32_t seq = dispatch_fg_compute(s, c, curr_idx, (fmode_cfg == 1u) ? 1u : 0u);
+        uint32_t seq = dispatch_fg_compute(s, c, curr_idx, (fmode_cfg == 1u || fmode_cfg == 3u) ? 1u : 0u);
         if (seq == 0u)
             goto ll_done;
         {
-            uint32_t base_frame_us = target_frame_us(s, c);
+            uint32_t base_frame_us = target_frame_us(c);
             int is_60hz = is_60hz_mode(c, base_frame_us);
             uint32_t frame_us = select_frame_us(
                 base_frame_us, __atomic_load_n(&sched->paced_frame_us, __ATOMIC_RELAXED),
@@ -592,22 +592,7 @@ static FG_NOINLINE uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, stru
     if (!ok_vel_dim(vel_w, vel_h))
         return 0u;
     uint32_t rs = __atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE);
-    {
-        uint32_t hdr_v = 0u, sdr_v = 0u, i = 8u;
-        uint64_t pva = c->swap_bufs[curr_idx & 1u];
-        while (i--) {
-            pva += 0x100000ull;
-            uint32_t v = *(const volatile uint32_t *)(uintptr_t)pva;
-            if (v) {
-                if ((v >> 30) == 3u) hdr_v++;
-                else sdr_v++;
-            }
-        }
-        if ((rs & FG_BUFFER_SDR) ? (hdr_v >= 4u && !sdr_v) : (sdr_v >= 4u && !hdr_v)) {
-            __atomic_fetch_xor(&c->reg_state, FG_BUFFER_SDR, __ATOMIC_RELEASE);
-            rs ^= FG_BUFFER_SDR;
-        }
-    }
+    if (!(rs & FG_BUFFER_REGISTERED)) return 0u;
     uint32_t sw = __atomic_load_n(&c->swap_w, __ATOMIC_ACQUIRE);
     const uint32_t *rd = s->res_desc[(sw == 2560u) ? 1u : ((sw == 1920u) ? 2u : 0u)];
     {
@@ -638,7 +623,7 @@ static FG_NOINLINE uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, stru
             run_atw(s, sched, pd, d);
         }
         uint32_t pp = __atomic_load_n(&fg_ctrl(s)->pp_flags, __ATOMIC_RELAXED);
-        d[19] = (bidi_mode & 3u) | ((bidi_mode & 4u) << 16) | ((pp << 8) & 0xff03ff00u);
+        d[19] = fg_shader_flags(bidi_mode, pp, rs & FG_BUFFER_SDR);
     }
     uint64_t cb_va = scratch_va + FG_CB0_OFF + ((uint64_t)(seq & 1u) << 12);
     emit_fg_cb((uint32_t *)(uintptr_t)cb_va, s->pm4_init, scratch_va + FG_SHADER_OFF, desc_va,
@@ -703,7 +688,7 @@ static FG_NOINLINE void *run_upscaler_frame(uint32_t mode, void *out, void *ctx,
     if (s->fn_proc_time_us) {
         uint64_t now = ((fn_proc_time_us_t)(uintptr_t)s->fn_proc_time_us)();
         if (pace_active(s, c) && c->last_exec_us && s->fn_usleep) {
-            uint32_t target_us = target_frame_us(s, c);
+            uint32_t target_us = target_frame_us(c);
             if (target_us > 18000u) {
                 uint64_t next_us = c->last_exec_us + (uint64_t)target_us;
                 if (is_60hz_mode(c, target_us) && sched) {
@@ -734,7 +719,7 @@ static FG_NOINLINE void *run_upscaler_frame(uint32_t mode, void *out, void *ctx,
 }
 static inline void teardown_fg_bufs(const struct fg_rt_syms *s, struct fg_rt_ctx *c, int32_t handle) {
     uint32_t was_reg = __atomic_load_n(&c->reg_state, __ATOMIC_ACQUIRE);
-    __atomic_fetch_and(&c->reg_state, ~(FG_BUFFER_REGISTERED | FG_BUFFER_SDR), __ATOMIC_ACQ_REL);
+    __atomic_fetch_and(&c->reg_state, ~(FG_BUFFER_REGISTERED | FG_BUFFER_SDR | FG_BUFFER_UNSUPPORTED), __ATOMIC_ACQ_REL);
     drain_held_q(s, c);
     if (!s->fn_unreg_bufs || handle < 0)
         return;
@@ -805,6 +790,13 @@ int32_t fg_hook_reg_bufs2(int32_t handle, int32_t set_idx, int32_t start_idx,
     int is_swap = ((set_idx | start_idx | (num ^ 2)) == 0 && bufs);
     uint32_t registration = FG_BUFFER_REGISTERED;
     if (is_swap) {
+        uint32_t format = fg_swap_flags(attr);
+        if (format == FG_BUFFER_UNSUPPORTED) {
+            __atomic_fetch_or(&c->reg_state, FG_BUFFER_UNSUPPORTED, __ATOMIC_RELEASE);
+            return orig(handle, set_idx, start_idx, bufs, num, attr, category, option);
+        }
+        __atomic_fetch_and(&c->reg_state, ~FG_BUFFER_UNSUPPORTED, __ATOMIC_RELAXED);
+        registration |= format;
         const uint64_t *b = (const uint64_t *)bufs;
         uint64_t b0 = b[0], b1 = b[4];
         __atomic_store_n(&c->vo_handle, handle, __ATOMIC_RELAXED);

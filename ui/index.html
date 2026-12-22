@@ -186,7 +186,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 <div class="hdr-in">
 <div class="brand">
   <img src="/icon.png" alt="" onerror="this.style.display='none'">
-  <h1>ViceTuner <span class="ver" id="ver">v2.4.0</span></h1>
+  <h1>ViceTuner <span class="ver" id="ver">v2.4.1</span></h1>
 </div>
 <div class="hero-stats">
   <span class="chip fps" id="fps">-- FPS</span>
@@ -205,6 +205,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 </nav>
 
 <div class="warn-bar err" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
+<div class="warn-bar" id="formatBar">Frame Generation is paused because the display buffer format is unsupported.</div>
 <div class="warn-bar" id="compatBar"></div>
 <div class="sys-bar" id="sysBar"><span>Detecting console &amp; display...</span></div>
 
@@ -303,16 +304,16 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 <div class="toast" id="toast"></div>
 <script>
 const BASE_PRESETS=[
-  {n:'40 &rarr; 80 FrameGen',d:'50% Res &middot; LOD 80% &middot; 120Hz VRR &middot; Smooth 2x &middot; LowShad/Refl/Vol',t:'Recommended',c:{fps:40,fg:1,fg_mode:1,refresh_hz:0,res_pct:50,output_res:0,motion_blur:0,low_shadows:1,low_reflections:1,low_volumetric:1,low_bvh:0,lod_scale:80,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
-  {n:'30 &rarr; 60 FrameGen',d:'50% Res &middot; LOD 80% &middot; Smooth 2x &middot; Best for 60Hz TVs',t:'60 Hz TV',c:{fps:30,fg:1,fg_mode:1,refresh_hz:0,res_pct:50,output_res:0,motion_blur:0,low_shadows:1,low_reflections:1,low_volumetric:1,low_bvh:0,lod_scale:80,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
-  {n:'Locked 40 FPS',d:'55% Res &middot; 120Hz Auto &middot; Native (No FG) &middot; NoMB',t:'120 Hz',c:{fps:40,fg:0,refresh_hz:0,res_pct:55,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
-  {n:'Unlocked 60 FPS',d:'50% Res (1080p&rarr;4K) &middot; 60Hz VRR &middot; Native',t:'VRR 60',c:{fps:60,fg:0,refresh_hz:60,res_pct:50,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}}
+  {n:'40 &rarr; 80 FrameGen',d:'50% Res &middot; LOD 80% &middot; 120Hz VRR &middot; Smooth 2x &middot; LowShad/Refl/Vol',t:'Recommended',c:{fps:40,fg:1,fg_mode:1,refresh_hz:0,res_pct:50,output_res:0,motion_blur:0,low_shadows:1,low_reflections:1,low_volumetric:1,low_bvh:0,lod_scale:80,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0}},
+  {n:'30 &rarr; 60 FrameGen',d:'50% Res &middot; LOD 80% &middot; Smooth 2x &middot; Best for 60Hz TVs',t:'60 Hz TV',c:{fps:30,fg:1,fg_mode:1,refresh_hz:0,res_pct:50,output_res:0,motion_blur:0,low_shadows:1,low_reflections:1,low_volumetric:1,low_bvh:0,lod_scale:80,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0}},
+  {n:'Locked 40 FPS',d:'55% Res &middot; 120Hz Auto &middot; Native (No FG) &middot; NoMB',t:'120 Hz',c:{fps:40,fg:0,refresh_hz:0,res_pct:55,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0}},
+  {n:'Unlocked 60 FPS',d:'50% Res (1080p&rarr;4K) &middot; 60Hz VRR &middot; Native',t:'VRR 60',c:{fps:60,fg:0,refresh_hz:60,res_pct:50,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0}}
 ];
 const PRO_PRESETS=[
-  {n:'40 &rarr; 80 FrameGen',d:'60% Res (PSSR) &middot; 120Hz VRR &middot; Smooth 2x',t:'Recommended',c:{fps:40,fg:1,fg_mode:1,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
-  {n:'30 &rarr; 60 FrameGen',d:'60% Res (PSSR) &middot; Smooth 2x &middot; Best for 60Hz TVs',t:'60 Hz TV',c:{fps:30,fg:1,fg_mode:1,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
-  {n:'Locked 40 FPS',d:'60% Res &middot; 120Hz Auto &middot; Native PSSR',t:'120 Hz',c:{fps:40,fg:0,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}},
-  {n:'HighRes 80%',d:'3072&times;1728 PSSR &middot; Pro HighRes &middot; 40 FPS',t:'Quality',c:{fps:40,fg:0,refresh_hz:0,res_pct:80,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:1,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1}}
+  {n:'40 &rarr; 80 FrameGen',d:'60% Res (PSSR) &middot; 120Hz VRR &middot; Smooth 2x',t:'Recommended',c:{fps:40,fg:1,fg_mode:1,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0}},
+  {n:'30 &rarr; 60 FrameGen',d:'60% Res (PSSR) &middot; Smooth 2x &middot; Best for 60Hz TVs',t:'60 Hz TV',c:{fps:30,fg:1,fg_mode:1,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0}},
+  {n:'Locked 40 FPS',d:'60% Res &middot; 120Hz Auto &middot; Native PSSR',t:'120 Hz',c:{fps:40,fg:0,refresh_hz:0,res_pct:60,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0}},
+  {n:'HighRes 80%',d:'3072&times;1728 PSSR &middot; Pro HighRes &middot; 40 FPS',t:'Quality',c:{fps:40,fg:0,refresh_hz:0,res_pct:80,output_res:0,motion_blur:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,pro_highres:1,base_highres:0,pro_rt_half:0,pro_taa2u:0}}
 ];
 const VIS_PRESETS=[
   {id:0,n:'Stock',d:'Original Rockstar lighting &amp; colors',c:'#8e8e93'},
@@ -334,9 +335,10 @@ const VIS_PRESETS=[
 ];
 const QUICK_CFG=[
   {k:'fg',l:'Frame Generation',s:'Enable before launch (64 MB pool); pause/resume live once active',t:'sw',live:1},
-  {k:'fg_mode',l:'FrameGen Mode',s:'Smooth 2x recommended &middot; Low-Latency (0 holdback) &middot; Smooth 3x (30&rarr;90 / 40&rarr;120)',t:'seg',vals:[0,1,2],names:['Low-Lat','Smooth 2x','Smooth 3x'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'fg_mode',l:'FrameGen Mode',s:'MOTION 2x uses five depth taps and adaptive blending. Smooth 3x requires 120 Hz.',t:'seg',vals:[0,1,3,2],names:['Low-Lat','Smooth 2x','MOTION 2x','Smooth 3x'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'fg_enhanced_hud',l:'Enhanced HUD',s:'MOTION 2x only. Track HUD edges instead of holding the whole minimap area.',t:'sw',live:1,dis:()=>+state.config.fg && +state.config.fg_mode===3?'':'Select MOTION 2x with Frame Generation on'},
   {k:'fg_sharpness',l:'GPU RCAS Sharpness',s:'Motion-Aware RCAS (uniform in Smooth 2x; 20-35% recommended)',t:'seg',vals:[0,20,35,50,70],names:['OFF','20%','35%','50%','70%'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
-  {k:'weather_fix',l:'Dynamic Weather',s:'Switches seasonal weather cycle gradually over a few minutes',t:'sel',vals:[0,1,2,3,4,5],names:['OFF','Auto (Chapter)','Foggy','Rainy','Sunny','Stormy'],live:1}
+  {k:'weather_fix',l:'Dynamic Weather (All 181)',s:'Unlocks all 181 random weather cycles live (no story lock, zero code cave)',t:'sw',live:1}
 ];
 const TUN_DISP=[
   {k:'fps',l:'FPS Cap',s:'30 for 30&rarr;60/90 FG, 40 for 120Hz, 60 for VRR',t:'seg',vals:[30,40,60],names:['30','40','60'],live:1},
@@ -348,7 +350,8 @@ const TUN_DISP=[
 ];
 const TUN_FG=[
   {k:'fg',l:'Frame Generation',s:'Native PS5 Oberon GPU compute shader (enable before launch)',t:'sw',live:1},
-  {k:'fg_mode',l:'FG Mode',s:'Low-Latency 2x &middot; Smooth 2x (recommended) &middot; Smooth 3x (30&rarr;90 / 40&rarr;120)',t:'seg',vals:[0,1,2],names:['Low-Lat','Smooth 2x','Smooth 3x'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'fg_mode',l:'FG Mode',s:'MOTION 2x uses five depth taps and adaptive blending. Smooth 3x requires 120 Hz.',t:'seg',vals:[0,1,3,2],names:['Low-Lat','Smooth 2x','MOTION 2x','Smooth 3x'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
+  {k:'fg_enhanced_hud',l:'Enhanced HUD',s:'MOTION 2x only. Track HUD edges instead of holding the whole minimap area.',t:'sw',live:1,dis:()=>+state.config.fg && +state.config.fg_mode===3?'':'Select MOTION 2x with Frame Generation on'},
   {k:'atw',l:'DualSense ATW',s:'Right-stick camera prediction in Low-Latency mode (-8 to 12.5 ms)',t:'sw',live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
   {k:'reflex',l:'PS5 Reflex / Anti-Lag',s:'Caps CPU render queue to 1 frame via GPU EOP fence',t:'sw',live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
   {k:'fg_sharpness',l:'PS5 GPU RCAS Sharpness',s:'Motion-Aware RCAS (uniform on real + FG frames in Smooth 2x; 0 ms when OFF)',t:'sel',vals:[0,20,35,50,70,85,100],names:['OFF','20%','35%','50%','70%','85%','100%'],live:1,dis:()=>!+state.config.fg?'Enable Frame Generation first':''},
@@ -366,7 +369,6 @@ const TUN_GFX=[
   {k:'base_highres',l:'Base PS5 HighRes Heap',s:'Experimental heap expansion for res_pct &gt; 67% (incompatible with FG)',t:'sw',m:'base',dis:()=>+state.config.fg?'Incompatible with Frame Generation':''},
   {k:'pro_rt_half',l:'PS5 Pro Half-Res RT',s:'Base PS5 RT tier on Pro for higher FPS',t:'sw',m:'pro'},
   {k:'pro_taa2u',l:'PS5 Pro Upscaler',s:'Use TAA2U instead of PSSR on PS5 Pro',t:'seg',vals:[0,1],names:['PSSR','TAA2U'],m:'pro'},
-  {k:'close_fix',l:'CE-108255-1 Close Fix',s:'Prevents crash when closing GTA VI',t:'sw'},
   {k:'shortcuts',l:'DualSense Shortcuts',s:'L1+R1 + D-Pad / R3 live shortcuts (disable for phone cheat codes; see System tab)',t:'sw',live:1}
 ];
 const SLIDER_DEF=[
@@ -469,7 +471,7 @@ function renderSliders(){
     const r=document.createElement('div');r.className='row';
     r.innerHTML='<div><div class="rl">'+t.l+'</div><div class="rs">'+t.s+'</div></div>';
     const sw=document.createElement('button');sw.className='sw'+(on?' on':'');
-    sw.onclick=()=>{state.sliders[t.k]=on?0:1;renderSliders();fetch('/api/sliders',{method:'POST',body:t.k+'='+(on?0:1)});};
+    sw.onclick=()=>{const nv=on?0:1;state.sliders[t.k]=nv;state.config[t.k]=nv;renderSliders();fetch('/api/sliders',{method:'POST',body:t.k+'='+nv});};
     r.appendChild(sw);el.appendChild(r);
   });
 }
@@ -499,7 +501,7 @@ function renderCam(){
     const r=document.createElement('div');r.className='row';
     r.innerHTML='<div><div class="rl">'+x.l+'</div><div class="rs">'+x.s+'</div></div>';
     const sw=document.createElement('button');sw.className='sw'+(on?' on':'');
-    sw.onclick=()=>{state[x.k]=on?0:1;renderCam();fetch('/api/antidowngrade',{method:'POST',body:x.k+'='+(on?0:1)});};
+    sw.onclick=()=>{const nv=on?0:1;state[x.k]=nv;state.config[x.k]=nv;renderCam();fetch('/api/antidowngrade',{method:'POST',body:x.k+'='+nv});};
     r.appendChild(sw);el.appendChild(r);
   });
 }
@@ -534,11 +536,11 @@ async function loadDiag(){
 document.getElementById('btnRefDiag').onclick=()=>loadDiag().then(()=>toast('Diagnostics refreshed'));
 document.getElementById('btnSaveCfg').onclick=()=>saveCfg('Saved to /data/vicetuner/config.txt');
 document.getElementById('btnResetCfg').onclick=async()=>{
-  state.config={fps:60,fg:0,fg_mode:1,fg_sharpness:0,fg_depth_fx:0,fg_dof_focus:50,reflex:0,atw:1,lfc:0,shortcuts:1,drs:0,refresh_hz:0,res_pct:50,output_res:0,weather_fix:0,auto_fps:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,motion_blur:1,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0,close_fix:1};
+  Object.assign(state.config,{fps:60,fg:0,fg_mode:1,fg_enhanced_hud:0,fg_sharpness:0,fg_depth_fx:0,fg_dof_focus:50,reflex:0,atw:1,lfc:0,shortcuts:1,drs:0,refresh_hz:0,res_pct:50,output_res:0,weather_fix:0,auto_fps:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,motion_blur:1,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0});
   renderAllCfg();await saveCfg('Config reset to defaults');
 };
 document.getElementById('btnResetSliders').onclick=async()=>{await fetch('/api/preset',{method:'POST',body:'preset=0'});await loadStatus(true);toast('Sliders reset');};
-document.getElementById('btnResetCam').onclick=async()=>{state.camera={fov_scale:1,aspect_mode:0};state.sky_fix=0;state.lod_lock=0;state.quality_lock=0;await fetch('/api/camera',{method:'POST',body:'fov_scale=1.00&aspect_mode=0'});await fetch('/api/antidowngrade',{method:'POST',body:'sky_fix=0&lod_lock=0&quality_lock=0'});renderCam();toast('Camera & Anti-Downgrade reset');};
+document.getElementById('btnResetCam').onclick=async()=>{state.camera={fov_scale:1,aspect_mode:0};state.sky_fix=0;state.lod_lock=0;state.quality_lock=0;state.config.sky_fix=0;state.config.lod_lock=0;state.config.quality_lock=0;await fetch('/api/camera',{method:'POST',body:'fov_scale=1.00&aspect_mode=0'});await fetch('/api/antidowngrade',{method:'POST',body:'sky_fix=0&lod_lock=0&quality_lock=0'});renderCam();toast('Camera & Anti-Downgrade reset');};
 
 function cfgText(){return Object.entries(state.config).map(([k,v])=>k+'='+v).join('\n');}
 function copyText(txt,msg){if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(()=>toast(msg),()=>fallbackCopy(txt,msg));}else fallbackCopy(txt,msg);}
@@ -561,7 +563,8 @@ async function loadStatus(full=true){
   try{
     const j=await fetch('/api/status').then(r=>r.json());
     document.getElementById('ver').textContent='v'+j.version;
-    const fgAct=j.config&&j.config.fg===1&&j.fg_flips>0;
+    const badFormat=!!(j.game_attached && j.config && j.config.fg && (j.fg_reg_state & 128));
+    const fgAct=j.game_attached&&j.config&&j.config.fg===1&&(j.fg_reg_state&8)&&!badFormat&&j.fg_flips>0;
     const fgMult=(j.config&&j.config.fg_mode===2)?3:2;
     document.getElementById('fps').textContent=j.live_fps>0?(fgAct?(Math.round(j.live_fps)+' \u2192 '+Math.round(j.live_fps*fgMult)+' FPS'):(j.live_fps.toFixed(1)+' FPS')):'-- FPS';
     const te=document.getElementById('tmp');
@@ -579,7 +582,8 @@ async function loadStatus(full=true){
     document.getElementById('sysBar').innerHTML='<span><b>'+mdl+'</b> &middot; '+fw+(j.title_id?' &middot; <b>'+j.title_id+'</b>':'')+' &middot; '+hz+vrrTag+'</span>'+(th?'<span><b>'+th+'</b></span>':'');
     const ftMs=j.fg_avg_dt_us>0?(j.fg_avg_dt_us/1000):(j.live_fps>0?(1000/j.live_fps):0);
     if(ftMs>0){ftHist.push(ftMs);if(ftHist.length>60)ftHist.shift();drawFt();}
-    const fgLbl=j.config&&j.config.fg?(j.config.fg_mode===2?'ON (Smooth 3x)':(j.config.fg_mode===1?'ON (Smooth 2x)':'ON (Low-Latency)')):'OFF';
+    document.getElementById('formatBar').classList.toggle('show',badFormat);
+    const fgLbl=badFormat?'Inactive':j.config&&j.config.fg?j.config.fg_mode===3?'ON (MOTION 2x)':(j.config.fg_mode===2?'ON (Smooth 3x)':(j.config.fg_mode===1?'ON (Smooth 2x)':'ON (Low-Latency)')):'OFF';
     document.getElementById('infoTxt').innerHTML='<span>FrameTime: <b>'+(ftMs>0?ftMs.toFixed(1)+' ms':'--')+'</b> &middot; FG: <b>'+fgLbl+'</b> &middot; Flips: <b>'+(j.fg_flips||0)+'</b> &middot; Skips: <b>'+(j.fg_skips||0)+'</b>'+(j.lfc_rate>=0?' &middot; LFC: <b>rate '+j.lfc_rate+'</b> ('+(j.lfc_changes||0)+')':'')+'</span>'+(j.drs_pct>0?'<span>Scale: <b>'+j.drs_pct+'%</b></span>':'');
     const noFg=j.game_attached&&!j.fg_reg_state?1:0;
     const vrrOn=typeof j.vrr_on==='number'?j.vrr_on:-1;

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "build_profile.h"
 #include "fg_runtime.h"
 #include "fg_sched.h"
 #include "heap_patch.h"
@@ -15,8 +16,10 @@
 #include "patch_data.h"
 #include "proc_io.h"
 #include "vt_bridge.h"
+#include "vt_camera.h"
 #include "vt_config.h"
 #include "vt_mediatile.h"
+#include "vt_timecycle.h"
 
 /* Pull in fg_host.c under HOST_TEST so its pure & proc_io-based helpers are
  * exercised directly under ASan/UBSan without altering CI link flags. */
@@ -53,6 +56,8 @@ _Static_assert(FG_PASS2_END_RVA < VT_TC_CAVE_RVA && FG_PASS2_END_RVA > FG_RT_CAV
 #define MOCK_GOT_OFF      0x00004000u /* 16 KB: FORCE120_GOT_START..FORCE120_GOT_END */
 #define MOCK_PAD_SYM_OFF  0x00008000u /* 8 B:   FG_RT_SYMS_RVA + fn_pad_read_state */
 #define MOCK_CAVE_OFF     0x00009000u /* 8368B: FG_RT_CAVE_MIN_RVA..FG_PASS2_END_RVA */
+#define MOCK_WFIX_CLS47   0x0000c300u /* 64 B:  wfix_classic1_rva (47 B classic weather) */
+#define MOCK_WFIX_CLS4    0x0000c340u /* 16 B:  wfix_classic2_rva (4 B classic weather) */
 
 static uint8_t g_mem[MOCK_SIZE];
 static int g_fail_write_at_call = -1;     /* fail write_mem when call_idx == this */
@@ -94,21 +99,26 @@ static int mock_write(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t
 
 /* ---- Mock proc_io for heap_patch.c and fg_host.c ---- */
 static uint64_t map_mock_addr(uint64_t addr, uint32_t len) {
+    const struct vt_build_profile *prof = vt_profile_get();
     unsigned i;
     uint64_t rva;
     if (addr < MOCK_BASE)
         return addr;
     rva = addr - MOCK_BASE;
     for (i = 0; i < 10; i++) {
-        if (rva == POOL_RVAS[i])
+        if (rva == prof->pool_rvas[i])
             return MOCK_BASE + (uint64_t)i * 8u;
     }
-    if (rva >= FORCE120_GOT_START && rva + len <= FORCE120_GOT_END)
-        return MOCK_BASE + MOCK_GOT_OFF + (rva - FORCE120_GOT_START);
-    if (rva == FG_RT_SYMS_RVA + offsetof(struct fg_rt_syms, fn_pad_read_state) && len <= 8u)
+    if (rva >= prof->got_start_rva && rva + len <= prof->got_end_rva)
+        return MOCK_BASE + MOCK_GOT_OFF + (rva - prof->got_start_rva);
+    if (rva == prof->fg_rt_syms_rva + offsetof(struct fg_rt_syms, fn_pad_read_state) && len <= 8u)
         return MOCK_BASE + MOCK_PAD_SYM_OFF;
-    if (rva >= FG_RT_CAVE_MIN_RVA && rva + len <= FG_PASS2_END_RVA)
-        return MOCK_BASE + MOCK_CAVE_OFF + (rva - FG_RT_CAVE_MIN_RVA);
+    if (rva >= prof->fg_rt_cave_min_rva && rva + len <= prof->fg_pass2_end_rva)
+        return MOCK_BASE + MOCK_CAVE_OFF + (rva - prof->fg_rt_cave_min_rva);
+    if (prof->wfix_classic1_rva && rva == prof->wfix_classic1_rva && len <= 64u)
+        return MOCK_BASE + MOCK_WFIX_CLS47;
+    if (prof->wfix_classic2_rva && rva == prof->wfix_classic2_rva && len <= 16u)
+        return MOCK_BASE + MOCK_WFIX_CLS4;
     return addr;
 }
 
@@ -336,6 +346,15 @@ static void test_pp_flags_abi(void) {
     static const uint32_t refs[]   = { 0u, 1u };
     static const uint32_t bidis[]  = { 0u, 1u, 2u, 3u, 4u };
     size_t is, id, ifo, ir, ib;
+    for (unsigned mode = 0; mode <= 3; mode++) {
+        struct vt_config opts;
+        vt_config_defaults(&opts);
+        opts.fg_mode = mode;
+        opts.fg_enhanced_hud = 1;
+        assert((vt_pack_fg_pp_flags(&opts) >> 25) == (mode == 3 ? 3u : 0u));
+        opts.fg_enhanced_hud = 0;
+        assert((vt_pack_fg_pp_flags(&opts) >> 25) == (mode == 3 ? 1u : 0u));
+    }
 
     for (is = 0; is < sizeof(sharps) / sizeof(sharps[0]); is++) {
         for (id = 0; id < sizeof(dfxs) / sizeof(dfxs[0]); id++) {
@@ -946,6 +965,178 @@ static void test_fg_host_helpers(void) {
 #endif
 }
 
+static void test_profiles_and_classic_weather(void) {
+    int already = 0;
+
+    /* 1. Profile 0 & Profile 1 (01.003.001, #107) invariants + TC & Camera builders */
+    {
+        vt_profile_set(vt_profile_by_index(0));
+        assert(vt_profile_count() >= 2u);
+        const struct vt_build_profile *p0 = vt_profile_by_index(0);
+        const struct vt_build_profile *p1 = vt_profile_by_index(1);
+        assert(p0 != NULL && p1 != NULL);
+
+        uint8_t orig[7], patch[7], cave[160];
+        uint8_t fo[8], fp[8], fc[45], ao[8], ap[8], ac[28];
+        vt_tc_build_hook(p0->vt_tc_hook_rva, p0->tc_cave_rva,
+                         p0->vt_tc_shm_rva, p0->vt_tc_update_rva, p0->vt_tc_render_rva,
+                         p0->vt_tc_var_count, p0->vt_tc_canary_rva,
+                         orig, patch, cave);
+        assert(memcmp(orig, VT_TC_HOOK_ORIG, 7) == 0);
+        assert(memcmp(patch, VT_TC_HOOK_PATCH, 7) == 0);
+        assert(memcmp(cave, VT_TC_CAVE_BYTES, 160) == 0);
+
+        vt_camera_build_hooks(p0->vt_cam_fov_rva, p0->cam_fov_cave_rva,
+                              p0->vt_cam_asp_rva, p0->cam_asp_cave_rva,
+                              p0->vt_cam_shm_rva, p0->vt_cam_asp_stack_disp,
+                              p0->vt_cam_fov_reg_modrm,
+                              fo, fp, fc, ao, ap, ac);
+        assert(memcmp(fo, VT_CAM_FOV_ORIG, 8) == 0);
+        assert(memcmp(fp, VT_CAM_FOV_PATCH, 8) == 0);
+        assert(memcmp(fc, VT_CAM_FOV_CAVE, 45) == 0);
+        assert(memcmp(ao, VT_CAM_ASP_ORIG, 8) == 0);
+        assert(memcmp(ap, VT_CAM_ASP_PATCH, 8) == 0);
+        assert(memcmp(ac, VT_CAM_ASP_CAVE, 28) == 0);
+
+        /* Verify Profile 1 (01.003.001) RELRO (read-only) vs zero-xref PH7 RW .bss scratch */
+        assert(p1->force120_sym_rva >= 0x0a349b50u);
+        assert(p1->vt_drs_scale_rva - p1->force120_sym_rva == 0x20u);
+        assert(p1->fg_rt_ctrl_rva - p1->force120_sym_rva == 0x30u);
+        assert(p1->fg_rt_syms_rva - p1->fg_rt_ctrl_rva == sizeof(struct fg_rt_ctrl));
+        assert(p1->fg_rt_syms_rva - p1->force120_sym_rva == FG_RT_SYMS_RVA - FORCE120_SYM_RVA);
+        assert(p1->fg_rt_syms_rva + sizeof(struct fg_rt_syms) <= 0x0a34c000u);
+        /* Real .data.rel.ro vtable slots (NOT .rela.dyn in PH8!) */
+        assert(p1->taa2u_exec_vtable_rva == 0x0a2a8638u && p1->pssr_exec_vtable_rva == 0x0a2a8598u);
+        assert(p1->taa2u_exec_vtable_rva < 0x0a34c000u && p1->pssr_exec_vtable_rva < 0x0a34c000u);
+        /* All game-writable fields MUST be in PH7 RW .bss (>= 0x0a34c000), after new_array! */
+        assert(p1->new_array_end_rva - p1->new_array_rva == NEW_ARRAY_END_RVA - NEW_ARRAY_RVA);
+        assert(p1->vt_tc_shm_rva == 0x0dba2680u);
+        assert(p1->new_array_end_rva <= p1->vt_tc_shm_rva);
+        assert(p1->vt_tc_shm_rva >= 0x0a34c000u && p1->vt_tc_shm_rva < 0x0e6e1db0u);
+        assert(p1->force120_status_rva == p1->vt_tc_shm_rva + 0x600u);
+        assert(p1->fg_rt_ctx_rva - p1->force120_status_rva == FG_RT_CTX_RVA - FORCE120_STATUS_RVA);
+        assert(p1->fg_rt_ctx_rva - p1->vt_pad_btn_rva == FG_RT_CTX_RVA - VT_PAD_BTN_RVA);
+        assert(p1->g_target_frametime_us_rva - p1->fg_rt_ctx_rva == FG_TARGET_FT_US_RVA - FG_RT_CTX_RVA);
+        assert(p1->lfc_rt_ctx_rva == p1->vt_tc_shm_rva + 0xa00u);
+        assert(p1->fg_pass2_end_rva - p1->fg_rt_cave_min_rva == FG_PASS2_END_RVA - FG_RT_CAVE_MIN_RVA);
+        assert(p1->fg_pass2_end_rva < p1->tc_cave_rva);
+        assert(p1->has_heap_patch == 1u && p1->has_fg_runtime == 1u &&
+               p1->has_weather_classic == 1u && p1->has_camera_hooks == 1u &&
+               p1->has_sky_fix == 1u && p1->has_antidowngrade == 1u);
+        assert(p1->vt_tc_render_rva - p1->vt_tc_update_rva == 0x1700u);
+        assert(p1->vt_tc_var_count == 1411u && p1->vt_tc_idx_mode == 1u);
+        vt_tc_build_hook(p1->vt_tc_hook_rva, p1->tc_cave_rva,
+                         p1->vt_tc_shm_rva, p1->vt_tc_update_rva, p1->vt_tc_render_rva,
+                         p1->vt_tc_var_count, p1->vt_tc_canary_rva,
+                         orig, patch, cave);
+        static const uint8_t p1_orig[7] = { 0x48, 0x8b, 0x05, 0x09, 0xbf, 0xf7, 0x03 };
+        assert(memcmp(orig, p1_orig, 7) == 0);
+        uint32_t vc_003 = (uint32_t)cave[68] | ((uint32_t)cave[69] << 8) |
+                          ((uint32_t)cave[70] << 16) | ((uint32_t)cave[71] << 24);
+        uint32_t stride_003 = (uint32_t)cave[123] | ((uint32_t)cave[124] << 8) |
+                              ((uint32_t)cave[125] << 16) | ((uint32_t)cave[126] << 24);
+        assert(vc_003 == 1411u && stride_003 == 0x1700u);
+
+        /* Verify Profile 1 camera hook builder ([rbp-0xef0] & [r13+0x6e8]) */
+        vt_camera_build_hooks(p1->vt_cam_fov_rva, p1->cam_fov_cave_rva,
+                              p1->vt_cam_asp_rva, p1->cam_asp_cave_rva,
+                              p1->vt_cam_shm_rva, p1->vt_cam_asp_stack_disp,
+                              p1->vt_cam_fov_reg_modrm,
+                              fo, fp, fc, ao, ap, ac);
+        static const uint8_t p1_asp_orig[8] = { 0xc5,0xfa,0x11,0x8d,0x10,0xf1,0xff,0xff };
+        assert(memcmp(ao, p1_asp_orig, 8) == 0);
+        assert(fc[38] == 0x85u); /* [r13 + 0x6e8] */
+        assert(memcmp(ac + 19, p1_asp_orig, 8) == 0);
+
+        /* Profile 1 Timecycle index shift (+4/+5) & Classic 181-cycle weather unlock */
+        vt_profile_set(p1);
+        {
+            struct vt_sliders sl;
+            struct vt_shm shm;
+            vt_sliders_defaults(&sl);
+            sl.no_vignette = 1u;
+            sl.no_grain = 1u;
+            sl.no_ca = 1u;
+            sl.no_lens_dist = 1u;
+            memset(&shm, 0, sizeof(shm));
+            vt_build_shm(&shm, VT_PRESET_STOCK, &sl, 1.0f);
+            assert(shm.enabled == 1u && shm.count == 5u);
+            assert(shm.entries[0].idx == 746u); /* postfx_vignette_intensity (+5) */
+            assert(shm.entries[1].idx == 660u); /* postfx_noise (+5) */
+            assert(shm.entries[2].idx == 827u); /* chrom_aberration_coeff (+5) */
+            assert(shm.entries[3].idx == 828u); /* chrom_aberration_coeff2 (+5) */
+            assert(shm.entries[4].idx == 825u); /* lens_dist_coeff (+5) */
+            assert(vt_tc_map_idx(TC_POSTFX_BLOOM, 1u) == 653u);
+            assert(vt_tc_map_idx(TC_SKY_STARS_ITEN, 1u) == 476u);
+            assert(vt_tc_map_idx(TC_LOD_MULT, 1u) == 1336u);
+        }
+        mock_reset();
+        {
+            uint8_t p1_orig47[47] = {
+                0x48,0x8b,0x74,0xd6,0x08,0x48,0x8d,0x3c,0xbf,0x31,0xd2,0x44,0x0f,0xb7,0x4c,0xfe,
+                0x10,0x41,0xf7,0xf1,0x41,0x89,0x57,0x08,0x4c,0x8b,0x44,0xfe,0x08,0x48,0x8b,0x3d,
+                0x00,0x00,0x00,0x00,0x41,0x8b,0x04,0x90,0x48,0x8d,0x34,0x80,0x8d,0x42,0xff
+            };
+            static const uint8_t p1_orig4[4] = { 0x41,0x8b,0x0c,0x90 };
+            put32le(p1_orig47 + 32, p1->wfix_classic1_disp);
+            memcpy(g_mem + MOCK_WFIX_CLS47, p1_orig47, sizeof(p1_orig47));
+            memcpy(g_mem + MOCK_WFIX_CLS4, p1_orig4, sizeof(p1_orig4));
+            already = 0;
+            assert(apply_weather_classic_fix(13u, MOCK_BASE, 1, &already) == 1);
+            assert(already == 0);
+            assert(apply_weather_classic_fix(13u, MOCK_BASE, 1, &already) == 1);
+            assert(already == 1);
+            assert(apply_weather_classic_fix(13u, MOCK_BASE, 0, NULL) == 1);
+            assert(memcmp(g_mem + MOCK_WFIX_CLS47, p1_orig47, sizeof(p1_orig47)) == 0);
+            assert(memcmp(g_mem + MOCK_WFIX_CLS4, p1_orig4, sizeof(p1_orig4)) == 0);
+        }
+        vt_profile_set(p0);
+    }
+
+    /* 5. Classic 181-cycle weather unlock (weather_fix=1, #108): enable, idempotent,
+     *    live restore to stock, transactional rollback on 2nd-write fault, and config clamp */
+    {
+        static const uint8_t orig47[47] = {
+            0x48,0x8b,0x74,0xd6,0x08,0x48,0x8d,0x3c,0xbf,0x31,0xd2,0x44,0x0f,0xb7,0x4c,0xfe,
+            0x10,0x41,0xf7,0xf1,0x41,0x89,0x57,0x08,0x4c,0x8b,0x44,0xfe,0x08,0x48,0x8b,0x3d,
+            0x63,0xfc,0x2a,0x0c,0x41,0x8b,0x04,0x90,0x48,0x8d,0x34,0x80,0x8d,0x42,0xff
+        };
+        static const uint8_t orig4[4] = { 0x41,0x8b,0x0c,0x90 };
+        struct vt_config cfg;
+        vt_config_defaults(&cfg);
+        assert(cfg.close_fix == 0u);
+        assert(vt_config_set_kv(&cfg, "close_fix", "1") == 0 && cfg.close_fix == 0u);
+        assert(vt_config_set_kv(&cfg, "weather_fix", "6") == 0 && cfg.weather_fix == 1u);
+        assert(vt_config_set_kv(&cfg, "weather_fix", "0") == 0 && cfg.weather_fix == 0u);
+        assert(vt_config_set_kv(&cfg, "weather_fix", "1") == 0 && cfg.weather_fix == 1u);
+
+        mock_reset();
+        memcpy(g_mem + MOCK_WFIX_CLS47, orig47, sizeof(orig47));
+        memcpy(g_mem + MOCK_WFIX_CLS4, orig4, sizeof(orig4));
+        already = 0;
+        assert(apply_weather_classic_fix(14u, MOCK_BASE, 1, &already) == 1);
+        assert(already == 0);
+        assert(memcmp(g_mem + MOCK_WFIX_CLS47, orig47, sizeof(orig47)) != 0);
+        assert(memcmp(g_mem + MOCK_WFIX_CLS4, orig4, sizeof(orig4)) != 0);
+        /* Idempotent re-run */
+        assert(apply_weather_classic_fix(14u, MOCK_BASE, 1, &already) == 1);
+        assert(already == 1);
+        /* Live disable restores stock bytes */
+        assert(apply_weather_classic_fix(14u, MOCK_BASE, 0, NULL) == 1);
+        assert(memcmp(g_mem + MOCK_WFIX_CLS47, orig47, sizeof(orig47)) == 0);
+        assert(memcmp(g_mem + MOCK_WFIX_CLS4, orig4, sizeof(orig4)) == 0);
+
+        /* Fault on 2nd write (0x14e749f) rolls back 0x14e7421 to stock */
+        mock_reset();
+        memcpy(g_mem + MOCK_WFIX_CLS47, orig47, sizeof(orig47));
+        memcpy(g_mem + MOCK_WFIX_CLS4, orig4, sizeof(orig4));
+        g_fail_write_at_call = 1;
+        assert(apply_weather_classic_fix(15u, MOCK_BASE, 1, &already) == 0);
+        assert(memcmp(g_mem + MOCK_WFIX_CLS47, orig47, sizeof(orig47)) == 0);
+        assert(memcmp(g_mem + MOCK_WFIX_CLS4, orig4, sizeof(orig4)) == 0);
+    }
+}
+
 int main(void) {
     test_transactional_hooks();
     test_heap_rollback();
@@ -953,6 +1144,7 @@ int main(void) {
     test_pp_flags_abi();
     test_pause120_and_config_save();
     test_fg_host_helpers();
+    test_profiles_and_classic_weather();
     printf("all hardening, fault-injection & compat tests passed\n");
     return 0;
 }

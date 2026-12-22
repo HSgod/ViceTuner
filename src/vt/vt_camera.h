@@ -32,6 +32,15 @@ extern const uint8_t VT_CAM_ASP_ORIG[8];
 extern const uint8_t VT_CAM_ASP_PATCH[8];
 extern const uint8_t VT_CAM_ASP_CAVE[28];
 
+void  vt_camera_build_hooks(uint32_t fov_rva, uint32_t fov_cave_rva,
+                            uint32_t asp_rva, uint32_t asp_cave_rva,
+                            uint32_t cam_shm_rva, int32_t asp_stack_disp,
+                            uint8_t fov_reg_modrm,
+                            uint8_t out_fov_orig[8], uint8_t out_fov_patch[8],
+                            uint8_t out_fov_cave[45],
+                            uint8_t out_asp_orig[8], uint8_t out_asp_patch[8],
+                            uint8_t out_asp_cave[28]);
+
 void  vt_camera_defaults(struct vt_camera_cfg *cam);
 void  vt_camera_clamp(struct vt_camera_cfg *cam);
 float vt_camera_aspect_value(uint32_t aspect_mode);

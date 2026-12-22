@@ -52,8 +52,8 @@
 struct fg_rt_ctrl {
     uint32_t fg_paused;        /* +0x00: 0 = active, 1 = paused live (no restart) */
     uint32_t atw_disabled;     /* +0x04: 0 = ATW active (default), 1 = ATW off live */
-    uint32_t fg_mode;          /* +0x08: 0 = Low-Latency (N+0.5), 1 = Smooth (N-1<->N) */
-    uint32_t pp_flags;         /* +0x0c: [7:0]=sharp, [15:8]=depth_fx, [23:16]=dof_focus, [24]=reflex */
+    uint32_t fg_mode;          /* +0x08: 0 = Low-Latency (N+0.5), 1 = Smooth 2x, 2 = Smooth 3x, 3 = MOTION 2x */
+    uint32_t pp_flags;         /* +0x0c: [7:0]=sharp, [15:8]=depth_fx, [23:16]=dof_focus, [24]=reflex, [25]=motion, [26]=enhanced HUD */
 };
 _Static_assert(sizeof(struct fg_rt_ctrl) == 16, "fg_rt_ctrl must be 16 bytes");
 
@@ -65,6 +65,27 @@ _Static_assert(sizeof(struct fg_rt_ctrl) == 16, "fg_rt_ctrl must be 16 bytes");
 #define FG_BUFFER_REGISTERED   0x08u
 #define FG_BUFFER_REREGISTERED 0x20u
 #define FG_BUFFER_SDR          0x40u /* 8-bit SDR swapchain (8_8_8_8_UNORM vs 10-bit HDR) */
+
+#define FG_BUFFER_UNSUPPORTED  0x80u
+
+/* VideoOut attribute 2 is 80 bytes. On PS5 the high byte of the format
+ * at +0x20 identifies the layout. Lower flags vary independently of it.
+ * Never infer the layout from alpha: opaque SDR and HDR both have bits 31:30 set. */
+static inline uint32_t fg_swap_flags(const void *attr) {
+    uint8_t format = attr ? ((const uint8_t *)attr)[0x27] : 0u;
+    if (format == 0x80u) return FG_BUFFER_SDR;
+    if (format == 0x81u) return 0u;
+    return FG_BUFFER_UNSUPPORTED;
+}
+
+/* Shader flags 19:21 apply only to the 2x midpoint, never the real
+ * post-processing pass or either phase of Smooth 3x. Bit 3 selects a buffer. */
+static inline uint32_t fg_shader_flags(uint32_t phase, uint32_t pp, uint32_t sdr) {
+    uint32_t word = (phase & 3u) | ((phase & 4u) << 16) | ((pp << 8) & 0xff03ff00u);
+    if ((phase & 7u) == 1u && (pp & (1u << 25)))
+        word |= ((pp >> 6) & 0x180000u) | (sdr ? 0u : (1u << 21));
+    return word;
+}
 
 /* Immutable function-pointer & config table placed in RELRO padding (0xa3eda40,
  * untouched by crt0 .bss zeroing). */

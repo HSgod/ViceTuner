@@ -21,7 +21,10 @@ struct vt_patch_site {
 #define VT_QUALITY_LOCK_COUNT 23u
 
 extern const struct vt_patch_site VT_SKY_FIX_SITES[VT_SKY_FIX_COUNT];
+extern const struct vt_patch_site VT_SKY_FIX_SITES_003[VT_SKY_FIX_COUNT];
 extern const struct vt_patch_site VT_LOD_LOCK_SITES[VT_LOD_LOCK_COUNT];
+extern const struct vt_patch_site VT_LOD_LOCK_SITES_003[VT_LOD_LOCK_COUNT];
 extern const struct vt_patch_site VT_QUALITY_LOCK_SITES[VT_QUALITY_LOCK_COUNT];
+extern const struct vt_patch_site VT_QUALITY_LOCK_SITES_003[VT_QUALITY_LOCK_COUNT];
 
 #endif /* VT_ANTIDOWNGRADE_H */

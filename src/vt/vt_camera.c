@@ -69,6 +69,56 @@ const uint8_t VT_CAM_ASP_CAVE[28] = {
     0xc3
 };
 
+static void cam_put32le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+void vt_camera_build_hooks(uint32_t fov_rva, uint32_t fov_cave_rva,
+                           uint32_t asp_rva, uint32_t asp_cave_rva,
+                           uint32_t cam_shm_rva, int32_t asp_stack_disp,
+                           uint8_t fov_reg_modrm,
+                           uint8_t out_fov_orig[8], uint8_t out_fov_patch[8],
+                           uint8_t out_fov_cave[45],
+                           uint8_t out_asp_orig[8], uint8_t out_asp_patch[8],
+                           uint8_t out_asp_cave[28]) {
+    if (out_fov_orig)
+        memcpy(out_fov_orig, VT_CAM_FOV_ORIG, 8);
+    if (out_fov_patch) {
+        out_fov_patch[0] = 0xe8;
+        cam_put32le(out_fov_patch + 1, (uint32_t)((int32_t)fov_cave_rva - (int32_t)(fov_rva + 5u)));
+        out_fov_patch[5] = 0x90;
+        out_fov_patch[6] = 0x90;
+        out_fov_patch[7] = 0x90;
+    }
+    if (out_fov_cave) {
+        memcpy(out_fov_cave, VT_CAM_FOV_CAVE, sizeof(VT_CAM_FOV_CAVE));
+        cam_put32le(out_fov_cave + 11, (uint32_t)((int32_t)cam_shm_rva - (int32_t)(fov_cave_rva + 16u)));
+        cam_put32le(out_fov_cave + 22, (uint32_t)((int32_t)cam_shm_rva - (int32_t)(fov_cave_rva + 26u)));
+        out_fov_cave[38] = fov_reg_modrm;
+    }
+    if (out_asp_orig) {
+        memcpy(out_asp_orig, VT_CAM_ASP_ORIG, 8);
+        cam_put32le(out_asp_orig + 4, (uint32_t)asp_stack_disp);
+    }
+    if (out_asp_patch) {
+        out_asp_patch[0] = 0xe8;
+        cam_put32le(out_asp_patch + 1, (uint32_t)((int32_t)asp_cave_rva - (int32_t)(asp_rva + 5u)));
+        out_asp_patch[5] = 0x90;
+        out_asp_patch[6] = 0x90;
+        out_asp_patch[7] = 0x90;
+    }
+    if (out_asp_cave) {
+        uint32_t asp_shm_rva = cam_shm_rva + 4u;
+        memcpy(out_asp_cave, VT_CAM_ASP_CAVE, sizeof(VT_CAM_ASP_CAVE));
+        cam_put32le(out_asp_cave + 3,  (uint32_t)((int32_t)asp_shm_rva - (int32_t)(asp_cave_rva + 8u)));
+        cam_put32le(out_asp_cave + 14, (uint32_t)((int32_t)asp_shm_rva - (int32_t)(asp_cave_rva + 18u)));
+        cam_put32le(out_asp_cave + 23, (uint32_t)asp_stack_disp);
+    }
+}
+
 void vt_camera_defaults(struct vt_camera_cfg *cam) {
     memset(cam, 0, sizeof(*cam));
     cam->fov_scale   = 1.00f;

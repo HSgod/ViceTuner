@@ -21,7 +21,6 @@ low_volumetric=0
 lod_scale=0
 low_bvh=0
 base_highres=0
-close_fix=1
 weather_fix=0
 fg=0
 fg_mode=1
@@ -55,7 +54,8 @@ no_lens_dist=0
 | **`output_res`** | `0` / `1440` / `1080` | `0` | *(Experimental)* Changes output resolution (`0` = 4K, `1440` = 1440p, `1080` = 1080p) instead of upscaling to 4K. Keep PS5 System HDR and in-game HDR matched (or PS5 HDR set to *On When Supported*) when using `1080` on a 4K TV to avoid a 1/4-screen viewport crop. |
 | **`motion_blur`** | `0` / `1` | `1` | `[LIVE]` `1` = stock; `0` = disables motion blur for sharper motion (recommended with `fg=1` or `res_pct=50`). |
 | **`fg`** | `0` / `1` | `0` | `1` = native PS5 GPU **Frame Generation** (64 MB RAM, auto HDR & SDR) for `30 -> 60`, `30 -> 90`, `40 -> 80`, or `40 -> 120 FPS`. **Must be enabled (`fg=1`) before launching GTAVI** so ViceTuner can reserve 64 MB from the Main Pool and register the 3rd and 4th swapchain buffers (`buf[2]` & `buf[3]`) at boot; once launched with `fg=1`, pausing/resuming FG and switching modes apply live in Web UI (**Quick** / **Tuning -> Frame Generation & Post-FX**). |
-| **`fg_mode`** | `0` / `1` / `2` | `1` | `[LIVE]` Frame Generation mode: `1` = **Smooth 2x** *(default, bidirectional `N-1 <-> N`, cleanest for `30 -> 60` & `40 -> 80 FPS`)*; `0` = **Low-Latency 2x** *(forward `N+0.5` + DualSense ATW, 0 ms holdback)*; `2` = **Smooth 3x** *(`30 -> 90` & `40 -> 120 FPS` on 120 Hz, auto-falls back to 2x on 60 Hz or when adaptive base frame times exceed `36 ms`)*. |
+| **`fg_mode`** | `0` / `1` / `2` / `3` | `1` | `[LIVE]` Frame Generation mode: `1` = **Smooth 2x** *(default, bidirectional `N-1 <-> N`, cleanest for `30 -> 60` & `40 -> 80 FPS`)*; `0` = **Low-Latency 2x** *(forward `N+0.5` + DualSense ATW, 0 ms holdback)*; `3` = **MOTION 2x** (five depth samples and adaptive blending), `2` = **Smooth 3x** *(`30 -> 90` & `40 -> 120 FPS` on 120 Hz, auto-falls back to 2x on 60 Hz or when adaptive base frame times exceed `36 ms`)*. |
+| **`fg_enhanced_hud`** | `0` / `1` | `0` | `[LIVE]` Protect translucent HUD pixels in MOTION 2x only. |
 | **`fg_sharpness`** | `0`–`100` | `0` | `[LIVE]` Requires active `fg=1`. Native PS5 Oberon (`gfx1013`) RIS-style **Motion-Aware RCAS Sharpening** (`0` = OFF, `35`–`50` recommended to counter bilinear softness at `res_pct=50`). Runs uniformly on both real and generated frames in Smooth 2x (zero flicker between frames; 0 ms cost when OFF). |
 | **`fg_depth_fx`** | `0` / `1` / `2` | `0` | `[LIVE]` Requires active `fg=1`. Depth-Based PS5 GPU Effects using GTA VI's live `R32_FLOAT` reversed-Z depth buffer: `0` = OFF, `1` = **Foreground-Only RCAS** *(requires `fg_sharpness > 0`; sharpens character/vehicles without distant sky/foliage shimmer — note: high `fg_sharpness` `50+` with `fg_depth_fx=1` can accentuate character silhouette edges during pans; use `20`–`35` or `fg_depth_fx=0` for the cleanest outline)*, `2` = **Depth DoF** *(cinematic photo-mode background bokeh)*. |
 | **`fg_dof_focus`** | `0`–`100` | `50` | `[LIVE]` Reversed-Z focal plane distance for `fg_depth_fx=2` (`20` = Very Near close-up, `50` = Balanced, `80` = Far). |
@@ -106,8 +106,7 @@ All options below default to **`0`** and require loading the payload **before** 
 
 | Option | Values | Default | What it does |
 | --- | --- | --- | --- |
-| **`close_fix`** | `0` / `1` | `1` | Prevents **`CE-108255-1`** when closing the game (`1` = enabled by default). |
-| **`weather_fix`** | `0`–`5` | `0` | `[LIVE]` Chapter-aware **Dynamic Weather** controller: `1` = `Auto (Chapter)`, `2` = `Foggy Cycle`, `3` = `Rainy Cycle`, `4` = `Sunny Cycle`, `5` = `Stormy Cycle`. Switches the active seasonal weather cycle, so weather changes **gradually over a few minutes** rather than instantaneously. |
+| **`weather_fix`** | `0` / `1` | `0` | `[LIVE]` **Dynamic Weather (All 181 Cycles)**: unlocks all 181 random weather cycles without story lock (zero code cave, works on `01.000–01.003.001`, reversible live). |
 | **`preset`** | `0`–`15` | `0` | Startup Timecycle ReShade preset (`0` = Stock, `1`–`15` = ViceTuner visual profiles). |
 | **`drs`** | `0` / `30` / `40` / `60` | `0` | `[LIVE]` Dynamic Resolution Scaling (`TAA2U` & `PSSR`) — smoothly lowers internal render `%` within the boot VRAM ceiling (down to `45%`) to hold the target FPS (clamped to `<= fps`); requires `res_pct > 0`. Note: while DRS actively scales below boot `res_pct`, planar mirror reflections may temporarily appear offset or dark until resolution scales back up. |
 | **`lod_lock`** | `0` / `1` | `0` | `[LIVE]` Anti-Downgrade: prevents dynamic LOD distance drops during fast movement. **Trade-off:** less pop-in, but when driving fast the game may briefly slow its clock while streaming catches up (the car and the world slow down for ~1–2 s). Measured on a PS5 Pro, 13.60, 01.002.001: with the `lod_mult` values at `1.0`, the game's time step dropped to ~1.2 ms for ~2 s while frames stayed at 40/s; with the stock LOD on the same roads it did not happen. See [Anti-Downgrade field notes](#anti-downgrade-field-notes-ps5-pro-1360). |
@@ -120,7 +119,7 @@ All options below default to **`0`** and require loading the payload **before** 
 | **`web_port`** | `1024`–`65535` | `6160` | TCP port for the built-in ViceTuner Web UI (`http://<PS5-IP>:<web_port>`). |
 
 > **DualSense In-Game Shortcuts (`L1 + R1` held, `L2`/`R2` released):** Works across FrameGen, VRR LFC, and native modes (60 Hz & 120 Hz) without opening the Web UI (toggleable live via **DualSense Shortcuts** / `shortcuts=0` in **Tuning -> Graphics, Memory & Extras** when entering phone cheat codes):
-> * **`L1 + R1 + D-Pad Up`:** Cycle **FrameGen Mode** (`Low-Latency 2x -> Smooth 2x -> Smooth 3x` on 120 Hz, or `Low-Latency 2x <-> Smooth 2x` on 60 Hz) live.
+> * **`L1 + R1 + D-Pad Up`:** Cycle **FrameGen Mode** (`Low-Latency 2x -> Smooth 2x -> MOTION 2x -> Smooth 3x` on 120 Hz, or `Low-Latency 2x -> Smooth 2x -> MOTION 2x` on 60 Hz) live.
 > * **`L1 + R1 + D-Pad Down`:** Toggle **Minigame Mode (30 FPS)** on/off.
 > * **`L1 + R1 + D-Pad Left / Right`:** Cycle all **16 ReShade presets** live.
 > * **`L1 + R1 + R3`:** Cycle **live Render Scale `%`** in 5% steps from `45%` up to your boot `res_pct` ceiling (requires `res_pct > 0` at launch).

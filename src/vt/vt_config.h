@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VT_VERSION      "2.4.0"
+#define VT_VERSION      "2.4.1"
 #define VT_DATA_DIR     "/data/vicetuner"
 #define VT_CONFIG_PATH  "/data/vicetuner/config.txt"
 #define VT_LEGACY_PATH  "/data/gtavi-unlockfps/fps.txt"
@@ -28,10 +28,11 @@ struct vt_config {
     uint32_t lod_scale;       /* 0 = stock, 25..150 */
     uint32_t low_bvh;         /* 0/1 */
     uint32_t motion_blur;     /* 0/1 (default 1) */
-    uint32_t close_fix;       /* 0/1 (default 1) */
-    uint32_t weather_fix;     /* 0=off, 1=auto(chapter), 2=winter, 3=spring, 4=summer, 5=autumn */
+    uint32_t close_fix;       /* deprecated (always 0; fixed natively in 01.003) */
+    uint32_t weather_fix;     /* 0=off, 1=Dynamic Weather (All 181 Cycles, zero code cave) */
     uint32_t fg;              /* 0 = off, 1 = FrameGen (2, v2.0.0's VRR LFC, is read as lfc=1) */
-    uint32_t fg_mode;         /* 0 = Low-Latency 2x, 1 = Smooth 2x, 2 = Smooth 3x (40->120 Hz) */
+    uint32_t fg_mode;         /* 0 = Low-Latency 2x, 1 = Smooth 2x, 2 = Smooth 3x, 3 = MOTION 2x */
+    uint32_t fg_enhanced_hud; /* opt-in, MOTION only */
     uint32_t fg_sharpness;    /* 0..100: Native PS5 GPU RCAS sharpening on generated frames */
     uint32_t fg_depth_fx;     /* 0 = off, 1 = foreground-only RCAS, 2 = depth-aware Photo DoF */
     uint32_t fg_dof_focus;    /* 0..100: reversed-Z focal plane distance for Depth DoF (default 50) */

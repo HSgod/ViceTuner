@@ -1,5 +1,6 @@
 /* vt_timecycle.c -- Verified 5-byte Timecycle hook, presets & live override builder. */
 #include "vt_timecycle.h"
+#include "build_profile.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -45,6 +46,48 @@ const uint8_t VT_TC_CAVE_BYTES[160] = {
     0x41, 0x5b, 0x41, 0x5a, 0x41, 0x58, 0x5a, 0x59, 0x48, 0x8b, 0x05, 0x09,
     0xeb, 0x47, 0x01, 0xc3
 };
+
+static void tc_put32le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+void vt_tc_build_hook(uint32_t hook_rva, uint32_t cave_rva,
+                      uint32_t shm_rva, uint32_t update_rva, uint32_t render_rva,
+                      uint32_t var_count, uint32_t canary_rva,
+                      uint8_t out_orig[7], uint8_t out_patch[7], uint8_t out_cave[160]) {
+    if (out_orig) {
+        out_orig[0] = 0x48;
+        out_orig[1] = 0x8b;
+        out_orig[2] = 0x05;
+        tc_put32le(out_orig + 3, (uint32_t)((int32_t)canary_rva - (int32_t)(hook_rva + 7u)));
+    }
+    if (out_patch) {
+        out_patch[0] = 0xe8;
+        tc_put32le(out_patch + 1, (uint32_t)((int32_t)cave_rva - (int32_t)(hook_rva + 5u)));
+        out_patch[5] = 0x90;
+        out_patch[6] = 0x90;
+    }
+    if (out_cave) {
+        memcpy(out_cave, VT_TC_CAVE_BYTES, sizeof(VT_TC_CAVE_BYTES));
+        tc_put32le(out_cave + 11,  (uint32_t)((int32_t)shm_rva    - (int32_t)(cave_rva + 15u)));
+        tc_put32le(out_cave + 46,  (uint32_t)((int32_t)update_rva - (int32_t)(cave_rva + 50u)));
+        tc_put32le(out_cave + 68,  var_count ? var_count : VT_TC_VAR_COUNT);
+        tc_put32le(out_cave + 123, render_rva - update_rva);
+        tc_put32le(out_cave + 155, (uint32_t)((int32_t)canary_rva - (int32_t)(cave_rva + 159u)));
+    }
+}
+
+uint16_t vt_tc_map_idx(uint16_t idx, uint8_t idx_mode) {
+    /* 01.003.001 JOAAT table (0x09da7924, 1411 vars): +4 for [100..599], +5 for [600..]. */
+    if (idx_mode == 1u) {
+        if (idx >= 600u) return (uint16_t)(idx + 5u);
+        if (idx >= 100u) return (uint16_t)(idx + 4u);
+    }
+    return idx;
+}
 
 static const char *const PRESET_NAMES[VT_PRESET_COUNT] = {
     "Stock",
@@ -264,7 +307,7 @@ int vt_sliders_to_json(const struct vt_sliders *sl, char *buf, size_t cap) {
 
 static void shm_push(struct vt_shm *shm, uint16_t idx, uint16_t mode, float val) {
     if (shm->count >= VT_TC_MAX_ENTRIES) return;
-    shm->entries[shm->count].idx  = idx;
+    shm->entries[shm->count].idx  = vt_tc_map_idx(idx, vt_profile_get()->vt_tc_idx_mode);
     shm->entries[shm->count].mode = mode;
     shm->entries[shm->count].val  = val;
     shm->count++;

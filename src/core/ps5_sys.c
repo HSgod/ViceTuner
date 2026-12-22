@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -255,6 +256,53 @@ int eboot_base(uint32_t pid, uint64_t *base) {
 #else
     (void)pid; (void)base;
     return -1;
+#endif
+}
+
+int verify_rw_scratch_page(uint32_t pid, uint64_t base, uint32_t rva, uint32_t size) {
+#ifndef HOST_TEST
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+    size_t vm_sz = 0;
+    uint8_t *vm_buf, *ptr;
+    uint64_t want_lo = base + (uint64_t)rva;
+    uint64_t want_hi = want_lo + (uint64_t)size;
+    int found = 0, ok = 0;
+
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return 1; /* transient sysctl failure: do not block boot */
+    vm_sz += vm_sz / 4u + 4096u;
+    vm_buf = (uint8_t *)malloc(vm_sz);
+    if (!vm_buf)
+        return 1;
+    if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) != 0) {
+        free(vm_buf);
+        return 1;
+    }
+    for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+        struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+        if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        if (want_lo >= kv->kve_start && want_hi <= kv->kve_end) {
+            uint32_t prot = (uint32_t)kv->kve_protection;
+            found = 1;
+            ok = ((prot & (KVME_PROT_READ | KVME_PROT_WRITE)) == (KVME_PROT_READ | KVME_PROT_WRITE)) &&
+                 !(prot & KVME_PROT_EXEC);
+            logmsg(ok ? "INFO" : "WARN",
+                   "scratch: 0x%x %s (VMA [0x%llx..0x%llx] prot=0x%x)",
+                   rva, ok ? "RW verified" : "NOT writable",
+                   (unsigned long long)kv->kve_start,
+                   (unsigned long long)kv->kve_end, prot);
+            break;
+        }
+    }
+    free(vm_buf);
+    if (!found)
+        logmsg("WARN", "scratch: 0x%x not inside any mapped VMA", rva);
+    return found && ok;
+#else
+    (void)pid; (void)base; (void)rva; (void)size;
+    return 1;
 #endif
 }
 

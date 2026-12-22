@@ -96,12 +96,7 @@ static const uint32_t POOL_RVAS[10] = {
 #define BASE_HEAP2_ADD_MED    0x10000000ull /* +256 MB */
 #define BASE_HEAP2_ADD_HI     0x20000000ull /* +512 MB */
 
-/* Close-game CE-108255-1 fix (close_fix=1, default ON):
- * Full bypass of the synchronous SAVEDATAA00 / SPACECHECK00.dat probe at 0x65742c0. */
-#define DEFAULT_CLOSE_FIX      1u
-/* Dynamic weather cycle fix (weather_fix=1):
- * Bypasses broken 01.002.001 calendar forecast (0x53bb0f0) so CWeather uses the
- * native Leonida regional dynamic weather cycle instead of staying stuck on sunny. */
+/* Dynamic weather cycle unlock (weather_fix=1: All 181 cycles, zero code cave): */
 #define DEFAULT_WEATHER_FIX    0u
 
 /* Motion blur toggle (motion_blur=1 stock default, 0 = off): */
@@ -162,12 +157,6 @@ static const uint32_t POOL_RVAS[10] = {
 #define PRO_RT_HALF3_LEN    6u
 #define PRO_RT_HALF4_RVA    0x2998c33u /* mov edi, dword ptr [rax + 0x464]  (6 bytes)  */
 #define PRO_RT_HALF4_LEN    6u
-
-/* Close-game CE-108255-1 fix: full bypass of SAVEDATAA00/SPACECHECK00.dat probe: */
-#define CLOSE_FIX_RVA       0x65742c0u /* lea rbx, [rbp - 0x1ac]            (7 bytes)  */
-#define CLOSE_FIX_LEN       7u
-#define WEATHER_FIX_RVA     0x53bb0f0u /* CWeatherForecast::GetForecastForDate (3B)    */
-#define WEATHER_FIX_LEN     3u
 
 /* PS5 Pro PSSR -> TAA2U switch (clears PSSR capability bit 0x10 in 0xb3d212c): */
 #define PRO_TAA2U_RVA       0x2afc2c9u /* call qword ptr [rax + 0x10]       (3 bytes)  */
@@ -444,22 +433,6 @@ static const uint8_t __attribute__((unused)) PRO_RT_HALF_CTX[64] = {
     0x8b,0x87,0xf8,0x01,0x00,0x00,0x44,0x8b,0x8f,0xfc,0x01,0x00,0x00,0x4c,0x8d,0x35
 };
 
-/* 64-byte context for SPACECHECK00.dat probe entry (site at +32, len 7): */
-static const uint8_t __attribute__((unused)) CLOSE_FIX_CTX[64] = {
-    0x88,0x01,0x00,0x00,0x4c,0x8b,0x25,0xfd,0x5c,0xe7,0x03,0x49,0x8b,0x04,0x24,0x48,
-    0x89,0x45,0xd0,0x80,0x3d,0xfa,0x7d,0xae,0x05,0x00,0x0f,0x84,0x89,0x02,0x00,0x00,
-    0x48,0x8d,0x9d,0x54,0xfe,0xff,0xff,0x48,0x89,0xdf,0xe8,0x71,0x27,0x9f,0x02,0x8b,
-    0x03,0x4c,0x8d,0xbd,0x5c,0xfe,0xff,0xff,0x49,0xbd,0x53,0x41,0x56,0x45,0x44,0x41
-};
-
-/* 64-byte context for CWeatherForecast::GetForecastForDate at 0x53bb0f0 (site at +32, len 3): */
-static const uint8_t __attribute__((unused)) WEATHER_FIX_CTX[64] = {
-    0x45,0x31,0xed,0xe9,0xbe,0xfd,0xff,0xff,0x45,0x31,0xff,0xe9,0x12,0xff,0xff,0xff,
-    0xe8,0x1b,0xd9,0xba,0x03,0x0f,0x0b,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,
-    0x55,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x8b,0x05,0xc8,0xbf,0x3d,0x08,
-    0x48,0x89,0xd1,0x4c,0x8b,0x05,0xae,0xbf,0x3d,0x08,0x8b,0x15,0xbc,0xbf,0x3d,0x08
-};
-
 /* 64-byte context for PSSR capability flag call in 0x2afc290 (site at +32, len 3): */
 static const uint8_t __attribute__((unused)) PRO_TAA2U_CTX[64] = {
     0x48,0x89,0x45,0xe8,0xc7,0x03,0x00,0x00,0x00,0x00,0xe8,0x98,0xff,0xff,0xff,0x48,
@@ -571,12 +544,19 @@ static const uint8_t __attribute__((unused)) MOTION_BLUR2_CTX[64] = {
 };
 
 
-static inline void build_force120_cave(uint8_t out[sizeof(FORCE120_CAVE)], uint32_t cave_rva) {
+static inline void build_force120_cave_ex(uint8_t out[sizeof(FORCE120_CAVE)],
+                                          uint32_t cave_rva,
+                                          uint32_t sym_rva,
+                                          uint32_t status_rva) {
     memcpy(out, FORCE120_CAVE, sizeof(FORCE120_CAVE));
-    put32le(out + 10,   (uint32_t)((int32_t)FORCE120_SYM_RVA    - (int32_t)(cave_rva + 14u)));
-    put32le(out + 0x48, (uint32_t)((int32_t)FORCE120_STATUS_RVA - (int32_t)(cave_rva + 0x50u)));
-    put32le(out + 0x54, (uint32_t)((int32_t)FORCE120_STATUS_RVA - (int32_t)(cave_rva + 0x59u)));
-    put32le(out + 0x5d, (uint32_t)((int32_t)FORCE120_STATUS_RVA - (int32_t)(cave_rva + 0x65u)));
+    put32le(out + 10,   (uint32_t)((int32_t)sym_rva    - (int32_t)(cave_rva + 14u)));
+    put32le(out + 0x48, (uint32_t)((int32_t)status_rva - (int32_t)(cave_rva + 0x50u)));
+    put32le(out + 0x54, (uint32_t)((int32_t)status_rva - (int32_t)(cave_rva + 0x59u)));
+    put32le(out + 0x5d, (uint32_t)((int32_t)status_rva - (int32_t)(cave_rva + 0x65u)));
+}
+
+static inline void build_force120_cave(uint8_t out[sizeof(FORCE120_CAVE)], uint32_t cave_rva) {
+    build_force120_cave_ex(out, cave_rva, FORCE120_SYM_RVA, FORCE120_STATUS_RVA);
 }
 
 #endif /* PATCH_DATA_H */

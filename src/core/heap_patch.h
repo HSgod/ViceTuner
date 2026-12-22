@@ -20,7 +20,6 @@ int write_main_pool(uint32_t pid, uint64_t base, uint64_t pool_new, const char *
 int apply_highres_heap(uint32_t pid, uint64_t base, uint32_t heap_pages, uint32_t fg_enabled);
 int apply_base_highres_heap(uint32_t pid, uint64_t base, uint32_t base_highres,
                             uint32_t res_pct, uint32_t fg_enabled);
-int apply_weather_cycle_fix(uint32_t pid, uint64_t base, int *already);
-void weather_chapter_tick(uint32_t pid, uint64_t base, uint32_t mode);
+int apply_weather_classic_fix(uint32_t pid, uint64_t base, int enable, int *already);
 
 #endif /* HEAP_PATCH_H */
