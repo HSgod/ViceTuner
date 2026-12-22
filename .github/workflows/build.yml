@@ -33,8 +33,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 llvm-18-dev make wget unzip
-          wget -q -O /tmp/sdk.zip https://github.com/ps5-payload-dev/sdk/releases/download/v0.43/ps5-payload-sdk.zip
-          echo "a9cc9929f21b2b2c5d5b309f3bab4997067c45281c0622cf4838b1aecba66fcb  /tmp/sdk.zip" | sha256sum -c -
+          wget -q -O /tmp/sdk.zip https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip
+          echo "2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2  /tmp/sdk.zip" | sha256sum -c -
           sudo unzip -q -d /opt /tmp/sdk.zip
 
       - name: Run host unit & fault-injection tests
