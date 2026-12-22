@@ -15,6 +15,7 @@
 #include "lfc_runtime.h"
 #include "patch_data.h"
 #include "proc_io.h"
+#include "skip_intro.h"
 #include "vt_bridge.h"
 #include "vt_camera.h"
 #include "vt_config.h"
@@ -1137,7 +1138,35 @@ static void test_profiles_and_classic_weather(void) {
     }
 }
 
+static void test_skip_intro(void) {
+    const uint32_t rva = 0x500;
+    uint8_t stock[29];
+    mock_reset();
+    memset(stock, 0xcc, sizeof(stock));
+    memcpy(stock + 13, (uint8_t[]){0xe9,0x4b,0xe8,0xff,0xff}, 5);
+    uint8_t *slot = g_mem + rva - 13;
+    memcpy(slot, stock, sizeof(stock));
+    slot[0] = 0;
+    assert(!apply_skip_intro(1, MOCK_BASE, rva) && !g_write_calls);
+    slot[0] = 0xcc;
+    slot[13] = 0;
+    assert(!apply_skip_intro(1, MOCK_BASE, rva) && !g_write_calls);
+    for (int i = 0; i < 2; i++) {
+        mock_reset();
+        memcpy(slot, stock, sizeof(stock));
+        g_corrupt_write_at_call = i;
+        assert(!apply_skip_intro(1, MOCK_BASE, rva));
+        assert(!memcmp(slot, stock, sizeof(stock)));
+    }
+    mock_reset();
+    memcpy(slot, stock, sizeof(stock));
+    assert(apply_skip_intro(1, MOCK_BASE, rva));
+    assert(slot[0] == 0xc7 && slot[13] == 0x81 && g_write_calls == 2);
+    assert(apply_skip_intro(1, MOCK_BASE, rva) && g_write_calls == 2);
+}
+
 int main(void) {
+    test_skip_intro();
     test_transactional_hooks();
     test_heap_rollback();
     test_compat_layer();

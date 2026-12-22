@@ -38,6 +38,7 @@
 #include <unistd.h>
 #include "fg_runtime.h"
 #include "build_profile.h"
+#include "skip_intro.h"
 #include "patch_data.h"
 #include "proc_io.h"
 #include "ps5_sys.h"
@@ -1160,6 +1161,14 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     const struct vt_build_profile *prof = vt_profile_get();
     logmsg("OK", "GTAVI verified: %s pid %u base 0x%llx (profile: %s)", titleid, pid,
            (unsigned long long)base, prof->name);
+    if (g_cfg.skip_intro) {
+        if (already_open || !*frozen)
+            logmsg("INFO", "skip_intro: launch the game after ViceTuner to skip the logo");
+        else if (apply_skip_intro(pid, base, prof->intro_logo_rva))
+            logmsg("OK", "skip_intro: Rockstar logo patch active");
+        else
+            logmsg("WARN", "skip_intro: logo patch unavailable for %s", prof->name);
+    }
     int rw_scratch_ok = verify_rw_scratch_page(pid, base, prof->vt_tc_shm_rva, 0x1000u);
 
     heap_reset_op_state();
@@ -1411,7 +1420,7 @@ static int need_fast_poll(void) {
 }
 
 static int need_early_freeze(void) {
-    return need_fast_poll() || g_cfg.refresh_hz != REFRESH_HZ_60 || g_cfg.output_res != 0 ||
+    return need_fast_poll() || g_cfg.skip_intro || g_cfg.refresh_hz != REFRESH_HZ_60 || g_cfg.output_res != 0 ||
            g_cfg.pro_rt_half != 0 || g_cfg.pro_taa2u != 0 || g_cfg.low_shadows != 0 ||
            g_cfg.low_reflections != 0 || g_cfg.low_volumetric != 0 || g_cfg.lod_scale != 0 ||
            g_cfg.low_bvh != 0 || g_cfg.motion_blur == 0 || g_cfg.fg != 0 || g_cfg.weather_fix != 0;

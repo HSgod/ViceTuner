@@ -125,6 +125,8 @@ int main(void) {
         char json[1024];
         const char *tmp_cfg = "/tmp/vt_test_config.txt";
         vt_config_defaults(&cfg);
+        assert(cfg.skip_intro == 0);
+        assert(vt_config_set_kv(&cfg, "skip_intro", "2") == 0 && cfg.skip_intro == 1);
         assert(cfg.fps == 60u && cfg.fg == 0u && cfg.web_port == 6160u);
         assert(vt_config_set_kv(&cfg, "fps", "30") == 0 && cfg.fps == 30u);
         assert(vt_config_set_kv(&cfg, "fps", "999") == 0 && cfg.fps == 120u);
@@ -146,11 +148,14 @@ int main(void) {
         assert(vt_config_save(&cfg, tmp_cfg) == 0);
         vt_config_defaults(&cfg2);
         assert(vt_config_load(&cfg2, tmp_cfg) == 0);
+        assert(cfg2.skip_intro == 1);
         assert(cfg2.fg_mode == 3 && cfg2.fg_enhanced_hud == 1);
         assert(cfg2.fps == cfg.fps && cfg2.refresh_hz == cfg.refresh_hz &&
                cfg2.drs == cfg.drs && cfg2.fg == cfg.fg && cfg2.lfc == cfg.lfc);
         remove(tmp_cfg);
         int jlen = vt_config_to_json(&cfg, json, sizeof(json));
+        assert(strstr(json, "\"skip_intro\":1") != NULL);
+        assert(jlen < 768); /* vt_web status buffer */
         assert(jlen > 20 && jlen < (int)sizeof(json));
         assert(strstr(json, "\"fg_mode\":3,\"fg_enhanced_hud\":1") != NULL);
         assert(strstr(json, "\"drs\":40") != NULL);

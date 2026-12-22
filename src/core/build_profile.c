@@ -6,6 +6,7 @@ static const struct vt_build_profile g_profiles[] = {
     /* Profile 0: PPSA38500 / PPSA01547 / PPSA29660 v01.000.000 - v01.002.002 */
     {
         .name = VT_PROFILE_NAME,
+        .intro_logo_rva = 0x04477f50u, /* 01.002.001 */
         .exact_ctx = 1,
 
         .site1_rva = SITE1_RVA,
@@ -127,6 +128,7 @@ static const struct vt_build_profile g_profiles[] = {
      *   DT_PLTGOT:       0x0a346108, .rela.plt: 0x0a346120..0x0a3477f0 */
     {
         .name = "01.003.001",
+        .intro_logo_rva = 0x0432c7a0u,
         .exact_ctx = 0,
 
         .site1_rva = 0x03d1dd04u,

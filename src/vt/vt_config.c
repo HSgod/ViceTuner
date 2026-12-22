@@ -25,6 +25,7 @@ void vt_config_defaults(struct vt_config *cfg) {
     cfg->low_volumetric  = 0u;
     cfg->lod_scale       = 0u;
     cfg->low_bvh         = 0u;
+    cfg->skip_intro      = 0u;
     cfg->motion_blur     = 1u;
     cfg->close_fix       = 0u;
     cfg->weather_fix     = 0u;
@@ -91,6 +92,7 @@ void vt_config_clamp(struct vt_config *cfg) {
     }
 
     cfg->low_bvh     = cfg->low_bvh ? 1u : 0u;
+    cfg->skip_intro = !!cfg->skip_intro;
     cfg->motion_blur = cfg->motion_blur ? 1u : 0u;
     cfg->close_fix   = 0u; /* fixed natively in GTA VI 01.003; kept for legacy config compatibility */
     cfg->weather_fix = cfg->weather_fix ? 1u : 0u; /* 0 = OFF, 1 = Dynamic Weather (All 181 Cycles) */
@@ -210,6 +212,7 @@ int vt_config_set_kv(struct vt_config *cfg, const char *key, const char *val) {
     else if (strcmp(key, "low_volumetric") == 0)  cfg->low_volumetric = v;
     else if (strcmp(key, "lod_scale") == 0)       cfg->lod_scale = v;
     else if (strcmp(key, "low_bvh") == 0)         cfg->low_bvh = v;
+    else if (strcmp(key, "skip_intro") == 0)      cfg->skip_intro = v;
     else if (strcmp(key, "motion_blur") == 0)     cfg->motion_blur = v;
     else if (strcmp(key, "close_fix") == 0)       cfg->close_fix = v;
     else if (strcmp(key, "weather_fix") == 0)     cfg->weather_fix = v;
@@ -291,6 +294,7 @@ int vt_config_save(const struct vt_config *cfg, const char *path) {
         "res_pct=%u\n"
         "refresh_hz=%s\n"
         "output_res=%u\n"
+        "skip_intro=%u\n"
         "motion_blur=%u\n"
         "pro_highres=%u\n"
         "pro_rt_half=%u\n"
@@ -325,7 +329,7 @@ int vt_config_save(const struct vt_config *cfg, const char *path) {
         "no_ca=%u\n"
         "no_lens_dist=%u\n",
         cfg->fps, cfg->res_pct, hz_s, cfg->output_res,
-        cfg->motion_blur, cfg->pro_highres, cfg->pro_rt_half, cfg->pro_taa2u,
+        cfg->skip_intro, cfg->motion_blur, cfg->pro_highres, cfg->pro_rt_half, cfg->pro_taa2u,
         cfg->low_shadows, cfg->low_reflections, cfg->low_volumetric,
         cfg->lod_scale, cfg->low_bvh, cfg->base_highres,
         cfg->close_fix, cfg->weather_fix, cfg->fg, cfg->fg_mode, cfg->fg_enhanced_hud,
@@ -368,7 +372,7 @@ int vt_config_to_json(const struct vt_config *cfg, char *buf, size_t cap) {
         "{\"fps\":%u,\"res_pct\":%u,\"refresh_hz\":%u,\"output_res\":%u,"
         "\"pro_highres\":%u,\"base_highres\":%u,\"pro_rt_half\":%u,\"pro_taa2u\":%u,"
         "\"low_shadows\":%u,\"low_reflections\":%u,\"low_volumetric\":%u,"
-        "\"lod_scale\":%u,\"low_bvh\":%u,\"motion_blur\":%u,\"close_fix\":%u,"
+        "\"lod_scale\":%u,\"low_bvh\":%u,\"skip_intro\":%u,\"motion_blur\":%u,\"close_fix\":%u,"
         "\"weather_fix\":%u,\"fg\":%u,\"fg_mode\":%u,\"fg_enhanced_hud\":%u,\"fg_sharpness\":%u,\"fg_depth_fx\":%u,\"fg_dof_focus\":%u,\"reflex\":%u,\"atw\":%u,\"lfc\":%u,\"shortcuts\":%u,"
         "\"web_port\":%u,\"preset\":%u,\"auto_fps\":%u,\"drs\":%u,"
         "\"lod_lock\":%u,\"sky_fix\":%u,\"quality_lock\":%u,"
@@ -376,7 +380,7 @@ int vt_config_to_json(const struct vt_config *cfg, char *buf, size_t cap) {
         cfg->fps, cfg->res_pct, cfg->refresh_hz, cfg->output_res,
         cfg->pro_highres, cfg->base_highres, cfg->pro_rt_half, cfg->pro_taa2u,
         cfg->low_shadows, cfg->low_reflections, cfg->low_volumetric,
-        cfg->lod_scale, cfg->low_bvh, cfg->motion_blur, cfg->close_fix,
+        cfg->lod_scale, cfg->low_bvh, cfg->skip_intro, cfg->motion_blur, cfg->close_fix,
         cfg->weather_fix, cfg->fg, cfg->fg_mode, cfg->fg_enhanced_hud,
         cfg->fg_sharpness, cfg->fg_depth_fx, cfg->fg_dof_focus, cfg->reflex, cfg->atw, cfg->lfc, cfg->shortcuts,
         cfg->web_port, cfg->preset, cfg->auto_fps, cfg->drs,
