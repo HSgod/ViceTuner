@@ -425,13 +425,9 @@ static int apply_site(uint32_t pid, uint64_t base, const struct patch_site *s,
 }
 
 /* Update live RAM globals so both the FPS unlock and normal 1.0x game speed
- * (fwTimer min delta-time floor) take effect immediately, even mid-session.
- * When use_rw_only is set (XOM Data-Only mode), uses mdbg_copyin exclusively so
- * lockless DMAP page-table walks are never touched. */
-static void update_live_globals_ex(uint32_t pid, uint64_t base, int use_rw_only) {
+ * (fwTimer min delta-time floor) take effect immediately, even mid-session. */
+static void update_live_globals(uint32_t pid, uint64_t base) {
     const struct vt_build_profile *prof = vt_profile_get();
-    int (*wr)(uint32_t, uint64_t, const uint8_t *, uint32_t) =
-        use_rw_only ? proc_write_rw : proc_write;
     uint32_t cur_us = 0;
     uint32_t want_us = 1000000u / g_cfg.fps;
     uint8_t auto_lock = 0xffu;
@@ -443,12 +439,12 @@ static void update_live_globals_ex(uint32_t pid, uint64_t base, int use_rw_only)
         uint8_t orig_min[4];
         int have_orig = (proc_read(pid, base + prof->g_min_frame_sec_rva, orig_min, 4) == 0);
         put32le(floor_buf, 0x39aec33eu);
-        if (!wr(pid, base + prof->g_min_frame_sec_rva, floor_buf, 4)) {
-            if (!wr(pid, base + prof->g_target_frame_sec_rva, floor_buf, 4)) {
+        if (!proc_write(pid, base + prof->g_min_frame_sec_rva, floor_buf, 4)) {
+            if (!proc_write(pid, base + prof->g_target_frame_sec_rva, floor_buf, 4)) {
                 logmsg("OK", "updated fwTimer min/target frame floor to 1/3000s (1.0x speed)");
             } else {
                 if (have_orig)
-                    wr(pid, base + prof->g_min_frame_sec_rva, orig_min, 4);
+                    proc_write(pid, base + prof->g_min_frame_sec_rva, orig_min, 4);
                 logmsg("WARN", "could not update fwTimer target floor; rolled back min floor");
             }
         } else {
@@ -458,7 +454,7 @@ static void update_live_globals_ex(uint32_t pid, uint64_t base, int use_rw_only)
 
     if (!g_cfg.motion_blur) {
         uint8_t zero = 0;
-        if (!wr(pid, base + prof->g_motion_blur_rva, &zero, 1))
+        if (!proc_write(pid, base + prof->g_motion_blur_rva, &zero, 1))
             logmsg("OK", "disabled live MotionBlur global");
     }
 
@@ -476,21 +472,17 @@ static void update_live_globals_ex(uint32_t pid, uint64_t base, int use_rw_only)
         uint8_t orig_us[4];
         memcpy(orig_us, buf, 4);
         put32le(buf, want_us);
-        if (!wr(pid, base + prof->g_target_frametime_us_rva, buf, 4)) {
-            if (!wr(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1)) {
+        if (!proc_write(pid, base + prof->g_target_frametime_us_rva, buf, 4)) {
+            if (!proc_write(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1)) {
                 logmsg("OK", "updated live g_TargetFrameTimeUs: %u -> %u us", cur_us, want_us);
             } else {
-                wr(pid, base + prof->g_target_frametime_us_rva, orig_us, 4);
+                proc_write(pid, base + prof->g_target_frametime_us_rva, orig_us, 4);
                 logmsg("WARN", "could not trigger framelock recalc; rolled back g_TargetFrameTimeUs");
             }
         } else {
             logmsg("WARN", "could not update live g_TargetFrameTimeUs (non-fatal)");
         }
     }
-}
-
-static void update_live_globals(uint32_t pid, uint64_t base) {
-    update_live_globals_ex(pid, base, 0);
 }
 
 static void trigger_fliprate_recalc(uint32_t pid, uint64_t base) {
@@ -1078,10 +1070,6 @@ static uint64_t g_active_base = 0;
 static int      g_xom_mode = 0;
 
 #ifndef HOST_TEST
-static int vt_bridge_write_mem(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
-    return g_xom_mode ? proc_write_rw(pid, addr, data, len) : proc_write(pid, addr, data, len);
-}
-
 static int g_lfc_ready = 0;      /* VRR LFC may go into the running game (see start_lfc) */
 
 static void sync_from_vt_config(const struct vt_config *c) {
@@ -1331,7 +1319,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             return EXIT_NO_TARGET;
         }
         g_xom_mode = 1;
-        update_live_globals_ex(pid, base, 1);
+        update_live_globals(pid, base);
 #ifndef HOST_TEST
         g_active_pid = pid;
         g_active_base = base;
@@ -1686,7 +1674,7 @@ int main(void) {
     {
         struct vt_bridge_io vio = {
             .read_mem      = proc_read,
-            .write_mem     = vt_bridge_write_mem,
+            .write_mem     = proc_write,
             .log_fn        = logmsg,
             .on_cfg_change = on_vt_cfg_change,
             .read_temps    = read_ps5_temps,

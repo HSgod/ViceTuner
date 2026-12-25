@@ -1005,6 +1005,9 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                             st->cfg.low_shadows, st->cfg.low_reflections,
                             st->cfg.low_volumetric, st->cfg.low_bvh,
                             st->is_pro ? st->cfg.pro_rt_half : 0u);
+        } else if (g_io.log_fn) {
+            g_io.log_fn("WARN", "xom: failed writing ApplySettings trigger at 0x%llx",
+                        (unsigned long long)(cur_mgr + XOM_GFX_OFF_REAPPLY));
         }
     }
 }
