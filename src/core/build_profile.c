@@ -60,6 +60,8 @@ static const struct vt_build_profile g_profiles[] = {
         .g_lod_scale_rva = G_LOD_SCALE_RVA,
         .fwtimer_sys_rva = 0x0e76ac80u,
         .fwtimer_sys_hint_rva = 0x0e76ac80u,
+        .settings_mgr_ptr_rva = 0x0e76f510u,
+        .settings_mgr_hint_rva = 0x0e76f510u,
         .fg_weather_state_rva = (uint32_t)FG_WEATHER_STATE_RVA,
 
         .wfix_classic1_rva = 0x014e7421u,
@@ -186,6 +188,8 @@ static const struct vt_build_profile g_profiles[] = {
         .g_lod_scale_rva = 0x0d6b2348u,
         .fwtimer_sys_rva = 0u,
         .fwtimer_sys_hint_rva = 0x0e687350u,
+        .settings_mgr_ptr_rva = 0u,
+        .settings_mgr_hint_rva = 0x0e68bbe0u,
         .fg_weather_state_rva = 0x0d6b2750u,
 
         .wfix_classic1_rva = 0x014b8b01u,

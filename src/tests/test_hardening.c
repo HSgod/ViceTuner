@@ -416,6 +416,10 @@ struct vt_mock_game {
     uint8_t              motion_blur;
     uint32_t             fwtimer_rva;
     uint8_t              fwtimer_blk[28];
+    uint32_t             gfx_ptr_rva;
+    uint64_t             gfx_p1_va;
+    uint64_t             gfx_mgr_va;
+    uint8_t              gfx_mgr_mem[0x2400];
     uint8_t              tc_hook[7];
     uint8_t              tc_cave[160];
     int                  on_cfg_change_calls;
@@ -434,6 +438,22 @@ static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
 
     if (addr < MOCK_BASE)
         return -1;
+    /* Simulated heap pointers for XOM CSettingsManager (p1 -> mgr) */
+    if (g_vgame.gfx_p1_va != 0ull && addr == g_vgame.gfx_p1_va + 8u && len == 8u && !is_write) {
+        memcpy(buf, &g_vgame.gfx_mgr_va, 8u);
+        return 0;
+    }
+    if (g_vgame.gfx_mgr_va != 0ull && addr >= g_vgame.gfx_mgr_va &&
+        addr + len <= g_vgame.gfx_mgr_va + sizeof(g_vgame.gfx_mgr_mem)) {
+        size_t off = (size_t)(addr - g_vgame.gfx_mgr_va);
+        if (is_write) {
+            g_vgame.write_calls++;
+            memcpy(g_vgame.gfx_mgr_mem + off, buf, len);
+        } else {
+            memcpy(buf, g_vgame.gfx_mgr_mem + off, len);
+        }
+        return 0;
+    }
     rva = addr - MOCK_BASE;
 
     if (rva >= prof->vt_tc_shm_rva && rva + len <= prof->vt_tc_shm_rva + sizeof(g_vgame.tc_shm)) {
@@ -484,7 +504,7 @@ static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
     } else if (!is_write && g_vgame.fwtimer_rva != 0u &&
                rva >= g_vgame.fwtimer_rva - 0x18000u &&
                rva + len <= g_vgame.fwtimer_rva + 0x18000u) {
-        /* Read-only PH7 rw- window containing simulated 28-byte fwTimer block */
+        /* Read-only PH7 rw- window containing simulated 28-byte fwTimer & CSettingsManager ptr */
         memset(buf, 0, len);
         if (rva < g_vgame.fwtimer_rva + sizeof(g_vgame.fwtimer_blk) &&
             rva + len > g_vgame.fwtimer_rva) {
@@ -495,6 +515,19 @@ static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
                    g_vgame.fwtimer_blk + (ov_lo - g_vgame.fwtimer_rva),
                    (size_t)(ov_hi - ov_lo));
         }
+        if (g_vgame.gfx_ptr_rva != 0u &&
+            rva < g_vgame.gfx_ptr_rva + 8u && rva + len > g_vgame.gfx_ptr_rva) {
+            uint64_t ov_lo = rva > g_vgame.gfx_ptr_rva ? rva : g_vgame.gfx_ptr_rva;
+            uint64_t ov_hi = (rva + len) < (g_vgame.gfx_ptr_rva + 8u)
+                                 ? (rva + len) : (g_vgame.gfx_ptr_rva + 8u);
+            memcpy(buf + (ov_lo - rva),
+                   (const uint8_t *)&g_vgame.gfx_p1_va + (ov_lo - g_vgame.gfx_ptr_rva),
+                   (size_t)(ov_hi - ov_lo));
+        }
+        return 0;
+    } else if (!is_write && g_vgame.gfx_ptr_rva != 0u &&
+               rva == g_vgame.gfx_ptr_rva && len == 8u) {
+        memcpy(buf, &g_vgame.gfx_p1_va, 8u);
         return 0;
     } else if (rva == prof->vt_tc_hook_rva && len <= sizeof(g_vgame.tc_hook)) {
         g_vgame.text_accesses++;
@@ -1319,6 +1352,101 @@ static void test_xom_data_only_mode(void) {
         assert(g_captured_vt_state->live_fps > 37.0f && g_captured_vt_state->live_fps < 43.0f);
         assert(g_captured_vt_state->shm.frame_count == 550ull);
         assert(g_vgame.text_accesses == 0);
+
+        /* XOM Auto-FPS Dynamic LOD (target 60): 3 consecutive ~40 FPS ticks lower LOD 1.00 -> 0.95 */
+        g_captured_vt_state->cfg.fps = 60u;
+        g_captured_vt_state->cfg.auto_fps = 60u;
+        for (int k = 0; k < 3; k++) {
+            ft.prev_ms = ft.cur_ms + 475u;
+            ft.cur_ms += 500u;
+            ft.fc += 20u;
+            memcpy(g_vgame.fwtimer_blk, &ft, sizeof(ft));
+            vt_bridge_test_rewind_fps_clock(500u);
+            vt_bridge_poll(0);
+        }
+        assert(g_captured_vt_state->auto_lod > 0.94f && g_captured_vt_state->auto_lod < 0.96f);
+        assert(g_vgame.lod_scale > 0.94f && g_vgame.lod_scale < 0.96f);
+
+        /* Suspended in PS5 Media Tile (0 FPS): MUST NOT lower auto_lod further */
+        for (int k = 0; k < 4; k++) {
+            vt_bridge_test_rewind_fps_clock(500u);
+            vt_bridge_poll(0);
+        }
+        assert(g_captured_vt_state->auto_lod > 0.94f && g_captured_vt_state->auto_lod < 0.96f);
+
+        /* Disabling auto_fps restores auto_lod and g_lod_scale back to 1.00x */
+        g_captured_vt_state->cfg.auto_fps = 0u;
+        g_captured_vt_state->on_config_save(g_captured_vt_state);
+        assert(g_captured_vt_state->auto_lod > 0.99f && g_captured_vt_state->auto_lod < 1.01f);
+        assert(g_vgame.lod_scale > 0.99f && g_vgame.lod_scale < 1.01f);
+        assert(g_vgame.text_accesses == 0);
+    }
+
+    /* XOM live CSettingsManager auto-discovery, apply & stock restore on Profile 1 (01.003.001) */
+    {
+        uint32_t u32;
+        float f1 = 1.0f;
+        g_vgame.gfx_ptr_rva = 0x0e68bbd8u;
+        g_vgame.gfx_p1_va   = 0x200010000ull;
+        g_vgame.gfx_mgr_va  = 0x200020000ull;
+        memset(g_vgame.gfx_mgr_mem, 0, sizeof(g_vgame.gfx_mgr_mem));
+        u32 = 2u;    memcpy(g_vgame.gfx_mgr_mem + 0x0c64u, &u32, 4u); /* stock dir shadows */
+        u32 = 3u;    memcpy(g_vgame.gfx_mgr_mem + 0x0c6cu, &u32, 4u); /* stock GI (Pro) */
+        u32 = 2u;    memcpy(g_vgame.gfx_mgr_mem + 0x0c88u, &u32, 4u); /* stock reflections */
+        u32 = 2u;    memcpy(g_vgame.gfx_mgr_mem + 0x0cbcu, &u32, 4u); /* stock BVH */
+        memcpy(g_vgame.gfx_mgr_mem + 0x0ce8u, &f1, 4u);               /* stock LodScale 1.0 */
+        g_vgame.gfx_mgr_mem[0x0d30u] = 1u;                            /* stock MotionBlur */
+        g_vgame.gfx_mgr_mem[0x0d55u] = 1u;                            /* stock RtDynShadows */
+        u32 = 2u;    memcpy(g_vgame.gfx_mgr_mem + 0x0d70u, &u32, 4u); /* stock SoftShadows */
+        u32 = 2u;    memcpy(g_vgame.gfx_mgr_mem + 0x0da4u, &u32, 4u); /* stock VolLight */
+        u32 = 2u;    memcpy(g_vgame.gfx_mgr_mem + 0x0da8u, &u32, 4u); /* stock VolRaymarch */
+        u32 = 3840u; memcpy(g_vgame.gfx_mgr_mem + 0x0e10u, &u32, 4u); /* OutputWidth */
+        u32 = 2160u; memcpy(g_vgame.gfx_mgr_mem + 0x0e14u, &u32, 4u); /* OutputHeight */
+        u32 = 30u;   memcpy(g_vgame.gfx_mgr_mem + 0x0e1cu, &u32, 4u); /* TargetFPS */
+
+        /* With all 4 tweaks OFF: locks CSettingsManager with ZERO writes to mgr */
+        vt_bridge_test_rewind_fps_clock(1100u);
+        vt_bridge_poll(0);
+        assert(g_vgame.gfx_mgr_mem[0x22f0u] == 0u);
+        vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
+        assert(strstr(diag, "\"xom_gfx_rva\":241744856") != NULL); /* 0x0e68bbd8 */
+
+        /* Enable Shadows T3 + Volumetrics + BVH + Pro Half-Res RT -> writes mgr & sets +0x22f0=1 */
+        g_captured_vt_state->is_pro = 1;
+        g_captured_vt_state->cfg.low_shadows = 3u;
+        g_captured_vt_state->cfg.low_volumetric = 1u;
+        g_captured_vt_state->cfg.low_bvh = 1u;
+        g_captured_vt_state->cfg.pro_rt_half = 1u;
+        g_captured_vt_state->on_config_save(g_captured_vt_state);
+
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0c64u, 4u); assert(u32 == 1u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0d70u, 4u); assert(u32 == 0u);
+        assert(g_vgame.gfx_mgr_mem[0x0d55u] == 0u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0da4u, 4u); assert(u32 == 0u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0da8u, 4u); assert(u32 == 0u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0cbcu, 4u); assert(u32 == 0u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0c6cu, 4u); assert(u32 == 0u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0e1cu, 4u); assert(u32 == 60u);
+        assert(g_vgame.gfx_mgr_mem[0x22f0u] == 1u);
+        assert(g_vgame.text_accesses == 0);
+
+        /* Disable all 4 tweaks -> restores exact stock values & triggers reapply again */
+        g_vgame.gfx_mgr_mem[0x22f0u] = 0u; /* simulate game consumed previous trigger */
+        g_captured_vt_state->cfg.low_shadows = 0u;
+        g_captured_vt_state->cfg.low_volumetric = 0u;
+        g_captured_vt_state->cfg.low_bvh = 0u;
+        g_captured_vt_state->cfg.pro_rt_half = 0u;
+        g_captured_vt_state->on_config_save(g_captured_vt_state);
+
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0c64u, 4u); assert(u32 == 2u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0d70u, 4u); assert(u32 == 2u);
+        assert(g_vgame.gfx_mgr_mem[0x0d55u] == 1u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0da4u, 4u); assert(u32 == 2u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0da8u, 4u); assert(u32 == 2u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0cbcu, 4u); assert(u32 == 2u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0c6cu, 4u); assert(u32 == 3u);
+        assert(g_vgame.gfx_mgr_mem[0x22f0u] == 1u);
+        assert(g_vgame.text_accesses == 0);
     }
 
     /* Profile 0 (01.000-01.002): exact fwTimer RVA 0x0e76ac80 locks directly without scanning */
@@ -1332,6 +1460,7 @@ static void test_xom_data_only_mode(void) {
             float inv_dt, frac_ms;
         } ft;
         g_vgame.fwtimer_rva = 0x0e76ac80u;
+        g_vgame.gfx_ptr_rva = 0x0e76f510u;
         ft.cur_ms  = 20000u;
         ft.fc      = 900u;
         ft.prev_ms = 19967u;
@@ -1342,7 +1471,7 @@ static void test_xom_data_only_mode(void) {
         memcpy(g_vgame.fwtimer_blk, &ft, sizeof(ft));
 
         vt_bridge_attach_ex(78u, MOCK_BASE, 1);
-        vt_bridge_set_xom_fps_scan(0x0e76ac80u, 0x0e76ac80u + 28u);
+        vt_bridge_set_xom_fps_scan(0x0e76ac80u, 0x0e76f518u);
         vt_bridge_test_rewind_fps_clock(1100u);
         vt_bridge_poll(0);
         ft.prev_ms = 20467u;
@@ -1353,6 +1482,8 @@ static void test_xom_data_only_mode(void) {
         vt_bridge_poll(0);
         assert(g_captured_vt_state->live_fps > 27.0f && g_captured_vt_state->live_fps < 33.0f);
         assert(g_captured_vt_state->shm.frame_count == 915ull);
+        vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
+        assert(strstr(diag, "\"xom_gfx_rva\":242677008") != NULL); /* 0x0e76f510 */
         assert(g_vgame.text_accesses == 0);
     }
 

@@ -1327,13 +1327,24 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         {
             uint32_t fps_lo = 0u, fps_hi = 0u;
             if (prof->fwtimer_sys_rva != 0u) {
-                if (verify_rw_scratch_page(pid, base, prof->fwtimer_sys_rva, 28u)) {
+                uint32_t lo = prof->fwtimer_sys_rva;
+                uint32_t hi = prof->fwtimer_sys_rva + 28u;
+                if (prof->settings_mgr_ptr_rva != 0u) {
+                    if (prof->settings_mgr_ptr_rva < lo)
+                        lo = prof->settings_mgr_ptr_rva;
+                    if (prof->settings_mgr_ptr_rva + 8u > hi)
+                        hi = prof->settings_mgr_ptr_rva + 8u;
+                }
+                if (verify_rw_scratch_page(pid, base, lo, hi - lo)) {
+                    fps_lo = lo;
+                    fps_hi = hi;
+                } else if (verify_rw_scratch_page(pid, base, prof->fwtimer_sys_rva, 28u)) {
                     fps_lo = prof->fwtimer_sys_rva;
                     fps_hi = prof->fwtimer_sys_rva + 28u;
                 }
             } else if (prof->fwtimer_sys_hint_rva >= 0x10000u) {
                 uint32_t lo = (prof->fwtimer_sys_hint_rva - 0x10000u) & ~0xfffu;
-                uint32_t sz = 0x20000u;
+                uint32_t sz = 0x20000u; /* covers both fwTimer (~0xe687350) & CSettingsManager (~0xe68bbe0) */
                 if (verify_rw_scratch_page(pid, base, lo, sz)) {
                     fps_lo = lo;
                     fps_hi = lo + sz;
