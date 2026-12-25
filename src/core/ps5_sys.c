@@ -291,11 +291,11 @@ int check_eboot_text_xom(uint32_t pid, uint64_t base, uint32_t *out_prot) {
             uint32_t prot = (uint32_t)kv->kve_protection;
             if (out_prot) *out_prot = prot;
             is_xom = ((prot & (KVME_PROT_READ | KVME_PROT_EXEC)) == KVME_PROT_EXEC);
-            logmsg(is_xom ? "WARN" : "INFO",
+            logmsg("INFO",
                    "eboot .text VMA [0x%llx..0x%llx] prot=0x%x (%s)",
                    (unsigned long long)kv->kve_start,
                    (unsigned long long)kv->kve_end, prot,
-                   is_xom ? "execute-only XOM" : "readable");
+                   is_xom ? "execute-only VMA; probing mdbg" : "readable");
             break;
         }
     }

@@ -56,7 +56,7 @@ extern int vt_bridge_pause120_active(void);
 static inline int vt_bridge_pause120_active(void) { return 0; }
 #endif
 
-#define TOOL_VERSION "2.4.3"
+#define TOOL_VERSION "2.4.3b"
 
 /* Process name shown by payload managers (PLDMGR lists names ending in .elf;
  * kernel keeps at most 19 chars). */
@@ -221,9 +221,19 @@ static int proc_read_checked(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t
 
 static int verify_site_mode(uint32_t pid, uint64_t base, const struct patch_site *s, int exact_ctx) {
     uint8_t ctx[64];
+    unsigned i;
+    int all_zero = 1;
     int rc = proc_read_checked(pid, base + s->rva - CTX_OFF, ctx, 64);
     if (rc < 0)
         return rc;
+    for (i = 0; i < 64u; i++) {
+        if (ctx[i] != 0u) {
+            all_zero = 0;
+            break;
+        }
+    }
+    if (all_zero)
+        return -2;
     return (exact_ctx ? ctx_matches_site(ctx, s) : ctx_matches_site_fuzzy(ctx, s)) ? 1 : 0;
 }
 
@@ -295,12 +305,13 @@ static int aob_relocate_site(uint32_t pid, uint64_t base, struct patch_site *s) 
 }
 
 /* Returns: 1 = matches GTAVI (clean or already patched), 0 = mismatch,
- * -1 = memory not ready yet, -2 = execute-only XOM (mdbg read left buffer untouched). */
+ * -1 = memory not ready yet, -2 = execute-only XOM (mdbg read untouched or all-zero). */
 static int verify_gtavi_process(uint32_t pid, struct patch_site sites[2],
-                                uint64_t *out_base) {
+                                uint64_t *out_base, int vma_xo) {
     uint64_t base = 0;
     unsigned tries;
-    for (tries = 1; tries <= RESOLVE_TRIES; tries++) {
+    unsigned max_tries = vma_xo ? 8u : RESOLVE_TRIES;
+    for (tries = 1; tries <= max_tries; tries++) {
         if (!eboot_base(pid, &base)) {
             size_t pi, nprof = vt_profile_count();
             int saw_unreadable = 0;
@@ -531,6 +542,8 @@ int apply_weather_classic_fix(uint32_t pid, uint64_t base, int enable, int *alre
 }
 #endif
 
+#define MAX_SKIPPED 64u
+
 static int is_skipped_pid(const uint32_t *skipped, unsigned n, uint32_t pid) {
     unsigned i;
     for (i = 0; i < n; i++)
@@ -539,9 +552,31 @@ static int is_skipped_pid(const uint32_t *skipped, unsigned n, uint32_t pid) {
     return 0;
 }
 
+static void prune_skipped_pids(uint32_t *skipped, unsigned *n,
+                               const struct eboot_proc *procs, unsigned proc_n) {
+    unsigned i, j, keep = 0;
+    for (i = 0; i < *n; i++) {
+        int alive = 0;
+        for (j = 0; j < proc_n; j++) {
+            if (procs[j].pid == skipped[i]) {
+                alive = 1;
+                break;
+            }
+        }
+        if (alive)
+            skipped[keep++] = skipped[i];
+    }
+    *n = keep;
+}
+
 static void add_skipped_pid(uint32_t *skipped, unsigned *n, uint32_t pid) {
-    if (*n < MAX_EBOOTS && !is_skipped_pid(skipped, *n, pid))
-        skipped[(*n)++] = pid;
+    if (is_skipped_pid(skipped, *n, pid))
+        return;
+    if (*n >= MAX_SKIPPED) {
+        memmove(skipped, skipped + 1, (MAX_SKIPPED - 1u) * sizeof(uint32_t));
+        *n = MAX_SKIPPED - 1u;
+    }
+    skipped[(*n)++] = pid;
 }
 
 static int is_wanted_title(const char *tid) {
@@ -1069,17 +1104,17 @@ static uint32_t g_active_pid = 0;
 static uint64_t g_active_base = 0;
 static int      g_xom_mode = 0;
 
-#ifndef HOST_TEST
-static int g_lfc_ready = 0;      /* VRR LFC may go into the running game (see start_lfc) */
-
 static void sync_from_vt_config(const struct vt_config *c) {
     g_cfg = *c;
-    if (g_cfg.fg == 1u && g_cfg.refresh_hz == REFRESH_HZ_60 && g_cfg.fps > 30u) {
-        logmsg("INFO", "fg=1 on 60 Hz display: clamping base fps %u -> 30 for 30->60 FrameGen",
+    if (!g_xom_mode && g_cfg.fg == 1u && g_cfg.refresh_hz == REFRESH_HZ_60 && g_cfg.fps > 30u) {
+        logmsg("INFO", "fg=1 with refresh_hz=60: clamping base fps %u -> 30 for 30->60 FrameGen",
                g_cfg.fps);
         g_cfg.fps = 30u;
     }
 }
+
+#ifndef HOST_TEST
+static int g_lfc_ready = 0;      /* VRR LFC may go into the running game (see start_lfc) */
 
 /* VRR LFC (lfc=1) holds the flip rate only in sessions where FrameGen runtime
  * is NOT installed (both share the libc.prx executable tail & VideoOut GOT slots,
@@ -1278,11 +1313,21 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         return EXIT_NO_TARGET;
     }
 
-    is_xom = check_eboot_text_xom(pid, base, &text_prot);
-    if (!is_xom) {
-        match = verify_gtavi_process(pid, b->fps, &base);
-        if (match == -2) {
-            logmsg("WARN", "xom: mdbg_copyout left .text buffer untouched; switching to safe XOM Data-Only mode");
+    /* Even on decrypted FPKG/FSELF builds, GTA VI PH[0] carries ELF PF_X without PF_R,
+     * so KERN_PROC_VMMAP can report prot=0x4 even when mdbg_copyout() can read plaintext
+     * .text cleanly (#129/#132). Probe via safe read-only mdbg_copyout() first (NEVER DMAP),
+     * and only fall back to XOM Data-Only mode if .text is actually unreadable. */
+    {
+        int vma_xo = check_eboot_text_xom(pid, base, &text_prot);
+        match = verify_gtavi_process(pid, b->fps, &base, vma_xo);
+        if (match == 1) {
+            if (vma_xo)
+                logmsg("OK", "xom: .text VMA prot=0x%x is readable via mdbg (FSELF/FPKG); using Full mode",
+                       text_prot);
+            is_xom = 0;
+        } else if (match == -2 || vma_xo) {
+            logmsg("WARN", "xom: .text unreadable via mdbg (vma_prot=0x%x, match=%d); switching to safe XOM Data-Only mode",
+                   text_prot, match);
             is_xom = 1;
         }
     }
@@ -1319,6 +1364,10 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             return EXIT_NO_TARGET;
         }
         g_xom_mode = 1;
+#ifndef HOST_TEST
+        /* Undo any pre-attach fg=1 + refresh_hz=60 FPS clamp since FrameGen cannot run in XOM (#131). */
+        sync_from_vt_config(vt_bridge_config());
+#endif
         update_live_globals(pid, base);
 #ifndef HOST_TEST
         g_active_pid = pid;
@@ -1651,7 +1700,7 @@ static int need_early_freeze(void) {
 int main(void) {
     struct patch_bundle patches;
     struct eboot_proc procs[MAX_EBOOTS];
-    uint32_t skipped[MAX_EBOOTS];
+    uint32_t skipped[MAX_SKIPPED];
     unsigned skipped_n = 0, proc_n = 0, i;
     uint32_t patched_pid = 0, failed_pid = 0;
     unsigned poll = 0, fail_tries = 0;
@@ -1735,6 +1784,7 @@ int main(void) {
             sleep(1);
             continue;
         }
+        prune_skipped_pids(skipped, &skipped_n, procs, proc_n);
 
         for (i = 0; i < proc_n; i++) {
             if (is_skipped_pid(skipped, skipped_n, procs[i].pid))
