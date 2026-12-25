@@ -1326,7 +1326,16 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         vt_bridge_attach_ex(pid, base, 1);
         {
             uint32_t fps_lo = 0u, fps_hi = 0u;
-            if (prof->fwtimer_sys_rva != 0u) {
+            uint32_t hint = prof->fwtimer_sys_hint_rva ? prof->fwtimer_sys_hint_rva : prof->fwtimer_sys_rva;
+            if (hint >= 0x10000u) {
+                uint32_t lo = (hint - 0x10000u) & ~0xfffu;
+                uint32_t sz = 0x20000u; /* covers both fwTimer & CSettingsManager + fallback scan */
+                if (verify_rw_scratch_page(pid, base, lo, sz)) {
+                    fps_lo = lo;
+                    fps_hi = lo + sz;
+                }
+            }
+            if (fps_hi == 0u && prof->fwtimer_sys_rva != 0u) {
                 uint32_t lo = prof->fwtimer_sys_rva;
                 uint32_t hi = prof->fwtimer_sys_rva + 28u;
                 if (prof->settings_mgr_ptr_rva != 0u) {
@@ -1341,13 +1350,6 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
                 } else if (verify_rw_scratch_page(pid, base, prof->fwtimer_sys_rva, 28u)) {
                     fps_lo = prof->fwtimer_sys_rva;
                     fps_hi = prof->fwtimer_sys_rva + 28u;
-                }
-            } else if (prof->fwtimer_sys_hint_rva >= 0x10000u) {
-                uint32_t lo = (prof->fwtimer_sys_hint_rva - 0x10000u) & ~0xfffu;
-                uint32_t sz = 0x20000u; /* covers both fwTimer (~0xe687350) & CSettingsManager (~0xe68bbe0) */
-                if (verify_rw_scratch_page(pid, base, lo, sz)) {
-                    fps_lo = lo;
-                    fps_hi = lo + sz;
                 }
             }
             vt_bridge_set_xom_fps_scan(fps_lo, fps_hi);

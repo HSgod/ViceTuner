@@ -205,7 +205,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 </nav>
 
 <div class="warn-bar err" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
-<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Cap, Auto-FPS Dynamic LOD, Motion Blur, LOD Scale, Low Shadows, Low Volumetrics, Low BVH, Pro Half-Res RT &amp; live FPS telemetry</b> work via safe RAM writes; Render Scale, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump (e.g. via kstuff-ng / ElKerninoStuff).</div>
+<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Cap, Auto-FPS LOD, Motion Blur, LOD Scale, Output Res, Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Scale &amp; Half-Res RT, and live FPS telemetry</b> work via safe RAM writes; Base PS5 Render %, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump (e.g. via kstuff-ng / ElKerninoStuff).</div>
 <div class="warn-bar" id="formatBar">Frame Generation is paused because the display buffer format is unsupported.</div>
 <div class="warn-bar" id="compatBar"></div>
 <div class="sys-bar" id="sysBar"><span>Detecting console &amp; display...</span></div>
@@ -344,18 +344,21 @@ const QUICK_CFG=[
 ];
 const XOM_QUICK_CFG=[
   {k:'fps',l:'FPS Cap (Live)',s:'Set 60 for unlocked framerate on 60 Hz output, or 30 for stock',t:'seg',vals:[30,40,60],names:['30','40','60'],live:1},
+  {k:'res_pct',l:'Render Scale % (Live PSSR)',s:'Native PS5 Pro PSSR tiers via CSettingsManager (safe within stock VRAM)',t:'seg',vals:[0,50,60,65],names:['Stock','50%','59%','67%'],m:'pro',live:1},
+  {k:'output_res',l:'Output Resolution (Live)',s:'Swapchain resolution via CSettingsManager (1440p/1080p experimental in XOM)',t:'seg',vals:[0,1440,1080],names:['4K','1440p','1080p'],live:1},
   {k:'auto_fps',l:'Auto-FPS Dynamic LOD (Live)',s:'Smoothly lowers LOD Scale when live FPS drops below target',t:'seg',vals:[0,40,60],names:['OFF','40','60'],live:1},
   {k:'motion_blur',l:'Motion Blur (Live)',s:'OFF for sharper motion &amp; small GPU savings',t:'sw',live:1},
   {k:'lod_scale',l:'LOD Scale (Live)',s:'Draw distance % (70-80% boosts CPU &amp; GPU FPS in dense city areas)',t:'sel',vals:[0,60,70,80,90,100],names:['Stock','60%','70%','80%','90%','100%'],live:1},
-  {k:'low_shadows',l:'Low Shadows Tier (Live)',s:'Applies via CSettingsManager (T1=1280 map, T2=fast soft, T3=RT dyn shadows off)',t:'seg',vals:[0,1,2,3],names:['Stock','T1','T2','T3'],live:1},
-  {k:'low_volumetric',l:'Low Volumetrics (Live)',s:'Lighter clouds &amp; fog raymarching via CSettingsManager',t:'sw',live:1},
-  {k:'low_bvh',l:'Low RT BVH (Live)',s:'Lighter RT acceleration structure via CSettingsManager',t:'sw',live:1},
-  {k:'pro_rt_half',l:'PS5 Pro Half-Res RT (Live)',s:'Base PS5 RT tier on Pro for higher FPS via CSettingsManager',t:'sw',m:'pro',live:1}
+  {k:'low_shadows',l:'Low Shadows Tier (Live)',s:'T1=1280 map, T2=fast soft, T3=RT dyn + LOD shadows off',t:'seg',vals:[0,1,2,3],names:['Stock','T1','T2','T3'],live:1},
+  {k:'low_reflections',l:'Low Reflections (Live)',s:'128px reflection map for extra GPU headroom',t:'sw',live:1},
+  {k:'low_volumetric',l:'Low Volumetrics (Live)',s:'Lighter clouds &amp; fog raymarching',t:'sw',live:1},
+  {k:'low_bvh',l:'Low RT BVH (Live)',s:'Lighter RT acceleration structure',t:'sw',live:1},
+  {k:'pro_rt_half',l:'PS5 Pro Half-Res RT (Live)',s:'Base PS5 RT tier on Pro for higher FPS',t:'sw',m:'pro',live:1}
 ];
 const TUN_DISP=[
   {k:'fps',l:'FPS Cap',s:'30 for 30&rarr;60/90 FG, 40 for 120Hz, 60 for VRR',t:'seg',vals:[30,40,60],names:['30','40','60'],live:1},
-  {k:'res_pct',l:'Render Scale %',s:'50-60% ideal for FG; &gt;66% needs HighRes Heap (&le;90% safe; 100% OOM risk)',t:'sel',vals:[0,45,50,55,60,65,70,80,90,100],names:['Stock','45%','50%','55%','60%','65%','70%','80%','90%','100%'],dis:()=>state.xom_mode?XOM_MSG:''},
-  {k:'output_res',l:'Output Resolution',s:'4K recommended; match PS5 &amp; in-game HDR if using 1080p',t:'seg',vals:[0,1440,1080],names:['4K','1440p','1080p'],dis:()=>state.xom_mode?XOM_MSG:''},
+  {k:'res_pct',l:'Render Scale %',s:'50-60% ideal for FG; XOM Pro maps to 50/59/67% PSSR; &gt;66% needs HighRes Heap',t:'sel',vals:[0,45,50,55,60,65,70,80,90,100],names:['Stock','45%','50%','55%','60%','65%','70%','80%','90%','100%'],xom_live:1,dis:()=>state.xom_mode&&!state.is_pro?XOM_MSG:''},
+  {k:'output_res',l:'Output Resolution',s:'4K recommended; match PS5 &amp; in-game HDR if using 1080p (live experimental in XOM)',t:'seg',vals:[0,1440,1080],names:['4K','1440p','1080p'],xom_live:1},
   {k:'refresh_hz',l:'HDMI Refresh Rate',s:'Auto enables 120Hz when TV supports it',t:'seg',vals:[0,60,120],names:['Auto','60 Hz','120 Hz'],dis:()=>state.xom_mode?XOM_MSG:''},
   {k:'drs',l:'Dynamic Resolution (DRS)',s:'Scales render % down live (clamped &le; FPS cap; needs res_pct &gt; 0; active downscaling can offset mirrors)',t:'seg',vals:[0,30,40,60],names:['OFF','30','40','60'],live:1,dis:()=>state.xom_mode?XOM_MSG:''},
   {k:'lfc',l:'VRR LFC',s:'Zero-cost flip-rate LFC for 120Hz VRR when FG is OFF',t:'sw',live:1,dis:()=>state.xom_mode?XOM_MSG:(+state.config.fg&&!state.no_fg?'Not used while Frame Generation is on':(state.vrr_on===0?'PS5 HDMI VRR is OFF':''))}
@@ -373,7 +376,7 @@ const TUN_FG=[
 const TUN_GFX=[
   {k:'motion_blur',l:'Motion Blur',s:'OFF recommended for FrameGen &amp; sharp pans',t:'sw',live:1},
   {k:'low_shadows',l:'Low Shadows Tier',s:'Tier 1 = 1280 map (best look); 2-3 = aggressive cuts (live in XOM)',t:'seg',vals:[0,1,2,3],names:['Stock','T1','T2','T3'],xom_live:1},
-  {k:'low_reflections',l:'Low Reflections',s:'128px reflection map for extra GPU headroom',t:'sw',dis:()=>state.xom_mode?XOM_MSG:''},
+  {k:'low_reflections',l:'Low Reflections',s:'128px reflection map for extra GPU headroom (live in XOM)',t:'sw',xom_live:1},
   {k:'low_volumetric',l:'Low Volumetrics',s:'Lighter clouds &amp; fog raymarching (live in XOM)',t:'sw',xom_live:1},
   {k:'low_bvh',l:'Low RT BVH',s:'Lighter RT acceleration structure (live in XOM)',t:'sw',xom_live:1},
   {k:'lod_scale',l:'LOD Scale',s:'Draw distance % (Stock = default; applies live in XOM mode)',t:'sel',vals:[0,60,70,80,90,100],names:['Stock','60%','70%','80%','90%','100%'],live:1},

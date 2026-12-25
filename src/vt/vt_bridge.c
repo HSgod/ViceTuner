@@ -50,8 +50,8 @@ static uint32_t            g_xom_scan_lo = 0u;
 static uint32_t            g_xom_scan_hi = 0u;
 static int                 g_xom_scan_bounds_set = 0;
 struct xom_gfx_stock {
-    uint32_t shad, gi, bvh, soft, vol_l, vol_r;
-    uint8_t  rt_shad;
+    uint32_t shad, fsr, gi, refl, bvh, soft, vol_l, vol_r, out_w, out_h;
+    uint8_t  rt_lod_shad, rt_shad;
 };
 static uint32_t            g_xom_gfx_ptr_rva = 0u;
 static uint64_t            g_xom_gfx_mgr_va = 0ull;
@@ -59,6 +59,7 @@ static struct xom_gfx_stock g_xom_gfx_stock;
 static unsigned long       g_xom_gfx_scan_ms = 0;
 static int                 g_xom_gfx_dirty = 0;
 static int                 g_xom_gfx_owned = 0;
+static int                 g_xom_out_owned = 0;
 static int                 g_xom_gfx_reapply_check = 0;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
@@ -612,17 +613,17 @@ static void xom_fps_tick(struct vt_state *st, unsigned long now) {
 
     if (prof->fwtimer_sys_rva != 0u) {
         struct vt_fw_sys_timer t;
-        if (g_xom_scan_bounds_set &&
-            (prof->fwtimer_sys_rva < g_xom_scan_lo ||
-             prof->fwtimer_sys_rva + sizeof(t) > g_xom_scan_hi))
-            return;
-        if (g_io.read_mem(pid, base + prof->fwtimer_sys_rva, (uint8_t *)&t, sizeof(t)) == 0 &&
+        int in_bounds = (!g_xom_scan_bounds_set ||
+                         (prof->fwtimer_sys_rva >= g_xom_scan_lo &&
+                          prof->fwtimer_sys_rva + sizeof(t) <= g_xom_scan_hi));
+        if (in_bounds &&
+            g_io.read_mem(pid, base + prof->fwtimer_sys_rva, (uint8_t *)&t, sizeof(t)) == 0 &&
             fw_sys_timer_plausible(&t)) {
             g_xom_cand_rva = prof->fwtimer_sys_rva;
             g_xom_cand_fc  = t.frame_count;
             g_xom_cand_ms  = t.cur_time_ms;
+            return;
         }
-        return;
     }
 
     if (prof->fwtimer_sys_hint_rva >= 0x10000u) {
@@ -653,11 +654,13 @@ static void xom_fps_tick(struct vt_state *st, unsigned long now) {
 /* Safe XOM live CSettingsManager graphics tweaks (rw- heap struct + manager+0x22f0 trigger).
  * Verified identical field offsets across 01.000-01.002 and 01.003.001 via patch_data.h:
  *   +0x0c64 uint32 DirectionalShadowQuality (0..3)
+ *   +0x0c68 uint32 FsrQuality (0..4; PS5 Pro PSSR scale: 4=50%, 3=59%, 2=67%, 1=77%)
  *   +0x0c6c uint32 GlobalIlluminationQuality (0..3, PS5 Pro Half-Res RT)
- *   +0x0c88 uint32 ReflectionQuality (0..3, fingerprint only)
+ *   +0x0c88 uint32 ReflectionQuality (0=128px, 1..3=256px)
  *   +0x0cbc uint32 BvhQuality (0..3)
  *   +0x0ce8 float  LodScale
  *   +0x0d30 uint8  MotionBlur
+ *   +0x0d54 uint8  RtLODLightShadows (0..1)
  *   +0x0d55 uint8  RtDynamicShadows (0..1)
  *   +0x0d70 uint32 ShadowSoftShadows (0..3)
  *   +0x0da4 uint32 VolumetricsLightingQuality (0..3)
@@ -666,23 +669,25 @@ static void xom_fps_tick(struct vt_state *st, unsigned long now) {
  *   +0x0e14 uint32 OutputHeight (2160/1440/1080)
  *   +0x0e1c uint32 TargetFPS    (30..120)
  *   +0x22f0 uint8  reapply flag (write 1 when +0x22f3 busy == 0) */
-#define XOM_GFX_WIN_BASE    0x0c58u
-#define XOM_GFX_WIN_SIZE    0x01c8u
-#define XOM_GFX_OFF_SHAD    0x0c64u
-#define XOM_GFX_OFF_GI      0x0c6cu
-#define XOM_GFX_OFF_REFL    0x0c88u
-#define XOM_GFX_OFF_BVH     0x0cbcu
-#define XOM_GFX_OFF_LOD     0x0ce8u
-#define XOM_GFX_OFF_MB      0x0d30u
-#define XOM_GFX_OFF_RT_SHAD 0x0d55u
-#define XOM_GFX_OFF_SOFT    0x0d70u
-#define XOM_GFX_OFF_VOL_L   0x0da4u
-#define XOM_GFX_OFF_VOL_R   0x0da8u
-#define XOM_GFX_OFF_OUT_W   0x0e10u
-#define XOM_GFX_OFF_OUT_H   0x0e14u
-#define XOM_GFX_OFF_FPS     0x0e1cu
-#define XOM_GFX_OFF_REAPPLY 0x22f0u
-#define XOM_GFX_OFF_BUSY    0x22f3u
+#define XOM_GFX_WIN_BASE     0x0c58u
+#define XOM_GFX_WIN_SIZE     0x01c8u
+#define XOM_GFX_OFF_SHAD     0x0c64u
+#define XOM_GFX_OFF_FSR      0x0c68u
+#define XOM_GFX_OFF_GI       0x0c6cu
+#define XOM_GFX_OFF_REFL     0x0c88u
+#define XOM_GFX_OFF_BVH      0x0cbcu
+#define XOM_GFX_OFF_LOD      0x0ce8u
+#define XOM_GFX_OFF_MB       0x0d30u
+#define XOM_GFX_OFF_RT_LOD   0x0d54u
+#define XOM_GFX_OFF_RT_SHAD  0x0d55u
+#define XOM_GFX_OFF_SOFT     0x0d70u
+#define XOM_GFX_OFF_VOL_L    0x0da4u
+#define XOM_GFX_OFF_VOL_R    0x0da8u
+#define XOM_GFX_OFF_OUT_W    0x0e10u
+#define XOM_GFX_OFF_OUT_H    0x0e14u
+#define XOM_GFX_OFF_FPS      0x0e1cu
+#define XOM_GFX_OFF_REAPPLY  0x22f0u
+#define XOM_GFX_OFF_BUSY     0x22f3u
 
 static int xom_ptr_safe(uint64_t p, uint64_t base, uint32_t text_max_rva) {
     if (p < 0x100000ull || p >= 0x0000800000000000ull || (p & 7ull) != 0ull)
@@ -704,8 +709,8 @@ static int xom_validate_gfx_mgr(uint32_t pid, uint64_t base, uint64_t p1,
     uint64_t mgr = 0xa5a5a5a5a5a5a5a5ull;
     uint8_t win[XOM_GFX_WIN_SIZE];
     uint8_t flags[4];
-    uint32_t out_w, out_h, fps, shad, gi, refl, bvh, soft, vol_l, vol_r;
-    uint8_t mb, rt_shad;
+    uint32_t out_w, out_h, fps, shad, fsr, gi, refl, bvh, soft, vol_l, vol_r;
+    uint8_t mb, rt_lod, rt_shad;
     float lod = 0.0f;
 
     if (!xom_ptr_safe(p1, base, prof->text_max_rva))
@@ -730,6 +735,7 @@ static int xom_validate_gfx_mgr(uint32_t pid, uint64_t base, uint64_t p1,
     if (!(lod >= 0.40f && lod <= 2.0f))
         return 0;
     shad  = rd_u32_off(win, XOM_GFX_OFF_SHAD);
+    fsr   = rd_u32_off(win, XOM_GFX_OFF_FSR);
     gi    = rd_u32_off(win, XOM_GFX_OFF_GI);
     refl  = rd_u32_off(win, XOM_GFX_OFF_REFL);
     bvh   = rd_u32_off(win, XOM_GFX_OFF_BVH);
@@ -737,9 +743,10 @@ static int xom_validate_gfx_mgr(uint32_t pid, uint64_t base, uint64_t p1,
     vol_l = rd_u32_off(win, XOM_GFX_OFF_VOL_L);
     vol_r = rd_u32_off(win, XOM_GFX_OFF_VOL_R);
     mb      = win[XOM_GFX_OFF_MB - XOM_GFX_WIN_BASE];
+    rt_lod  = win[XOM_GFX_OFF_RT_LOD - XOM_GFX_WIN_BASE];
     rt_shad = win[XOM_GFX_OFF_RT_SHAD - XOM_GFX_WIN_BASE];
-    if (shad > 3u || gi > 3u || refl > 3u || bvh > 3u || soft > 3u ||
-        vol_l > 3u || vol_r > 3u || mb > 1u || rt_shad > 1u)
+    if (shad > 3u || fsr > 4u || gi > 3u || refl > 3u || bvh > 3u || soft > 3u ||
+        vol_l > 3u || vol_r > 3u || mb > 1u || rt_lod > 1u || rt_shad > 1u)
         return 0;
 
     memset(flags, 0xa5, sizeof(flags));
@@ -750,15 +757,41 @@ static int xom_validate_gfx_mgr(uint32_t pid, uint64_t base, uint64_t p1,
 
     if (out_mgr) *out_mgr = mgr;
     if (out_stock) {
-        out_stock->shad    = shad;
-        out_stock->gi      = gi;
-        out_stock->bvh     = bvh;
-        out_stock->soft    = soft;
-        out_stock->vol_l   = vol_l;
-        out_stock->vol_r   = vol_r;
-        out_stock->rt_shad = rt_shad;
+        out_stock->shad        = shad;
+        out_stock->fsr         = fsr;
+        out_stock->gi          = gi;
+        out_stock->refl        = refl;
+        out_stock->bvh         = bvh;
+        out_stock->soft        = soft;
+        out_stock->vol_l       = vol_l;
+        out_stock->vol_r       = vol_r;
+        out_stock->out_w       = out_w;
+        out_stock->out_h       = out_h;
+        out_stock->rt_lod_shad = rt_lod;
+        out_stock->rt_shad     = rt_shad;
     }
     return 1;
+}
+
+static uint32_t xom_pro_fsr_tier(uint32_t res_pct, uint32_t stock_fsr) {
+    if (res_pct == 0u) return stock_fsr;
+    if (res_pct <= 54u) return 4u; /* 50% (1920x1080 -> PSSR 4K) */
+    if (res_pct <= 62u) return 3u; /* 58.8% (2240x1260 -> PSSR 4K) */
+    return 2u;                     /* 66.7% (2560x1440 -> PSSR 4K; safe stock Pro VRAM ceiling) */
+}
+
+static void xom_want_output_dims(uint32_t output_res, uint32_t stock_w, uint32_t stock_h,
+                                 uint32_t *out_w, uint32_t *out_h) {
+    if (output_res == 1440u) {
+        *out_w = 2560u;
+        *out_h = 1440u;
+    } else if (output_res == 1080u) {
+        *out_w = 1920u;
+        *out_h = 1080u;
+    } else {
+        *out_w = stock_w;
+        *out_h = stock_h;
+    }
 }
 
 static int xom_scan_gfx_mgr_range(uint32_t pid, uint64_t base, uint32_t lo, uint32_t hi,
@@ -789,8 +822,13 @@ static int xom_scan_gfx_mgr_range(uint32_t pid, uint64_t base, uint32_t lo, uint
 }
 
 static int xom_gfx_any_requested(const struct vt_state *st) {
-    return (st->cfg.low_shadows > 0u || st->cfg.low_volumetric != 0u ||
-            st->cfg.low_bvh != 0u || (st->is_pro && st->cfg.pro_rt_half != 0u));
+    if (st->cfg.low_shadows > 0u || st->cfg.low_reflections != 0u ||
+        st->cfg.low_volumetric != 0u || st->cfg.low_bvh != 0u ||
+        st->cfg.output_res == 1440u || st->cfg.output_res == 1080u)
+        return 1;
+    if (st->is_pro && (st->cfg.pro_rt_half != 0u || st->cfg.res_pct != 0u))
+        return 1;
+    return 0;
 }
 
 static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
@@ -803,7 +841,7 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
     pid = (uint32_t)st->game_pid;
     base = st->game_base;
 
-    /* 1. Locate CSettingsManager* once (read-only, throttled to 1 Hz until ready) */
+    /* 1. Locate CSettingsManager* once (exact profile RVA first, bounded rw- fallback scan) */
     if (g_xom_gfx_ptr_rva == 0u) {
         uint32_t hit_rva = 0u;
         uint64_t hit_mgr = 0ull;
@@ -813,16 +851,17 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
         g_xom_gfx_scan_ms = now;
         if (prof->settings_mgr_ptr_rva != 0u) {
             uint64_t p1 = 0ull;
-            if (g_xom_scan_bounds_set &&
-                (prof->settings_mgr_ptr_rva < g_xom_scan_lo ||
-                 prof->settings_mgr_ptr_rva + 8u > g_xom_scan_hi))
-                return;
-            if (g_io.read_mem(pid, base + prof->settings_mgr_ptr_rva,
+            int in_bounds = (!g_xom_scan_bounds_set ||
+                             (prof->settings_mgr_ptr_rva >= g_xom_scan_lo &&
+                              prof->settings_mgr_ptr_rva + 8u <= g_xom_scan_hi));
+            if (in_bounds &&
+                g_io.read_mem(pid, base + prof->settings_mgr_ptr_rva,
                               (uint8_t *)&p1, 8u) == 0 &&
                 xom_validate_gfx_mgr(pid, base, p1, &hit_mgr, &stock)) {
                 hit_rva = prof->settings_mgr_ptr_rva;
             }
-        } else if (prof->settings_mgr_hint_rva >= 0x4000u) {
+        }
+        if (hit_rva == 0u && prof->settings_mgr_hint_rva >= 0x4000u) {
             uint32_t lo, hi, tight_lo, tight_hi;
             if (g_xom_scan_bounds_set) {
                 lo = g_xom_scan_lo;
@@ -831,14 +870,14 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                 lo = (prof->settings_mgr_hint_rva - 0x4000u) & ~0xfffu;
                 hi = lo + 0x8000u;
             }
-            if (hi <= lo || hi - lo < 8u)
-                return;
-            tight_lo = (prof->settings_mgr_hint_rva > lo + 0x200u)
-                           ? (prof->settings_mgr_hint_rva - 0x200u) : lo;
-            tight_hi = (prof->settings_mgr_hint_rva + 0x200u < hi)
-                           ? (prof->settings_mgr_hint_rva + 0x200u) : hi;
-            if (!xom_scan_gfx_mgr_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_mgr, &stock))
-                xom_scan_gfx_mgr_range(pid, base, lo, hi, &hit_rva, &hit_mgr, &stock);
+            if (hi > lo && hi - lo >= 8u) {
+                tight_lo = (prof->settings_mgr_hint_rva > lo + 0x200u)
+                               ? (prof->settings_mgr_hint_rva - 0x200u) : lo;
+                tight_hi = (prof->settings_mgr_hint_rva + 0x200u < hi)
+                               ? (prof->settings_mgr_hint_rva + 0x200u) : hi;
+                if (!xom_scan_gfx_mgr_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_mgr, &stock))
+                    xom_scan_gfx_mgr_range(pid, base, lo, hi, &hit_rva, &hit_mgr, &stock);
+            }
         }
         if (hit_rva != 0u) {
             g_xom_gfx_ptr_rva = hit_rva;
@@ -848,10 +887,11 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                 g_xom_gfx_dirty = 1;
             if (g_io.log_fn)
                 g_io.log_fn("OK", "xom: CSettingsManager locked @ 0x%x -> mgr 0x%llx "
-                            "(stock: shad=%u soft=%u rt=%u vol=%u/%u bvh=%u gi=%u)",
+                            "(stock: %ux%u fsr=%u shad=%u soft=%u rt=%u/%u refl=%u vol=%u/%u bvh=%u gi=%u)",
                             hit_rva, (unsigned long long)hit_mgr,
-                            stock.shad, stock.soft, (unsigned)stock.rt_shad,
-                            stock.vol_l, stock.vol_r, stock.bvh, stock.gi);
+                            stock.out_w, stock.out_h, stock.fsr, stock.shad, stock.soft,
+                            (unsigned)stock.rt_shad, (unsigned)stock.rt_lod_shad,
+                            stock.refl, stock.vol_l, stock.vol_r, stock.bvh, stock.gi);
         }
         if (g_xom_gfx_ptr_rva == 0u)
             return;
@@ -874,12 +914,39 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
     {
         uint64_t p1 = 0ull, cur_mgr = 0ull;
         uint8_t busy = 1u, one = 1u;
-        uint32_t want_shad, want_soft, want_vol_l, want_vol_r, want_bvh, want_gi, want_fps;
-        uint8_t want_rt_shad, want_mb;
+        uint32_t want_shad, want_soft, want_refl, want_vol_l, want_vol_r, want_bvh, want_gi;
+        uint32_t want_fsr, want_out_w, want_out_h, want_fps;
+        uint8_t want_rt_shad, want_rt_lod, want_mb;
         float want_lod;
-        int want_any = xom_gfx_any_requested(st);
+        int differs_from_stock;
 
-        if (!want_any && !g_xom_gfx_owned) {
+        want_shad    = (st->cfg.low_shadows >= 1u) ? 1u : g_xom_gfx_stock.shad;
+        want_soft    = (st->cfg.low_shadows >= 2u) ? 0u : g_xom_gfx_stock.soft;
+        want_rt_shad = (st->cfg.low_shadows >= 3u) ? 0u : g_xom_gfx_stock.rt_shad;
+        want_rt_lod  = (st->cfg.low_shadows >= 3u) ? 0u : g_xom_gfx_stock.rt_lod_shad;
+        want_refl    = st->cfg.low_reflections ? 0u : g_xom_gfx_stock.refl;
+        want_vol_l   = st->cfg.low_volumetric ? 0u : g_xom_gfx_stock.vol_l;
+        want_vol_r   = st->cfg.low_volumetric ? 0u : g_xom_gfx_stock.vol_r;
+        want_bvh     = st->cfg.low_bvh ? 0u : g_xom_gfx_stock.bvh;
+        want_gi      = (st->is_pro && st->cfg.pro_rt_half) ? 0u : g_xom_gfx_stock.gi;
+        want_fsr     = st->is_pro ? xom_pro_fsr_tier(st->cfg.res_pct, g_xom_gfx_stock.fsr)
+                                  : g_xom_gfx_stock.fsr;
+        xom_want_output_dims(st->cfg.output_res, g_xom_gfx_stock.out_w, g_xom_gfx_stock.out_h,
+                             &want_out_w, &want_out_h);
+
+        differs_from_stock = (want_shad != g_xom_gfx_stock.shad ||
+                              want_soft != g_xom_gfx_stock.soft ||
+                              want_rt_shad != g_xom_gfx_stock.rt_shad ||
+                              want_rt_lod != g_xom_gfx_stock.rt_lod_shad ||
+                              want_refl != g_xom_gfx_stock.refl ||
+                              want_vol_l != g_xom_gfx_stock.vol_l ||
+                              want_vol_r != g_xom_gfx_stock.vol_r ||
+                              want_bvh != g_xom_gfx_stock.bvh ||
+                              want_gi != g_xom_gfx_stock.gi ||
+                              want_fsr != g_xom_gfx_stock.fsr ||
+                              want_out_w != g_xom_gfx_stock.out_w ||
+                              want_out_h != g_xom_gfx_stock.out_h);
+        if (!differs_from_stock && !g_xom_gfx_owned) {
             g_xom_gfx_dirty = 0;
             return;
         }
@@ -895,25 +962,27 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
         if (g_io.read_mem(pid, cur_mgr + XOM_GFX_OFF_BUSY, &busy, 1u) != 0 || busy != 0u)
             return; /* busy: retry on next 250 ms tick */
 
-        want_shad    = (st->cfg.low_shadows >= 1u) ? 1u : g_xom_gfx_stock.shad;
-        want_soft    = (st->cfg.low_shadows >= 2u) ? 0u : g_xom_gfx_stock.soft;
-        want_rt_shad = (st->cfg.low_shadows >= 3u) ? 0u : g_xom_gfx_stock.rt_shad;
-        want_vol_l   = st->cfg.low_volumetric ? 0u : g_xom_gfx_stock.vol_l;
-        want_vol_r   = st->cfg.low_volumetric ? 0u : g_xom_gfx_stock.vol_r;
-        want_bvh     = st->cfg.low_bvh ? 0u : g_xom_gfx_stock.bvh;
-        want_gi      = (st->is_pro && st->cfg.pro_rt_half) ? 0u : g_xom_gfx_stock.gi;
-        want_fps     = st->cfg.fps ? st->cfg.fps : 60u;
-        want_mb      = st->cfg.motion_blur ? 1u : 0u;
-        want_lod     = (st->cfg.lod_scale > 0u || st->auto_lod < 0.999f)
-                           ? xom_effective_lod(st) : 1.0f;
+        want_fps = st->cfg.fps ? st->cfg.fps : 60u;
+        want_mb  = st->cfg.motion_blur ? 1u : 0u;
+        want_lod = (st->cfg.lod_scale > 0u || st->auto_lod < 0.999f)
+                       ? xom_effective_lod(st) : 1.0f;
 
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_SHAD,    (const uint8_t *)&want_shad, 4u);
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_SOFT,    (const uint8_t *)&want_soft, 4u);
+        g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_RT_LOD,  &want_rt_lod, 1u);
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_RT_SHAD, &want_rt_shad, 1u);
+        g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_REFL,    (const uint8_t *)&want_refl, 4u);
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_VOL_L,   (const uint8_t *)&want_vol_l, 4u);
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_VOL_R,   (const uint8_t *)&want_vol_r, 4u);
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_BVH,     (const uint8_t *)&want_bvh, 4u);
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_GI,      (const uint8_t *)&want_gi, 4u);
+        if (st->is_pro)
+            g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_FSR, (const uint8_t *)&want_fsr, 4u);
+        if (st->cfg.output_res == 1440u || st->cfg.output_res == 1080u || g_xom_out_owned) {
+            g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_OUT_W, (const uint8_t *)&want_out_w, 4u);
+            g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_OUT_H, (const uint8_t *)&want_out_h, 4u);
+            g_xom_out_owned = (st->cfg.output_res == 1440u || st->cfg.output_res == 1080u) ? 1 : 0;
+        }
         /* Keep FPS cap, Motion Blur, and LOD Scale aligned before ApplySettings runs */
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_FPS,     (const uint8_t *)&want_fps, 4u);
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_MB,      &want_mb, 1u);
@@ -921,12 +990,14 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
 
         if (g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_REAPPLY, &one, 1u) == 0) {
             g_xom_gfx_dirty = 0;
-            g_xom_gfx_owned = want_any ? 1 : 0;
+            g_xom_gfx_owned = differs_from_stock ? 1 : 0;
             g_xom_gfx_reapply_check = 1;
             if (g_io.log_fn)
-                g_io.log_fn("OK", "xom: triggered live ApplySettings (shad=%u vol=%u bvh=%u rt_half=%u)",
-                            st->cfg.low_shadows, st->cfg.low_volumetric,
-                            st->cfg.low_bvh, st->is_pro ? st->cfg.pro_rt_half : 0u);
+                g_io.log_fn("OK", "xom: triggered live ApplySettings (out=%ux%u fsr=%u shad=%u refl=%u vol=%u bvh=%u rt_half=%u)",
+                            want_out_w, want_out_h, want_fsr,
+                            st->cfg.low_shadows, st->cfg.low_reflections,
+                            st->cfg.low_volumetric, st->cfg.low_bvh,
+                            st->is_pro ? st->cfg.pro_rt_half : 0u);
         }
     }
 }
@@ -1312,6 +1383,7 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_gfx_scan_ms     = 0;
     g_xom_gfx_dirty       = 0;
     g_xom_gfx_owned       = 0;
+    g_xom_out_owned       = 0;
     g_xom_gfx_reapply_check = 0;
     g_last_fps_ms      = now_ms();
     /* Flush any pending debounced slider/toggle save before rebuilding SHM for the detected profile */
@@ -1394,6 +1466,7 @@ void vt_bridge_detach(void) {
     g_xom_gfx_scan_ms     = 0;
     g_xom_gfx_dirty       = 0;
     g_xom_gfx_owned       = 0;
+    g_xom_out_owned       = 0;
     g_xom_gfx_reapply_check = 0;
 }
 
