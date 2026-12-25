@@ -205,7 +205,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 </nav>
 
 <div class="warn-bar err" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
-<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (no kstuff):</b> Game code (.text) is execute-only on this firmware. <b>FPS Unlock (try 60 FPS) &amp; Motion Blur</b> are active via safe RAM writes; Render Scale, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require kstuff.</div>
+<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Unlock (try 60 FPS) &amp; Motion Blur</b> are active via safe RAM writes; Render Scale, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump (e.g. via kstuff-ng / ElKerninoStuff).</div>
 <div class="warn-bar" id="formatBar">Frame Generation is paused because the display buffer format is unsupported.</div>
 <div class="warn-bar" id="compatBar"></div>
 <div class="sys-bar" id="sysBar"><span>Detecting console &amp; display...</span></div>
@@ -532,7 +532,7 @@ async function loadDiag(){
       ['Timecycle Hook',d.xom_mode?'Skipped (XOM)':hkTxt(h.timecycle),d.xom_mode?'d-warn':hkCls(h.timecycle)],
       ['Camera FOV',d.xom_mode?'Skipped (XOM)':hkTxt(h.cam_fov),d.xom_mode?'d-warn':hkCls(h.cam_fov)],
       ['Camera Aspect',d.xom_mode?'Skipped (XOM)':hkTxt(h.cam_aspect),d.xom_mode?'d-warn':hkCls(h.cam_aspect)],
-      ['FG Status',d.xom_mode?'Needs kstuff':(d.fg&&d.fg.enabled?(d.fg.flips+' flips / '+d.fg.skips+' skips'):'OFF'),d.xom_mode?'d-warn':(d.fg&&d.fg.enabled?'d-ok':'')],
+      ['FG Status',d.xom_mode?'Needs FSELF/dump':(d.fg&&d.fg.enabled?(d.fg.flips+' flips / '+d.fg.skips+' skips'):'OFF'),d.xom_mode?'d-warn':(d.fg&&d.fg.enabled?'d-ok':'')],
       ['Compat Flags',d.compat_flags?('0x'+d.compat_flags.toString(16)):'Clean',d.compat_flags?'d-warn':'d-ok']
     ];
     document.getElementById('diagGrid').innerHTML=items.map(x=>'<div class="d-item '+x[2]+'">'+x[0]+'<b>'+x[1]+'</b></div>').join('');
@@ -590,7 +590,7 @@ async function loadStatus(full=true){
     const ftMs=j.fg_avg_dt_us>0?(j.fg_avg_dt_us/1000):(j.live_fps>0?(1000/j.live_fps):0);
     if(ftMs>0){ftHist.push(ftMs);if(ftHist.length>60)ftHist.shift();drawFt();}
     document.getElementById('formatBar').classList.toggle('show',badFormat);
-    const fgLbl=xom?'Needs kstuff':(badFormat?'Inactive':j.config&&j.config.fg?j.config.fg_mode===3?'ON (MOTION 2x)':(j.config.fg_mode===2?'ON (Smooth 3x)':(j.config.fg_mode===1?'ON (Smooth 2x)':'ON (Low-Latency)')):'OFF');
+    const fgLbl=xom?'Needs FSELF/dump':(badFormat?'Inactive':j.config&&j.config.fg?j.config.fg_mode===3?'ON (MOTION 2x)':(j.config.fg_mode===2?'ON (Smooth 3x)':(j.config.fg_mode===1?'ON (Smooth 2x)':'ON (Low-Latency)')):'OFF');
     document.getElementById('infoTxt').innerHTML=xom?('<span>Mode: <b>XOM Data-Only</b> &middot; Target: <b>'+(j.config&&j.config.fps?j.config.fps:60)+' FPS</b> &middot; Game Lock: <b>'+(j.xom_lock||'--')+'</b> &middot; Motion Blur: <b>'+(j.config&&j.config.motion_blur?'ON':'OFF')+'</b></span>'):('<span>FrameTime: <b>'+(ftMs>0?ftMs.toFixed(1)+' ms':'--')+'</b> &middot; FG: <b>'+fgLbl+'</b> &middot; Flips: <b>'+(j.fg_flips||0)+'</b> &middot; Skips: <b>'+(j.fg_skips||0)+'</b>'+(j.lfc_rate>=0?' &middot; LFC: <b>rate '+j.lfc_rate+'</b> ('+(j.lfc_changes||0)+')':'')+'</span>'+(j.drs_pct>0?'<span>Scale: <b>'+j.drs_pct+'%</b></span>':''));
     const noFg=j.game_attached&&!j.fg_reg_state?1:0;
     const vrrOn=typeof j.vrr_on==='number'?j.vrr_on:-1;

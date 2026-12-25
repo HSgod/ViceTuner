@@ -441,7 +441,9 @@ static int find_private_prx_cave(uint32_t pid, uint64_t base,
             break;
         ptr += (size_t)kv->kve_structsize;
 
-        if (!(kv->kve_protection & KVME_PROT_EXEC) || kv->kve_end <= kv->kve_start)
+        if ((kv->kve_protection & (KVME_PROT_READ | KVME_PROT_EXEC)) !=
+                (KVME_PROT_READ | KVME_PROT_EXEC) ||
+            kv->kve_end <= kv->kve_start)
             continue;
         start = kv->kve_start;
         end = kv->kve_end;

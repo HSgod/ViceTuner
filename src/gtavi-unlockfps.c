@@ -1302,7 +1302,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
 #endif
         int xm = verify_gtavi_xom_vtables(pid, base);
         if (xm != 1) {
-            notify("%s .text is execute-only (XOM, no kstuff) and this build is not mapped yet (supported: 01.000-01.002 & 01.003.001).",
+            notify("%s .text is execute-only (retail XOM / no FSELF) and this build is not mapped yet (supported: 01.000-01.002 & 01.003.001).",
                    titleid);
             logmsg("WARN", "xom: .text prot=0x%x and vtable fingerprint did not match any supported profile (rc=%d)",
                    text_prot, xm);
@@ -1328,7 +1328,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         vt_bridge_set_compat(0, 0, titleid);
         vt_bridge_set_drs_bounds(0u, 0u);
 #endif
-        notify("XOM Data-Only mode (no kstuff): %u FPS unlock & Motion Blur active. Code patches need kstuff.",
+        notify("XOM Data-Only mode (retail XOM): %u FPS unlock & Motion Blur active. Full mode needs FSELF/dump.",
                g_cfg.fps);
         logmsg("OK", "xom: attached in safe Data-Only mode (%s, target %u FPS, mb=%u) in %lu ms",
                prof->name, g_cfg.fps, g_cfg.motion_blur, elapsed_ms() - found_ms);
