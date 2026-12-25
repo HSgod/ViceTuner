@@ -1599,6 +1599,15 @@ static void test_skip_intro(void) {
     assert(apply_skip_intro(1, MOCK_BASE, rva));
     assert(slot[0] == 0xc7 && slot[13] == 0x81 && g_write_calls == 2);
     assert(apply_skip_intro(1, MOCK_BASE, rva) && g_write_calls == 2);
+
+    /* PRX prot=0x4 mdbg readability probe: rejects all-zero XOM, accepts real code */
+    mock_reset();
+    memset(g_mem + 0x1000u, 0x00, 64u);
+    assert(prx_text_mdbg_readable(1, MOCK_BASE, 0x4000u) == 0);
+    g_mem[0x1000u] = 0x55u; /* push rbp */
+    g_mem[0x1001u] = 0x48u;
+    assert(prx_text_mdbg_readable(1, MOCK_BASE, 0x4000u) == 1);
+    assert(prx_text_mdbg_readable(1, MOCK_BASE, 8u) == 0);
 }
 
 int main(void) {
