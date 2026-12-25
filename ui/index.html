@@ -186,7 +186,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 <div class="hdr-in">
 <div class="brand">
   <img src="/icon.png" alt="" onerror="this.style.display='none'">
-  <h1>ViceTuner <span class="ver" id="ver">v2.4.2</span></h1>
+  <h1>ViceTuner <span class="ver" id="ver">v2.4.3</span></h1>
 </div>
 <div class="hero-stats">
   <span class="chip fps" id="fps">-- FPS</span>
@@ -205,6 +205,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 </nav>
 
 <div class="warn-bar err" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
+<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (no kstuff):</b> Game code (.text) is execute-only on this firmware. <b>FPS Unlock (try 60 FPS) &amp; Motion Blur</b> are active via safe RAM writes; Render Scale, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require kstuff.</div>
 <div class="warn-bar" id="formatBar">Frame Generation is paused because the display buffer format is unsupported.</div>
 <div class="warn-bar" id="compatBar"></div>
 <div class="sys-bar" id="sysBar"><span>Detecting console &amp; display...</span></div>
@@ -369,6 +370,7 @@ const TUN_GFX=[
   {k:'base_highres',l:'Base PS5 HighRes Heap',s:'Experimental heap expansion for res_pct &gt; 67% (incompatible with FG)',t:'sw',m:'base',dis:()=>+state.config.fg?'Incompatible with Frame Generation':''},
   {k:'pro_rt_half',l:'PS5 Pro Half-Res RT',s:'Base PS5 RT tier on Pro for higher FPS',t:'sw',m:'pro'},
   {k:'pro_taa2u',l:'PS5 Pro Upscaler',s:'Use TAA2U instead of PSSR on PS5 Pro',t:'seg',vals:[0,1],names:['PSSR','TAA2U'],m:'pro'},
+  {k:'close_fix',l:'Close Game Fix (&lt;01.003)',s:'Opt-in CE-108255-1 exit fix for older 01.000-01.002 builds (auto-skipped on 01.003+)',t:'sw'},
   {k:'shortcuts',l:'DualSense Shortcuts',s:'L1+R1 + D-Pad / R3 live shortcuts (disable for phone cheat codes; see System tab)',t:'sw',live:1}
 ];
 const SLIDER_DEF=[
@@ -522,12 +524,15 @@ async function loadDiag(){
   try{
     const d=await fetch('/api/diagnostics?dry_run=1').then(r=>r.json());
     const h=d.hooks||{};
+    const dryTxt=!d.attached?'Waiting':(d.xom_mode?(d.dry_ok===1?'Data-Only OK':'Read Err'):(d.dry_ok===1?'Pass':'Mismatch'));
+    const dryCls=!d.attached?'':(d.dry_ok===1?'d-ok':'d-warn');
     const items=[
-      ['Dry-Run Check',d.dry_ok?'Pass':'Mismatch',d.dry_ok?'d-ok':'d-warn'],
-      ['Timecycle Hook',hkTxt(h.timecycle),hkCls(h.timecycle)],
-      ['Camera FOV',hkTxt(h.cam_fov),hkCls(h.cam_fov)],
-      ['Camera Aspect',hkTxt(h.cam_aspect),hkCls(h.cam_aspect)],
-      ['FG Status',d.fg&&d.fg.enabled?(d.fg.flips+' flips / '+d.fg.skips+' skips'):'OFF',d.fg&&d.fg.enabled?'d-ok':''],
+      ['Dry-Run Check',dryTxt,dryCls],
+      ['Exec Mode',!d.attached?'Waiting':(d.xom_mode?'XOM Data-Only':'Full (.text R+X)'),!d.attached?'':(d.xom_mode?'d-warn':'d-ok')],
+      ['Timecycle Hook',d.xom_mode?'Skipped (XOM)':hkTxt(h.timecycle),d.xom_mode?'d-warn':hkCls(h.timecycle)],
+      ['Camera FOV',d.xom_mode?'Skipped (XOM)':hkTxt(h.cam_fov),d.xom_mode?'d-warn':hkCls(h.cam_fov)],
+      ['Camera Aspect',d.xom_mode?'Skipped (XOM)':hkTxt(h.cam_aspect),d.xom_mode?'d-warn':hkCls(h.cam_aspect)],
+      ['FG Status',d.xom_mode?'Needs kstuff':(d.fg&&d.fg.enabled?(d.fg.flips+' flips / '+d.fg.skips+' skips'):'OFF'),d.xom_mode?'d-warn':(d.fg&&d.fg.enabled?'d-ok':'')],
       ['Compat Flags',d.compat_flags?('0x'+d.compat_flags.toString(16)):'Clean',d.compat_flags?'d-warn':'d-ok']
     ];
     document.getElementById('diagGrid').innerHTML=items.map(x=>'<div class="d-item '+x[2]+'">'+x[0]+'<b>'+x[1]+'</b></div>').join('');
@@ -536,7 +541,7 @@ async function loadDiag(){
 document.getElementById('btnRefDiag').onclick=()=>loadDiag().then(()=>toast('Diagnostics refreshed'));
 document.getElementById('btnSaveCfg').onclick=()=>saveCfg('Saved to /data/vicetuner/config.txt');
 document.getElementById('btnResetCfg').onclick=async()=>{
-  Object.assign(state.config,{fps:60,fg:0,fg_mode:1,fg_enhanced_hud:0,fg_sharpness:0,fg_depth_fx:0,fg_dof_focus:50,reflex:0,atw:1,lfc:0,shortcuts:1,drs:0,refresh_hz:0,res_pct:50,output_res:0,weather_fix:0,auto_fps:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,motion_blur:1,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0});
+  Object.assign(state.config,{fps:60,fg:0,fg_mode:1,fg_enhanced_hud:0,fg_sharpness:0,fg_depth_fx:0,fg_dof_focus:50,reflex:0,atw:1,lfc:0,shortcuts:1,drs:0,refresh_hz:0,res_pct:50,output_res:0,close_fix:0,weather_fix:0,auto_fps:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,motion_blur:1,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0});
   renderAllCfg();await saveCfg('Config reset to defaults');
 };
 document.getElementById('btnResetSliders').onclick=async()=>{await fetch('/api/preset',{method:'POST',body:'preset=0'});await loadStatus(true);toast('Sliders reset');};
@@ -566,12 +571,14 @@ async function loadStatus(full=true){
     const badFormat=!!(j.game_attached && j.config && j.config.fg && (j.fg_reg_state & 128));
     const fgAct=j.game_attached&&j.config&&j.config.fg===1&&(j.fg_reg_state&8)&&!badFormat&&j.fg_flips>0;
     const fgMult=(j.config&&j.config.fg_mode===2)?3:2;
-    document.getElementById('fps').textContent=j.live_fps>0?(fgAct?(Math.round(j.live_fps)+' \u2192 '+Math.round(j.live_fps*fgMult)+' FPS'):(j.live_fps.toFixed(1)+' FPS')):'-- FPS';
+    const xom=!!(j.game_attached&&j.xom_mode);
+    document.getElementById('fps').textContent=xom?('XOM '+(j.config&&j.config.fps?j.config.fps:60)+' FPS'):(j.live_fps>0?(fgAct?(Math.round(j.live_fps)+' \u2192 '+Math.round(j.live_fps*fgMult)+' FPS'):(j.live_fps.toFixed(1)+' FPS')):'-- FPS');
     const te=document.getElementById('tmp');
     if(j.cpu_temp_c>0){te.style.display='inline-flex';te.innerHTML=j.cpu_temp_c+'&deg;C';}else te.style.display='none';
     document.getElementById('dot').className='dot'+(j.game_attached?' ok':'');
-    document.getElementById('st').textContent=j.game_attached?'GTA VI (PID '+j.pid+')':'Waiting for GTA VI';
+    document.getElementById('st').textContent=j.game_attached?('GTA VI (PID '+j.pid+(xom?' \u00b7 XOM':'')+')'):'Waiting for GTA VI';
     document.getElementById('warnBar').classList.toggle('show',!!j.fg_conflict);
+    document.getElementById('xomBar').classList.toggle('show',xom);
     const cb=document.getElementById('compatBar');
     if(j.compat_warn){cb.innerHTML='<b>Config notice:</b> '+j.compat_warn;cb.classList.add('show');}else cb.classList.remove('show');
     const mdl=j.is_pro?'PS5 Pro':'PS5 Fat / Slim';
@@ -583,8 +590,8 @@ async function loadStatus(full=true){
     const ftMs=j.fg_avg_dt_us>0?(j.fg_avg_dt_us/1000):(j.live_fps>0?(1000/j.live_fps):0);
     if(ftMs>0){ftHist.push(ftMs);if(ftHist.length>60)ftHist.shift();drawFt();}
     document.getElementById('formatBar').classList.toggle('show',badFormat);
-    const fgLbl=badFormat?'Inactive':j.config&&j.config.fg?j.config.fg_mode===3?'ON (MOTION 2x)':(j.config.fg_mode===2?'ON (Smooth 3x)':(j.config.fg_mode===1?'ON (Smooth 2x)':'ON (Low-Latency)')):'OFF';
-    document.getElementById('infoTxt').innerHTML='<span>FrameTime: <b>'+(ftMs>0?ftMs.toFixed(1)+' ms':'--')+'</b> &middot; FG: <b>'+fgLbl+'</b> &middot; Flips: <b>'+(j.fg_flips||0)+'</b> &middot; Skips: <b>'+(j.fg_skips||0)+'</b>'+(j.lfc_rate>=0?' &middot; LFC: <b>rate '+j.lfc_rate+'</b> ('+(j.lfc_changes||0)+')':'')+'</span>'+(j.drs_pct>0?'<span>Scale: <b>'+j.drs_pct+'%</b></span>':'');
+    const fgLbl=xom?'Needs kstuff':(badFormat?'Inactive':j.config&&j.config.fg?j.config.fg_mode===3?'ON (MOTION 2x)':(j.config.fg_mode===2?'ON (Smooth 3x)':(j.config.fg_mode===1?'ON (Smooth 2x)':'ON (Low-Latency)')):'OFF');
+    document.getElementById('infoTxt').innerHTML=xom?('<span>Mode: <b>XOM Data-Only</b> &middot; Target: <b>'+(j.config&&j.config.fps?j.config.fps:60)+' FPS</b> &middot; Game Lock: <b>'+(j.xom_lock||'--')+'</b> &middot; Motion Blur: <b>'+(j.config&&j.config.motion_blur?'ON':'OFF')+'</b></span>'):('<span>FrameTime: <b>'+(ftMs>0?ftMs.toFixed(1)+' ms':'--')+'</b> &middot; FG: <b>'+fgLbl+'</b> &middot; Flips: <b>'+(j.fg_flips||0)+'</b> &middot; Skips: <b>'+(j.fg_skips||0)+'</b>'+(j.lfc_rate>=0?' &middot; LFC: <b>rate '+j.lfc_rate+'</b> ('+(j.lfc_changes||0)+')':'')+'</span>'+(j.drs_pct>0?'<span>Scale: <b>'+j.drs_pct+'%</b></span>':''));
     const noFg=j.game_attached&&!j.fg_reg_state?1:0;
     const vrrOn=typeof j.vrr_on==='number'?j.vrr_on:-1;
     if(noFg!==state.no_fg||vrrOn!==state.vrr_on){state.no_fg=noFg;state.vrr_on=vrrOn;if(!full)renderAllCfg();}

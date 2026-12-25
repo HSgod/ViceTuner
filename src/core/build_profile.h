@@ -33,6 +33,7 @@ struct vt_build_profile {
     uint32_t low_bvh_rva;
     uint32_t motion_blur1_rva;
     uint32_t motion_blur2_rva;
+    uint32_t close_fix_rva; /* 0 on 01.003+ (fixed natively by Rockstar) */
 
     /* Main pool & Pro/Base high-res heap expansion */
     uint32_t pool_rvas[10];

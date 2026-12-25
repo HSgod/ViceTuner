@@ -35,6 +35,9 @@ static int                 g_minigame_30_active = 0;
 static uint32_t            g_pad_combo_held = 0;
 static int                 g_pad_shortcut_hooked = 0;
 static unsigned long       g_last_shortcut_ms = 0;
+static unsigned long       g_last_xom_ms = 0;
+static uint32_t            g_xom_last_logged_us = 0;
+static uint8_t             g_xom_last_logged_lock = 0xffu;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
 static int                 g_sky_fix_owned = 0;
@@ -59,7 +62,7 @@ static unsigned long now_ms(void) {
 
 static void push_shm_to_game(struct vt_state *st) {
     const struct vt_build_profile *prof = vt_profile_get();
-    if (!st->game_attached || !g_io.write_mem) return;
+    if (!st->game_attached || st->xom_mode || !g_io.write_mem) return;
     g_io.write_mem((uint32_t)st->game_pid,
                    st->game_base + prof->vt_tc_shm_rva + 8u,
                    (const uint8_t *)&st->shm.enabled,
@@ -70,7 +73,7 @@ static void sync_camera_hooks(struct vt_state *st);
 
 static void push_camera_to_game(struct vt_state *st) {
     const struct vt_build_profile *prof = vt_profile_get();
-    if (!st->game_attached || !g_io.write_mem || !prof->has_camera_hooks) return;
+    if (!st->game_attached || st->xom_mode || !g_io.write_mem || !prof->has_camera_hooks) return;
     g_io.write_mem((uint32_t)st->game_pid,
                    st->game_base + prof->vt_cam_shm_rva,
                    (const uint8_t *)&st->cam_shm,
@@ -96,7 +99,7 @@ static void apply_patch_group(uint32_t pid, uint64_t base,
 
 static void apply_antidowngrade_to_game(struct vt_state *st) {
     const struct vt_build_profile *prof = vt_profile_get();
-    if (!st->game_attached || !g_io.write_mem) return;
+    if (!st->game_attached || st->xom_mode || !g_io.write_mem) return;
     uint32_t pid = (uint32_t)st->game_pid;
     uint64_t base = st->game_base;
     /* Only restore stock bytes for groups ViceTuner itself enabled, so external
@@ -317,26 +320,89 @@ static void sync_camera_hooks(struct vt_state *st) {
     }
 }
 
+/* Safe XOM Data-Only keepalive (FW 14.xx retail without kstuff):
+ * Touches ONLY verified rw- data globals (never .text or executable caves).
+ * Re-applies FPS target, fwTimer 1.0x floor, and Motion Blur when the game
+ * resets them across loading screens or state transitions. */
+static void xom_keepalive_tick(struct vt_state *st) {
+    const struct vt_build_profile *prof = vt_profile_get();
+    uint32_t pid, want_fps, want_us, cur_us = 0u, cur_f = 0u;
+    uint32_t floor_bits = 0x39aec33eu; /* 1/3000s (1.0x speed) */
+    uint8_t cur_mb = 1u, want_mb, applied = 0u, auto_lock = 0xffu;
+    uint64_t base;
+
+    if (!st->game_attached || !st->xom_mode || !g_io.read_mem || !g_io.write_mem)
+        return;
+    pid = (uint32_t)st->game_pid;
+    base = st->game_base;
+
+    if (g_io.read_mem(pid, base + prof->g_min_frame_sec_rva, (uint8_t *)&cur_f, 4u) == 0 &&
+        cur_f != floor_bits) {
+        g_io.write_mem(pid, base + prof->g_min_frame_sec_rva, (const uint8_t *)&floor_bits, 4u);
+    }
+    if (g_io.read_mem(pid, base + prof->g_target_frame_sec_rva, (uint8_t *)&cur_f, 4u) == 0 &&
+        cur_f != floor_bits) {
+        g_io.write_mem(pid, base + prof->g_target_frame_sec_rva, (const uint8_t *)&floor_bits, 4u);
+    }
+
+    want_mb = st->cfg.motion_blur ? 1u : 0u;
+    if (g_io.read_mem(pid, base + prof->g_motion_blur_rva, &cur_mb, 1u) == 0 &&
+        cur_mb != want_mb) {
+        g_io.write_mem(pid, base + prof->g_motion_blur_rva, &want_mb, 1u);
+    }
+
+    want_fps = st->cfg.fps ? st->cfg.fps : 60u;
+    want_us = 1000000u / want_fps;
+    if (g_io.read_mem(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&cur_us, 4u) == 0 &&
+        cur_us != 0u && cur_us != want_us) {
+        if (g_io.write_mem(pid, base + prof->g_target_frametime_us_rva,
+                           (const uint8_t *)&want_us, 4u) == 0) {
+            g_io.write_mem(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1u);
+            if (g_io.log_fn && g_xom_last_logged_us != want_us) {
+                g_xom_last_logged_us = want_us;
+                g_io.log_fn("OK", "xom: applied data-only FPS target %u (%u -> %u us)",
+                            want_fps, cur_us, want_us);
+            }
+        }
+    }
+
+    if (g_io.read_mem(pid, base + prof->g_applied_framelock_rva, &applied, 1u) == 0) {
+        st->xom_applied_lock = applied;
+        if (g_io.log_fn && applied != g_xom_last_logged_lock && g_xom_last_logged_us != 0u) {
+            g_xom_last_logged_lock = applied;
+            g_io.log_fn("INFO", "xom: game g_applied_framelock=%u (target %u FPS)",
+                        (unsigned)applied, want_fps);
+        }
+    }
+}
+
 int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
     const struct vt_build_profile *prof = vt_profile_get();
     char warn[256];
     uint32_t compat = vt_check_compat(&g_st.cfg, g_st.is_pro, warn, sizeof(warn));
-    int dry_ok = 1;
+    int dry_ok = g_st.game_attached ? 1 : -1;
     if (dry_run && g_st.game_attached && g_io.read_mem) {
-        uint8_t cur[8], tc_orig[7], tc_patch[7];
         uint32_t pid = (uint32_t)g_st.game_pid;
         uint64_t base = g_st.game_base;
-        vt_tc_build_hook(prof->vt_tc_hook_rva, prof->tc_cave_rva,
-                         prof->vt_tc_shm_rva, prof->vt_tc_update_rva, prof->vt_tc_render_rva,
-                         prof->vt_tc_var_count, prof->vt_tc_canary_rva,
-                         tc_orig, tc_patch, NULL);
-        if (g_io.read_mem(pid, base + prof->vt_tc_hook_rva, cur, 7) != 0 ||
-            (memcmp(cur, tc_orig, 7) != 0 && memcmp(cur, tc_patch, 7) != 0))
-            dry_ok = 0;
+        if (g_st.xom_mode) {
+            uint32_t tmp_us = 0u;
+            if (g_io.read_mem(pid, base + prof->g_target_frametime_us_rva,
+                              (uint8_t *)&tmp_us, 4u) != 0)
+                dry_ok = 0;
+        } else {
+            uint8_t cur[8], tc_orig[7], tc_patch[7];
+            vt_tc_build_hook(prof->vt_tc_hook_rva, prof->tc_cave_rva,
+                             prof->vt_tc_shm_rva, prof->vt_tc_update_rva, prof->vt_tc_render_rva,
+                             prof->vt_tc_var_count, prof->vt_tc_canary_rva,
+                             tc_orig, tc_patch, NULL);
+            if (g_io.read_mem(pid, base + prof->vt_tc_hook_rva, cur, 7) != 0 ||
+                (memcmp(cur, tc_orig, 7) != 0 && memcmp(cur, tc_patch, 7) != 0))
+                dry_ok = 0;
+        }
     }
     uint32_t skip_why[5] = { 0u, 0u, 0u, 0u, 0u };
     uint32_t paced_us = 0u, q_head = 0u, q_tail = 0u;
-    if (g_st.game_attached && g_io.read_mem) {
+    if (g_st.game_attached && !g_st.xom_mode && g_io.read_mem) {
         struct fg_rt_ctx fctx;
         if (g_io.read_mem((uint32_t)g_st.game_pid, g_st.game_base + prof->fg_rt_ctx_rva,
                           (uint8_t *)&fctx, sizeof(fctx)) == 0 &&
@@ -357,7 +423,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         }
     }
     return snprintf(buf, cap,
-        "{\"version\":\"%s\",\"attached\":%d,\"is_pro\":%d,\"dry_run\":%d,\"dry_ok\":%d,"
+        "{\"version\":\"%s\",\"attached\":%d,\"is_pro\":%d,\"xom_mode\":%d,\"dry_run\":%d,\"dry_ok\":%d,"
         "\"hooks\":{\"timecycle\":%d,\"cam_fov\":%d,\"cam_aspect\":%d,"
         "\"sky_fix\":%d,\"lod_lock\":%d,\"quality_lock\":%d},"
         "\"fg\":{\"enabled\":%u,\"mode\":%u,\"reg_state\":%u,\"flips\":%u,\"skips\":%u,"
@@ -365,7 +431,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         "\"lfc\":{\"enabled\":%u,\"rate\":%d,\"changes\":%u},"
         "\"drs\":{\"target\":%u,\"pct\":%u,\"max_pct\":%u},"
         "\"compat_flags\":%u,\"compat_warn\":\"%s\"}",
-        VT_VERSION, g_st.game_attached, g_st.is_pro, dry_run ? 1 : 0, dry_ok,
+        VT_VERSION, g_st.game_attached, g_st.is_pro, g_st.xom_mode ? 1 : 0, dry_run ? 1 : 0, dry_ok,
         (int)g_tc_hook_rc, (int)g_fov_hook_rc, (int)g_asp_hook_rc,
         g_sky_fix_owned, g_lod_lock_owned, g_quality_lock_owned,
         g_st.cfg.fg, g_st.cfg.fg_mode, g_st.fg_reg_state, g_st.fg_flips, g_st.fg_skips,
@@ -404,6 +470,10 @@ int vt_bridge_pause120_active(void) {
     return g_pause_120_active;
 }
 
+int vt_bridge_xom_active(void) {
+    return g_st.xom_mode ? 1 : 0;
+}
+
 #ifdef HOST_TEST
 void vt_bridge_test_rewind_fps_clock(unsigned long ms);
 void vt_bridge_test_rewind_fps_clock(unsigned long ms) {
@@ -415,6 +485,10 @@ void vt_bridge_test_rewind_fps_clock(unsigned long ms) {
         g_last_shortcut_ms -= ms;
     else
         g_last_shortcut_ms = 0;
+    if (g_last_xom_ms >= ms)
+        g_last_xom_ms -= ms;
+    else
+        g_last_xom_ms = 0;
 }
 #endif
 
@@ -436,7 +510,7 @@ static int fg_ctrl_slot_valid(const struct fg_rt_ctrl *cur) {
 static void push_fg_ctrl_to_game(struct vt_state *st) {
     const struct vt_build_profile *prof = vt_profile_get();
     struct fg_rt_ctrl ctrl, cur;
-    if (!st->game_attached || !g_io.write_mem || !prof->has_fg_runtime) return;
+    if (!st->game_attached || st->xom_mode || !g_io.write_mem || !prof->has_fg_runtime) return;
     /* Gate writes on FG active (cfg.fg, live reg_state, or already-installed
      * FG_RT_SYMS_RVA magic) AND clean/valid RELRO slot so shifted future builds
      * never have unrelated RELRO data overwritten at FG_RT_CTRL_RVA. */
@@ -487,7 +561,7 @@ static uint32_t next_live_res_pct(uint32_t cur_pct, uint32_t max_pct) {
 
 static uint32_t push_drs_scale_to_game(struct vt_state *st, uint32_t pct) {
     const struct vt_build_profile *prof = vt_profile_get();
-    if (!st->game_attached || !g_io.write_mem || st->drs_max_pct == 0u) return 0u;
+    if (!st->game_attached || st->xom_mode || !g_io.write_mem || st->drs_max_pct == 0u) return 0u;
     if (pct > st->drs_max_pct) pct = st->drs_max_pct;
     if (pct < 45u) pct = 45u;
     uint32_t out_w = (st->drs_out_res == 1440u) ? 2560u : (st->drs_out_res == 1080u ? 1920u : 3840u);
@@ -517,13 +591,17 @@ static void on_config_save_cb(struct vt_state *st) {
     st->quality_lock         = st->cfg.quality_lock ? 1u : 0u;
     vt_build_shm(&st->shm, st->cfg.preset, &st->sliders, st->auto_lod);
     vt_config_save(&st->cfg, VT_CONFIG_PATH);
-    push_shm_to_game(st);
-    apply_antidowngrade_to_game(st);
-    push_fg_ctrl_to_game(st);
-    if (st->cfg.drs == 0u && st->drs_max_pct > 0u && st->drs_pct != st->drs_max_pct) {
-        g_drs_low_streak = 0;
-        g_drs_high_streak = 0;
-        push_drs_scale_to_game(st, st->drs_max_pct);
+    if (st->xom_mode) {
+        xom_keepalive_tick(st);
+    } else {
+        push_shm_to_game(st);
+        apply_antidowngrade_to_game(st);
+        push_fg_ctrl_to_game(st);
+        if (st->cfg.drs == 0u && st->drs_max_pct > 0u && st->drs_pct != st->drs_max_pct) {
+            g_drs_low_streak = 0;
+            g_drs_high_streak = 0;
+            push_drs_scale_to_game(st, st->drs_max_pct);
+        }
     }
     if (g_io.log_fn) g_io.log_fn("INFO", "vt: saved config to %s", VT_CONFIG_PATH);
     if (g_io.on_cfg_change) g_io.on_cfg_change(&st->cfg, 1);
@@ -618,10 +696,12 @@ void vt_bridge_set_drs_bounds(uint32_t boot_res_pct, uint32_t output_res) {
     g_drs_manual_lock = 0;
 }
 
-void vt_bridge_attach(uint32_t pid, uint64_t base) {
+void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_st.game_pid      = (int)pid;
     g_st.game_base     = base;
     g_st.game_attached = 1;
+    g_st.xom_mode      = xom_mode ? 1 : 0;
+    g_st.xom_applied_lock = 0u;
     g_last_fc          = 0;
     g_last_exec_cnt    = 0;
     g_low_streak       = 0;
@@ -635,6 +715,9 @@ void vt_bridge_attach(uint32_t pid, uint64_t base) {
     g_pad_combo_held      = 0u;
     g_pad_shortcut_hooked = 0;
     g_last_shortcut_ms    = 0;
+    g_last_xom_ms         = 0;
+    g_xom_last_logged_us  = 0u;
+    g_xom_last_logged_lock = 0xffu;
     g_last_fps_ms      = now_ms();
     /* Flush any pending debounced slider/toggle save before rebuilding SHM for the detected profile */
     if (g_cfg_save_dirty) {
@@ -642,11 +725,18 @@ void vt_bridge_attach(uint32_t pid, uint64_t base) {
         vt_config_save(&g_st.cfg, VT_CONFIG_PATH);
     }
     vt_build_shm(&g_st.shm, g_st.cfg.preset, &g_st.sliders, g_st.auto_lod);
-    install_timecycle_hook(&g_st);
-    push_camera_to_game(&g_st);
-    push_fg_ctrl_to_game(&g_st);
-    if (g_st.lod_lock || g_st.sky_fix || g_st.quality_lock)
-        apply_antidowngrade_to_game(&g_st);
+    if (g_st.xom_mode) {
+        g_tc_hook_rc  = VT_HOOK_ALREADY;
+        g_fov_hook_rc = VT_HOOK_ALREADY;
+        g_asp_hook_rc = VT_HOOK_ALREADY;
+        xom_keepalive_tick(&g_st);
+    } else {
+        install_timecycle_hook(&g_st);
+        push_camera_to_game(&g_st);
+        push_fg_ctrl_to_game(&g_st);
+        if (g_st.lod_lock || g_st.sky_fix || g_st.quality_lock)
+            apply_antidowngrade_to_game(&g_st);
+    }
     {
         char warn[256];
         if (vt_check_compat(&g_st.cfg, g_st.is_pro, warn, sizeof(warn)) != 0u && g_io.log_fn)
@@ -654,10 +744,16 @@ void vt_bridge_attach(uint32_t pid, uint64_t base) {
     }
 }
 
+void vt_bridge_attach(uint32_t pid, uint64_t base) {
+    vt_bridge_attach_ex(pid, base, 0);
+}
+
 void vt_bridge_detach(void) {
     g_st.game_attached = 0;
     g_st.game_pid      = 0;
     g_st.game_base     = 0;
+    g_st.xom_mode      = 0;
+    g_st.xom_applied_lock = 0u;
     g_st.live_fps      = 0.0f;
     g_st.auto_lod      = 1.00f;
     g_st.fg_flips      = 0u;
@@ -683,6 +779,9 @@ void vt_bridge_detach(void) {
     g_pad_combo_held      = 0u;
     g_pad_shortcut_hooked = 0;
     g_last_shortcut_ms    = 0;
+    g_last_xom_ms         = 0;
+    g_xom_last_logged_us  = 0u;
+    g_xom_last_logged_lock = 0xffu;
 }
 
 void vt_bridge_poll(int timeout_ms) {
@@ -730,6 +829,13 @@ void vt_bridge_poll(int timeout_ms) {
         g_io.read_vrr(&g_st.vrr_on, &g_st.vrr_min_hz, &g_st.vrr_max_hz);
     }
     if (!g_st.game_attached || !g_io.read_mem) return;
+    if (g_st.xom_mode) {
+        if (g_last_xom_ms == 0 || now - g_last_xom_ms >= 250u) {
+            g_last_xom_ms = now;
+            xom_keepalive_tick(&g_st);
+        }
+        return;
+    }
     const struct vt_build_profile *prof = vt_profile_get();
 
     /* DualSense L1 + R1 + D-Pad / R3 in-game shortcuts (L2/R2 released):

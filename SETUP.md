@@ -21,6 +21,7 @@ low_volumetric=0
 lod_scale=0
 low_bvh=0
 base_highres=0
+close_fix=0
 weather_fix=0
 fg=0
 fg_mode=1
@@ -106,6 +107,7 @@ All options below default to **`0`** and require loading the payload **before** 
 
 | Option | Values | Default | What it does |
 | --- | --- | --- | --- |
+| **`close_fix`** | `0` / `1` | `0` | Opt-in CE-108255-1 close-game crash fix for older `01.000–01.002` builds (automatically skipped on `01.003+`, which fixed it natively). |
 | **`weather_fix`** | `0` / `1` | `0` | `[LIVE]` **Dynamic Weather (All 181 Cycles)**: unlocks all 181 random weather cycles without story lock (zero code cave, works on `01.000–01.003.001`, reversible live). |
 | **`preset`** | `0`–`15` | `0` | Startup Timecycle ReShade preset (`0` = Stock, `1`–`15` = ViceTuner visual profiles). |
 | **`drs`** | `0` / `30` / `40` / `60` | `0` | `[LIVE]` Dynamic Resolution Scaling (`TAA2U` & `PSSR`) — smoothly lowers internal render `%` within the boot VRAM ceiling (down to `45%`) to hold the target FPS (clamped to `<= fps`); requires `res_pct > 0`. Note: while DRS actively scales below boot `res_pct`, planar mirror reflections may temporarily appear offset or dark until resolution scales back up. |

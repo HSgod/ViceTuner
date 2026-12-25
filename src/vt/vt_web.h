@@ -37,6 +37,8 @@ struct vt_state {
     uint16_t              vrr_min_hz;       /* VRR min Hz (e.g. 48) or 0 */
     uint16_t              vrr_max_hz;       /* VRR max Hz (e.g. 120) or 0 */
     int                   fg_cave_conflict; /* 1 = .text cave occupied   */
+    int                   xom_mode;         /* 1 = execute-only .text (Data-Only) */
+    uint8_t               xom_applied_lock; /* live g_applied_framelock in XOM    */
     char                  title_id[16];
     int                   game_attached;
     int                   game_pid;

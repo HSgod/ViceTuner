@@ -406,18 +406,25 @@ struct vt_mock_game {
     struct fg_rt_ctx     fg_ctx;
     struct lfc_rt_ctx    lfc_ctx;
     uint32_t             target_ft_us;
+    uint32_t             min_frame_sec;
+    uint32_t             target_frame_sec;
     uint32_t             pad_btns;
     float                drs_scale;
     uint8_t              req_framelock;
+    uint8_t              applied_framelock;
+    uint8_t              motion_blur;
     uint8_t              tc_hook[7];
     uint8_t              tc_cave[160];
     int                  on_cfg_change_calls;
     int                  on_cfg_saw_pause120;
+    int                  text_accesses;
+    int                  write_calls;
 };
 
 static struct vt_mock_game g_vgame;
 
 static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
+    const struct vt_build_profile *prof = vt_profile_get();
     uint64_t rva;
     uint8_t *slot = NULL;
     size_t   cap = 0;
@@ -426,40 +433,54 @@ static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
         return -1;
     rva = addr - MOCK_BASE;
 
-    if (rva >= VT_TC_SHM_RVA && rva + len <= VT_TC_SHM_RVA + sizeof(g_vgame.tc_shm)) {
-        slot = (uint8_t *)&g_vgame.tc_shm + (rva - VT_TC_SHM_RVA);
-        cap = sizeof(g_vgame.tc_shm) - (size_t)(rva - VT_TC_SHM_RVA);
-    } else if (rva >= VT_CAM_SHM_RVA && rva + len <= VT_CAM_SHM_RVA + sizeof(g_vgame.cam_shm)) {
-        slot = (uint8_t *)&g_vgame.cam_shm + (rva - VT_CAM_SHM_RVA);
-        cap = sizeof(g_vgame.cam_shm) - (size_t)(rva - VT_CAM_SHM_RVA);
-    } else if (rva >= FG_RT_CTRL_RVA && rva + len <= FG_RT_CTRL_RVA + sizeof(g_vgame.fg_ctrl)) {
-        slot = (uint8_t *)&g_vgame.fg_ctrl + (rva - FG_RT_CTRL_RVA);
-        cap = sizeof(g_vgame.fg_ctrl) - (size_t)(rva - FG_RT_CTRL_RVA);
-    } else if (rva == FG_RT_SYMS_RVA && len <= sizeof(g_vgame.fg_syms_magic)) {
+    if (rva >= prof->vt_tc_shm_rva && rva + len <= prof->vt_tc_shm_rva + sizeof(g_vgame.tc_shm)) {
+        slot = (uint8_t *)&g_vgame.tc_shm + (rva - prof->vt_tc_shm_rva);
+        cap = sizeof(g_vgame.tc_shm) - (size_t)(rva - prof->vt_tc_shm_rva);
+    } else if (rva >= prof->vt_cam_shm_rva && rva + len <= prof->vt_cam_shm_rva + sizeof(g_vgame.cam_shm)) {
+        slot = (uint8_t *)&g_vgame.cam_shm + (rva - prof->vt_cam_shm_rva);
+        cap = sizeof(g_vgame.cam_shm) - (size_t)(rva - prof->vt_cam_shm_rva);
+    } else if (rva >= prof->fg_rt_ctrl_rva && rva + len <= prof->fg_rt_ctrl_rva + sizeof(g_vgame.fg_ctrl)) {
+        slot = (uint8_t *)&g_vgame.fg_ctrl + (rva - prof->fg_rt_ctrl_rva);
+        cap = sizeof(g_vgame.fg_ctrl) - (size_t)(rva - prof->fg_rt_ctrl_rva);
+    } else if (rva == prof->fg_rt_syms_rva && len <= sizeof(g_vgame.fg_syms_magic)) {
         slot = (uint8_t *)&g_vgame.fg_syms_magic;
         cap = sizeof(g_vgame.fg_syms_magic);
-    } else if (rva >= FG_RT_CTX_RVA && rva + len <= FG_RT_CTX_RVA + sizeof(g_vgame.fg_ctx)) {
-        slot = (uint8_t *)&g_vgame.fg_ctx + (rva - FG_RT_CTX_RVA);
-        cap = sizeof(g_vgame.fg_ctx) - (size_t)(rva - FG_RT_CTX_RVA);
-    } else if (rva >= LFC_RT_CTX_RVA && rva + len <= LFC_RT_CTX_RVA + sizeof(g_vgame.lfc_ctx)) {
-        slot = (uint8_t *)&g_vgame.lfc_ctx + (rva - LFC_RT_CTX_RVA);
-        cap = sizeof(g_vgame.lfc_ctx) - (size_t)(rva - LFC_RT_CTX_RVA);
-    } else if (rva == FG_TARGET_FT_US_RVA && len == 4u) {
+    } else if (rva >= prof->fg_rt_ctx_rva && rva + len <= prof->fg_rt_ctx_rva + sizeof(g_vgame.fg_ctx)) {
+        slot = (uint8_t *)&g_vgame.fg_ctx + (rva - prof->fg_rt_ctx_rva);
+        cap = sizeof(g_vgame.fg_ctx) - (size_t)(rva - prof->fg_rt_ctx_rva);
+    } else if (rva >= prof->lfc_rt_ctx_rva && rva + len <= prof->lfc_rt_ctx_rva + sizeof(g_vgame.lfc_ctx)) {
+        slot = (uint8_t *)&g_vgame.lfc_ctx + (rva - prof->lfc_rt_ctx_rva);
+        cap = sizeof(g_vgame.lfc_ctx) - (size_t)(rva - prof->lfc_rt_ctx_rva);
+    } else if (rva == prof->g_target_frametime_us_rva && len == 4u) {
         slot = (uint8_t *)&g_vgame.target_ft_us;
         cap = 4u;
-    } else if (rva == VT_PAD_BTN_RVA && len == 4u) {
+    } else if (rva == prof->g_min_frame_sec_rva && len == 4u) {
+        slot = (uint8_t *)&g_vgame.min_frame_sec;
+        cap = 4u;
+    } else if (rva == prof->g_target_frame_sec_rva && len == 4u) {
+        slot = (uint8_t *)&g_vgame.target_frame_sec;
+        cap = 4u;
+    } else if (rva == prof->vt_pad_btn_rva && len == 4u) {
         slot = (uint8_t *)&g_vgame.pad_btns;
         cap = 4u;
-    } else if (rva == VT_DRS_SCALE_RVA && len == 4u) {
+    } else if (rva == prof->vt_drs_scale_rva && len == 4u) {
         slot = (uint8_t *)&g_vgame.drs_scale;
         cap = 4u;
-    } else if (rva == VT_REQ_FRAMELOCK_RVA && len == 1u) {
+    } else if (rva == prof->g_requested_framelock_rva && len == 1u) {
         slot = &g_vgame.req_framelock;
         cap = 1u;
-    } else if (rva == VT_TC_HOOK_RVA && len <= sizeof(g_vgame.tc_hook)) {
+    } else if (rva == prof->g_applied_framelock_rva && len == 1u) {
+        slot = &g_vgame.applied_framelock;
+        cap = 1u;
+    } else if (rva == prof->g_motion_blur_rva && len == 1u) {
+        slot = &g_vgame.motion_blur;
+        cap = 1u;
+    } else if (rva == prof->vt_tc_hook_rva && len <= sizeof(g_vgame.tc_hook)) {
+        g_vgame.text_accesses++;
         slot = g_vgame.tc_hook;
         cap = sizeof(g_vgame.tc_hook);
-    } else if (rva == VT_TC_CAVE_RVA && len <= sizeof(g_vgame.tc_cave)) {
+    } else if (rva == prof->tc_cave_rva && len <= sizeof(g_vgame.tc_cave)) {
+        g_vgame.text_accesses++;
         slot = g_vgame.tc_cave;
         cap = sizeof(g_vgame.tc_cave);
     } else {
@@ -468,10 +489,12 @@ static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
 
     if (len > cap)
         return -1;
-    if (is_write)
+    if (is_write) {
+        g_vgame.write_calls++;
         memcpy(slot, buf, len);
-    else
+    } else {
         memcpy(buf, slot, len);
+    }
     return 0;
 }
 
@@ -1105,7 +1128,10 @@ static void test_profiles_and_classic_weather(void) {
         struct vt_config cfg;
         vt_config_defaults(&cfg);
         assert(cfg.close_fix == 0u);
-        assert(vt_config_set_kv(&cfg, "close_fix", "1") == 0 && cfg.close_fix == 0u);
+        assert(vt_config_set_kv(&cfg, "close_fix", "1") == 0 && cfg.close_fix == 1u);
+        assert(vt_config_set_kv(&cfg, "close_fix", "0") == 0 && cfg.close_fix == 0u);
+        assert(vt_profile_by_index(0)->close_fix_rva == CLOSE_FIX_RVA);
+        assert(vt_profile_by_index(1)->close_fix_rva == 0u);
         assert(vt_config_set_kv(&cfg, "weather_fix", "6") == 0 && cfg.weather_fix == 1u);
         assert(vt_config_set_kv(&cfg, "weather_fix", "0") == 0 && cfg.weather_fix == 0u);
         assert(vt_config_set_kv(&cfg, "weather_fix", "1") == 0 && cfg.weather_fix == 1u);
@@ -1137,6 +1163,71 @@ static void test_profiles_and_classic_weather(void) {
     }
 }
 
+static void test_xom_data_only_mode(void) {
+    struct vt_bridge_io io;
+    struct vt_config cfg;
+    char diag[1024];
+
+    vt_profile_set(vt_profile_by_index(1)); /* Test on Profile 1 (01.003.001, FW 14.42 case) */
+    memset(&g_vgame, 0, sizeof(g_vgame));
+    g_vgame.min_frame_sec = 0x3d088889u;    /* stock 1/30s */
+    g_vgame.target_frame_sec = 0x3d088889u;
+    g_vgame.target_ft_us = 33333u;          /* stock 30 FPS */
+    g_vgame.req_framelock = 2u;
+    g_vgame.applied_framelock = 2u;
+    g_vgame.motion_blur = 1u;
+
+    memset(&io, 0, sizeof(io));
+    io.read_mem  = vt_mock_read;
+    io.write_mem = vt_mock_write;
+    io.on_cfg_change = vt_mock_on_cfg_change;
+    vt_bridge_init(&io, &cfg, NULL, 0);
+
+    /* Detached: diagnostics must report dry_ok:-1 (not tested), xom_mode:0 */
+    vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
+    assert(strstr(diag, "\"attached\":0") != NULL);
+    assert(strstr(diag, "\"xom_mode\":0") != NULL);
+    assert(strstr(diag, "\"dry_ok\":-1") != NULL);
+    assert(vt_bridge_xom_active() == 0);
+
+    /* Attach in XOM Data-Only mode: MUST NEVER touch .text (tc_hook / tc_cave) */
+    vt_bridge_attach_ex(77u, MOCK_BASE, 1);
+    assert(vt_bridge_xom_active() == 1);
+    assert(g_vgame.text_accesses == 0);
+    assert(g_vgame.min_frame_sec == 0x39aec33eu);
+    assert(g_vgame.target_frame_sec == 0x39aec33eu);
+    assert(g_vgame.target_ft_us == 1000000u / cfg.fps);
+    assert(g_vgame.req_framelock == 0xffu);
+
+    /* Diagnostics in XOM mode must pass via rw- check with ZERO .text reads */
+    vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
+    assert(strstr(diag, "\"attached\":1") != NULL);
+    assert(strstr(diag, "\"xom_mode\":1") != NULL);
+    assert(strstr(diag, "\"dry_ok\":1") != NULL);
+    assert(g_vgame.text_accesses == 0);
+
+    /* Poll once values are synced -> ZERO redundant writes */
+    int writes_before = g_vgame.write_calls;
+    vt_bridge_test_rewind_fps_clock(1000u);
+    vt_bridge_poll(0);
+    assert(g_vgame.write_calls == writes_before);
+    assert(g_vgame.text_accesses == 0);
+
+    /* Game resets g_TargetFrameTimeUs back to 30 FPS on loading screen -> keepalive re-applies */
+    g_vgame.target_ft_us = 33333u;
+    g_vgame.req_framelock = 2u;
+    vt_bridge_test_rewind_fps_clock(1000u);
+    vt_bridge_poll(0);
+    assert(g_vgame.target_ft_us == 1000000u / cfg.fps);
+    assert(g_vgame.req_framelock == 0xffu);
+    assert(g_vgame.text_accesses == 0);
+
+    vt_bridge_detach();
+    assert(vt_bridge_xom_active() == 0);
+    vt_bridge_shutdown();
+    vt_profile_set(vt_profile_by_index(0));
+}
+
 int main(void) {
     test_transactional_hooks();
     test_heap_rollback();
@@ -1145,6 +1236,7 @@ int main(void) {
     test_pause120_and_config_save();
     test_fg_host_helpers();
     test_profiles_and_classic_weather();
+    test_xom_data_only_mode();
     printf("all hardening, fault-injection & compat tests passed\n");
     return 0;
 }
