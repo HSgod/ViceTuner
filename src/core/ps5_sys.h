@@ -22,6 +22,7 @@ void notify_raw(const char *fmt, ...);
 
 int  lock_instance(const char *proc_name, uint16_t lock_port, int *replaced);
 int  eboot_base(uint32_t pid, uint64_t *base);
+int  check_eboot_text_xom(uint32_t pid, uint64_t base, uint32_t *out_prot);
 int  verify_rw_scratch_page(uint32_t pid, uint64_t base, uint32_t rva, uint32_t size);
 int  list_eboot_procs(struct eboot_proc out[MAX_EBOOTS], unsigned *count);
 

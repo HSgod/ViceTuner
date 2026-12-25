@@ -27,7 +27,7 @@ An all-in-one `.elf` runtime payload for jailbroken **PlayStation 5** & **PS5 Pr
 
 ## Requirements & Compatibility
 
-* Jailbroken PlayStation 5 or PS5 Pro (firmware up to **14.42**)
+* Jailbroken PlayStation 5 or PS5 Pro (firmware up to **14.42**; decrypted FSELF/dump builds run in **Full mode**, while retail PSN/disc copies with hardware XOM `.text` automatically run in safe **XOM Data-Only** mode with FPS Unlock, Auto-FPS Dynamic LOD, Motion Blur, LOD Scale, Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Render Scale & Half-Res RT, and live Web UI FPS telemetry)
 * **Grand Theft Auto VI (`PPSA01547`, `PPSA29660`, `PPSA38500` — `v01.000.000` – `v01.003.001`)**
 * **Compatible with `VI-Patch` & `CheatRunner`:** FrameGen and VRR LFC run from a clean game-private `.prx` tail (`libc.prx`), and all small `eboot.bin` hooks sit in `0x08F6B400–0x08F6B62F` — completely clear of `VI-Patch`'s `caves.map` (Gyro Aim, Custom Radio, Freecam, Gore, Character Swap, etc.), `RawAim`, and `CheatRunner`. When running alongside `VI-Patch`, simply disable duplicate features (FPS/Res, 120 Hz, Weather Fix, FOV/Ultrawide) in one of the two mods.
 
@@ -45,7 +45,7 @@ An all-in-one `.elf` runtime payload for jailbroken **PlayStation 5** & **PS5 Pr
 ## Usage
 
 1. Send `ViceTuner_v*.elf` to your PS5 via **PS5 Payload Manager** (PLDMGR), `etaHEN`, or `elfldr` (port `9021`).
-2. A PS5 notification appears with your Web UI address: **`ViceTuner v2.4.2` / `Ready at http://<PS5-IP>:6160`**.
+2. A PS5 notification appears with your Web UI address: **`ViceTuner v2.4.3` / `Ready at http://<PS5-IP>:6160`**.
 3. Open `http://<PS5-IP>:6160` on your phone, PC, or PS5 browser (`http://127.0.0.1:6160`) to pick a 1-click preset (**Quick** tab) or adjust boot options (**Tuning** tab) before launching GTAVI *(or edit `/data/vicetuner/config.txt` directly)*.
 4. Launch **GTAVI** *(start the payload **before** launching the game so 120 Hz negotiation, Frame Generation, `TAA2U`/`PSSR` scaling, and boot quality tweaks apply before init)*.
 5. Use the **Quick**, **Tuning**, **Visuals**, and **System** tabs live in-game—most options apply instantly without restarting. Sending the payload again automatically replaces any running daemon instance.

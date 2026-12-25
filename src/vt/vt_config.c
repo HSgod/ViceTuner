@@ -92,7 +92,7 @@ void vt_config_clamp(struct vt_config *cfg) {
 
     cfg->low_bvh     = cfg->low_bvh ? 1u : 0u;
     cfg->motion_blur = cfg->motion_blur ? 1u : 0u;
-    cfg->close_fix   = 0u; /* fixed natively in GTA VI 01.003; kept for legacy config compatibility */
+    cfg->close_fix   = cfg->close_fix ? 1u : 0u; /* opt-in for 01.000-01.002; skipped on 01.003+ */
     cfg->weather_fix = cfg->weather_fix ? 1u : 0u; /* 0 = OFF, 1 = Dynamic Weather (All 181 Cycles) */
     if (cfg->fg > 1u) { /* fg=2 was VRR LFC in v2.0.0: that is lfc=1 now */
         cfg->fg  = 0u;

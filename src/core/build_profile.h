@@ -33,6 +33,7 @@ struct vt_build_profile {
     uint32_t low_bvh_rva;
     uint32_t motion_blur1_rva;
     uint32_t motion_blur2_rva;
+    uint32_t close_fix_rva; /* 0 on 01.003+ (fixed natively by Rockstar) */
 
     /* Main pool & Pro/Base high-res heap expansion */
     uint32_t pool_rvas[10];
@@ -55,6 +56,11 @@ struct vt_build_profile {
     uint32_t g_min_frame_sec_rva;
     uint32_t g_target_frame_sec_rva;
     uint32_t g_motion_blur_rva;
+    uint32_t g_lod_scale_rva;
+    uint32_t fwtimer_sys_rva;      /* exact 28-byte fwTimer system block (0 = auto-locate in rw-) */
+    uint32_t fwtimer_sys_hint_rva; /* expected rw- center for bounded read-only scan              */
+    uint32_t settings_mgr_ptr_rva; /* exact CSettingsManager* ptr in rw- (0 = auto-locate in rw-) */
+    uint32_t settings_mgr_hint_rva;/* expected rw- center for CSettingsManager* read-only scan    */
     uint32_t fg_weather_state_rva;
 
     /* Dynamic 181-cycle weather unlock (weather_fix=1, zero code cave) */

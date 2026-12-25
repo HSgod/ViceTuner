@@ -33,6 +33,7 @@ static const struct vt_build_profile g_profiles[] = {
         .low_bvh_rva = LOW_BVH_RVA,
         .motion_blur1_rva = MOTION_BLUR1_RVA,
         .motion_blur2_rva = MOTION_BLUR2_RVA,
+        .close_fix_rva = CLOSE_FIX_RVA,
 
         .pool_rvas = {
             0x00c7a3e1u, 0x00c7a627u, 0x0148f3b7u, 0x064a230eu, 0x067a2cf2u,
@@ -56,6 +57,11 @@ static const struct vt_build_profile g_profiles[] = {
         .g_min_frame_sec_rva = G_MIN_FRAME_SEC_RVA,
         .g_target_frame_sec_rva = G_TARGET_FRAME_SEC_RVA,
         .g_motion_blur_rva = G_MOTION_BLUR_RVA,
+        .g_lod_scale_rva = G_LOD_SCALE_RVA,
+        .fwtimer_sys_rva = 0x0e76ac80u,
+        .fwtimer_sys_hint_rva = 0x0e76ac80u,
+        .settings_mgr_ptr_rva = 0x0e76f510u,
+        .settings_mgr_hint_rva = 0x0e76f510u,
         .fg_weather_state_rva = (uint32_t)FG_WEATHER_STATE_RVA,
 
         .wfix_classic1_rva = 0x014e7421u,
@@ -154,6 +160,7 @@ static const struct vt_build_profile g_profiles[] = {
         .low_bvh_rva = 0x03d1e310u,
         .motion_blur1_rva = 0x03f53ac2u,
         .motion_blur2_rva = 0x063d20f6u,
+        .close_fix_rva = 0u,
 
         /* Verified 10 main pool 0x185c00000 immediate sites & Pro/Base transient heap sites */
         .pool_rvas = {
@@ -178,6 +185,11 @@ static const struct vt_build_profile g_profiles[] = {
         .g_min_frame_sec_rva = 0x0ab01fdcu,
         .g_target_frame_sec_rva = 0x0ab01fe0u,
         .g_motion_blur_rva = 0x0c546a5cu,
+        .g_lod_scale_rva = 0x0d6b2348u,
+        .fwtimer_sys_rva = 0x0e6873b0u,
+        .fwtimer_sys_hint_rva = 0x0e6873b0u,
+        .settings_mgr_ptr_rva = 0x0e68bc40u,
+        .settings_mgr_hint_rva = 0x0e68bc40u,
         .fg_weather_state_rva = 0x0d6b2750u,
 
         .wfix_classic1_rva = 0x014b8b01u,
