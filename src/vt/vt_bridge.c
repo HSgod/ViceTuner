@@ -38,6 +38,8 @@ static unsigned long       g_last_shortcut_ms = 0;
 static unsigned long       g_last_xom_ms = 0;
 static uint32_t            g_xom_last_logged_us = 0;
 static uint8_t             g_xom_last_logged_lock = 0xffu;
+static int                 g_xom_lod_owned = 0;
+static uint32_t            g_xom_last_logged_lod = 0u;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
 static int                 g_sky_fix_owned = 0;
@@ -349,6 +351,35 @@ static void xom_keepalive_tick(struct vt_state *st) {
     if (g_io.read_mem(pid, base + prof->g_motion_blur_rva, &cur_mb, 1u) == 0 &&
         cur_mb != want_mb) {
         g_io.write_mem(pid, base + prof->g_motion_blur_rva, &want_mb, 1u);
+    }
+
+    if (prof->g_lod_scale_rva != 0u && (st->cfg.lod_scale > 0u || g_xom_lod_owned)) {
+        uint32_t cur_lod_bits = 0u;
+        float cur_lod = 0.0f;
+        if (g_io.read_mem(pid, base + prof->g_lod_scale_rva,
+                          (uint8_t *)&cur_lod_bits, 4u) == 0) {
+            memcpy(&cur_lod, &cur_lod_bits, 4u);
+            if (cur_lod >= 0.1f && cur_lod <= 4.0f) {
+                float want_lod = (st->cfg.lod_scale > 0u)
+                                     ? ((float)st->cfg.lod_scale / 100.0f) : 1.0f;
+                uint32_t want_lod_bits = 0u;
+                memcpy(&want_lod_bits, &want_lod, 4u);
+                if (cur_lod_bits != want_lod_bits) {
+                    if (g_io.write_mem(pid, base + prof->g_lod_scale_rva,
+                                       (const uint8_t *)&want_lod_bits, 4u) == 0) {
+                        g_xom_lod_owned = (st->cfg.lod_scale > 0u) ? 1 : 0;
+                        if (g_io.log_fn && g_xom_last_logged_lod != want_lod_bits) {
+                            g_xom_last_logged_lod = want_lod_bits;
+                            g_io.log_fn("OK", "xom: applied data-only LOD scale %.2fx (%u%%)",
+                                        (double)want_lod,
+                                        st->cfg.lod_scale ? st->cfg.lod_scale : 100u);
+                        }
+                    }
+                } else if (st->cfg.lod_scale == 0u) {
+                    g_xom_lod_owned = 0;
+                }
+            }
+        }
     }
 
     want_fps = st->cfg.fps ? st->cfg.fps : 60u;
@@ -718,6 +749,8 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_last_xom_ms         = 0;
     g_xom_last_logged_us  = 0u;
     g_xom_last_logged_lock = 0xffu;
+    g_xom_lod_owned       = 0;
+    g_xom_last_logged_lod = 0u;
     g_last_fps_ms      = now_ms();
     /* Flush any pending debounced slider/toggle save before rebuilding SHM for the detected profile */
     if (g_cfg_save_dirty) {
@@ -782,6 +815,8 @@ void vt_bridge_detach(void) {
     g_last_xom_ms         = 0;
     g_xom_last_logged_us  = 0u;
     g_xom_last_logged_lock = 0xffu;
+    g_xom_lod_owned       = 0;
+    g_xom_last_logged_lod = 0u;
 }
 
 void vt_bridge_poll(int timeout_ms) {

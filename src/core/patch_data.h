@@ -221,6 +221,7 @@ static const uint32_t POOL_RVAS[10] = {
 #define G_MIN_FRAME_SEC_RVA       0xabab49cu /* float: fwTimer min dt   */
 #define G_TARGET_FRAME_SEC_RVA    0xabab4a0u /* float: fwTimer floor dt */
 #define G_MOTION_BLUR_RVA         0xc62c3ecu /* uint8_t: MotionBlur     */
+#define G_LOD_SCALE_RVA           0xd796908u /* float: LodScale (1.0f)  */
 
 /* Built-in HDMI 120 Hz negotiation via sceVideoOutOpen GOT hook:
  *   - 24-byte read-only symbol table in RELRO padding (0xa3eda00, untouched by crt0)

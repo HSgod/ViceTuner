@@ -410,6 +410,7 @@ struct vt_mock_game {
     uint32_t             target_frame_sec;
     uint32_t             pad_btns;
     float                drs_scale;
+    float                lod_scale;
     uint8_t              req_framelock;
     uint8_t              applied_framelock;
     uint8_t              motion_blur;
@@ -475,6 +476,9 @@ static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
     } else if (rva == prof->g_motion_blur_rva && len == 1u) {
         slot = &g_vgame.motion_blur;
         cap = 1u;
+    } else if (rva == prof->g_lod_scale_rva && len == 4u) {
+        slot = (uint8_t *)&g_vgame.lod_scale;
+        cap = 4u;
     } else if (rva == prof->vt_tc_hook_rva && len <= sizeof(g_vgame.tc_hook)) {
         g_vgame.text_accesses++;
         slot = g_vgame.tc_hook;
@@ -1176,12 +1180,17 @@ static void test_xom_data_only_mode(void) {
     g_vgame.req_framelock = 2u;
     g_vgame.applied_framelock = 2u;
     g_vgame.motion_blur = 1u;
+    g_vgame.lod_scale = 1.0f;
 
     memset(&io, 0, sizeof(io));
     io.read_mem  = vt_mock_read;
     io.write_mem = vt_mock_write;
     io.on_cfg_change = vt_mock_on_cfg_change;
+    g_web_start_rc = 1;
+    g_captured_vt_state = NULL;
     vt_bridge_init(&io, &cfg, NULL, 0);
+    assert(vt_profile_by_index(0)->g_lod_scale_rva == 0x0d796908u);
+    assert(vt_profile_by_index(1)->g_lod_scale_rva == 0x0d6b2348u);
 
     /* Detached: diagnostics must report dry_ok:-1 (not tested), xom_mode:0 */
     vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
@@ -1198,6 +1207,7 @@ static void test_xom_data_only_mode(void) {
     assert(g_vgame.target_frame_sec == 0x39aec33eu);
     assert(g_vgame.target_ft_us == 1000000u / cfg.fps);
     assert(g_vgame.req_framelock == 0xffu);
+    assert(g_vgame.lod_scale > 0.99f && g_vgame.lod_scale < 1.01f); /* untouched when lod_scale=0 */
 
     /* Diagnostics in XOM mode must pass via rw- check with ZERO .text reads */
     vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
@@ -1206,10 +1216,11 @@ static void test_xom_data_only_mode(void) {
     assert(strstr(diag, "\"dry_ok\":1") != NULL);
     assert(g_vgame.text_accesses == 0);
 
-    /* Poll once values are synced -> ZERO redundant writes */
+    /* Poll once values are synced -> ZERO redundant writes, capture g_st */
     int writes_before = g_vgame.write_calls;
     vt_bridge_test_rewind_fps_clock(1000u);
     vt_bridge_poll(0);
+    assert(g_captured_vt_state != NULL);
     assert(g_vgame.write_calls == writes_before);
     assert(g_vgame.text_accesses == 0);
 
@@ -1220,6 +1231,29 @@ static void test_xom_data_only_mode(void) {
     vt_bridge_poll(0);
     assert(g_vgame.target_ft_us == 1000000u / cfg.fps);
     assert(g_vgame.req_framelock == 0xffu);
+    assert(g_vgame.text_accesses == 0);
+
+    /* Live LOD Scale & Motion Blur via Web UI on_config_save (0.80f -> reset -> 1.0f) */
+    g_captured_vt_state->cfg.lod_scale = 80u;
+    g_captured_vt_state->cfg.motion_blur = 0u;
+    g_captured_vt_state->on_config_save(g_captured_vt_state);
+    assert(g_vgame.lod_scale > 0.79f && g_vgame.lod_scale < 0.81f);
+    assert(g_vgame.motion_blur == 0u);
+    assert(g_vgame.text_accesses == 0);
+
+    /* Calling Visuals/Camera/Anti-Downgrade callbacks in XOM mode must still touch ZERO .text */
+    g_captured_vt_state->on_live_update(g_captured_vt_state);
+    g_captured_vt_state->on_camera_update(g_captured_vt_state);
+    g_captured_vt_state->sky_fix = 1u;
+    g_captured_vt_state->on_lod_lock_update(g_captured_vt_state);
+    assert(g_vgame.text_accesses == 0);
+
+    /* Reset lod_scale back to 0 (Stock) -> restores 1.0f */
+    g_captured_vt_state->cfg.lod_scale = 0u;
+    g_captured_vt_state->cfg.motion_blur = 1u;
+    g_captured_vt_state->on_config_save(g_captured_vt_state);
+    assert(g_vgame.lod_scale > 0.99f && g_vgame.lod_scale < 1.01f);
+    assert(g_vgame.motion_blur == 1u);
     assert(g_vgame.text_accesses == 0);
 
     vt_bridge_detach();

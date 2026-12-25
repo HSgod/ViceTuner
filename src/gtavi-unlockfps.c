@@ -1131,10 +1131,8 @@ static void on_vt_cfg_change(const struct vt_config *c, int live_only) {
     sync_from_vt_config(c);
     if (live_only && g_active_pid && g_active_base) {
         if (g_xom_mode) {
-            update_live_globals(g_active_pid, g_active_base);
-            trigger_fliprate_recalc(g_active_pid, g_active_base);
-            logmsg("INFO", "vt: applied live XOM data-only config (fps=%u, mb=%u)",
-                   g_cfg.fps, g_cfg.motion_blur);
+            logmsg("INFO", "vt: applied live XOM data-only config (fps=%u, mb=%u, lod=%u%%)",
+                   g_cfg.fps, g_cfg.motion_blur, g_cfg.lod_scale ? g_cfg.lod_scale : 100u);
             return;
         }
         int paused120 = vt_bridge_pause120_active();
@@ -1314,7 +1312,8 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         if (!verify_rw_scratch_page(pid, base, prof->g_target_frametime_us_rva, 4u) ||
             !verify_rw_scratch_page(pid, base, prof->g_requested_framelock_rva, 4u) ||
             !verify_rw_scratch_page(pid, base, prof->g_min_frame_sec_rva, 8u) ||
-            !verify_rw_scratch_page(pid, base, prof->g_motion_blur_rva, 4u)) {
+            !verify_rw_scratch_page(pid, base, prof->g_motion_blur_rva, 4u) ||
+            (prof->g_lod_scale_rva && !verify_rw_scratch_page(pid, base, prof->g_lod_scale_rva, 4u))) {
             notify("XOM mode: game data segment not writable; skipping writes for safety.");
             logmsg("WARN", "xom: target rw- globals failed VMA check; aborting safely");
             return EXIT_NO_TARGET;
@@ -1328,10 +1327,11 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         vt_bridge_set_compat(0, 0, titleid);
         vt_bridge_set_drs_bounds(0u, 0u);
 #endif
-        notify("XOM Data-Only mode (retail XOM): %u FPS unlock & Motion Blur active. Full mode needs FSELF/dump.",
+        notify("XOM Data-Only mode (retail XOM): %u FPS, Motion Blur & LOD Scale active. Full mode needs FSELF/dump.",
                g_cfg.fps);
-        logmsg("OK", "xom: attached in safe Data-Only mode (%s, target %u FPS, mb=%u) in %lu ms",
-               prof->name, g_cfg.fps, g_cfg.motion_blur, elapsed_ms() - found_ms);
+        logmsg("OK", "xom: attached in safe Data-Only mode (%s, target %u FPS, mb=%u, lod=%u%%) in %lu ms",
+               prof->name, g_cfg.fps, g_cfg.motion_blur,
+               g_cfg.lod_scale ? g_cfg.lod_scale : 100u, elapsed_ms() - found_ms);
         ps5_log_flush();
         return EXIT_OK;
     }

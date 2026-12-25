@@ -56,6 +56,7 @@ struct vt_build_profile {
     uint32_t g_min_frame_sec_rva;
     uint32_t g_target_frame_sec_rva;
     uint32_t g_motion_blur_rva;
+    uint32_t g_lod_scale_rva;
     uint32_t fg_weather_state_rva;
 
     /* Dynamic 181-cycle weather unlock (weather_fix=1, zero code cave) */
