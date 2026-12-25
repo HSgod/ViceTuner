@@ -385,6 +385,7 @@ const TUN_GFX=[
   {k:'pro_rt_half',l:'PS5 Pro Half-Res RT',s:'Base PS5 RT tier on Pro for higher FPS (live in XOM)',t:'sw',m:'pro',xom_live:1},
   {k:'pro_taa2u',l:'PS5 Pro Upscaler',s:'Use TAA2U instead of PSSR on PS5 Pro',t:'seg',vals:[0,1],names:['PSSR','TAA2U'],m:'pro',dis:()=>state.xom_mode?XOM_MSG:''},
   {k:'close_fix',l:'Close Game Fix (&lt;01.003)',s:'Opt-in CE-108255-1 exit fix for older 01.000-01.002 builds (auto-skipped on 01.003+)',t:'sw',dis:()=>state.xom_mode?XOM_MSG:''},
+  {k:'skip_intro',l:'Skip Intro',s:'Skip the Rockstar logo movie on the next game launch',t:'sw',dis:()=>state.xom_mode?XOM_MSG:''},
   {k:'shortcuts',l:'DualSense Shortcuts',s:'L1+R1 + D-Pad / R3 live shortcuts (disable for phone cheat codes; see System tab)',t:'sw',live:1,dis:()=>state.xom_mode?XOM_MSG:''}
 ];
 const SLIDER_DEF=[
@@ -558,7 +559,7 @@ async function loadDiag(){
 document.getElementById('btnRefDiag').onclick=()=>loadDiag().then(()=>toast('Diagnostics refreshed'));
 document.getElementById('btnSaveCfg').onclick=()=>saveCfg('Saved to /data/vicetuner/config.txt');
 document.getElementById('btnResetCfg').onclick=async()=>{
-  Object.assign(state.config,{fps:60,fg:0,fg_mode:1,fg_enhanced_hud:0,fg_sharpness:0,fg_depth_fx:0,fg_dof_focus:50,reflex:0,atw:1,lfc:0,shortcuts:1,drs:0,refresh_hz:0,res_pct:50,output_res:0,close_fix:0,weather_fix:0,auto_fps:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,motion_blur:1,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0});
+  Object.assign(state.config,{fps:60,fg:0,fg_mode:1,fg_enhanced_hud:0,fg_sharpness:0,fg_depth_fx:0,fg_dof_focus:50,reflex:0,atw:1,lfc:0,shortcuts:1,skip_intro:0,drs:0,refresh_hz:0,res_pct:50,output_res:0,close_fix:0,weather_fix:0,auto_fps:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,motion_blur:1,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0});
   renderAllCfg();await saveCfg('Config reset to defaults');
 };
 document.getElementById('btnResetSliders').onclick=async()=>{await fetch('/api/preset',{method:'POST',body:'preset=0'});await loadStatus(true);toast('Sliders reset');};

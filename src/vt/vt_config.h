@@ -27,6 +27,7 @@ struct vt_config {
     uint32_t low_volumetric;  /* 0/1 */
     uint32_t lod_scale;       /* 0 = stock, 25..150 */
     uint32_t low_bvh;         /* 0/1 */
+    uint32_t skip_intro;      /* 0/1: skip Rockstar logo on launch */
     uint32_t motion_blur;     /* 0/1 (default 1) */
     uint32_t close_fix;       /* 0/1 (default 0; opt-in for 01.000-01.002 only) */
     uint32_t weather_fix;     /* 0=off, 1=Dynamic Weather (All 181 Cycles, zero code cave) */

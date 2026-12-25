@@ -10,6 +10,7 @@ struct vt_build_profile {
     int exact_ctx; /* 1 = exact 64B context match, 0 = RIP-disp32-tolerant match */
 
     /* Core patch site RVAs (36 sites from patch_data.h) */
+    uint32_t intro_logo_rva;
     uint32_t site1_rva;
     uint32_t site2_rva;
     uint32_t timestep_rva;
