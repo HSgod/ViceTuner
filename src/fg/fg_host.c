@@ -356,6 +356,44 @@ FG_HOST_TESTABLE void fg_fill_syms_tables(struct fg_rt_syms *syms) {
 }
 #endif
 
+/* Safe mdbg_copyout readability probe for prot=0x4 FPKG/FSELF private PRXs.
+ * Returns 1 ONLY if proc_read() actually copies real non-zero code bytes from
+ * the PRX .text segment (rejecting hardware-XOM PRXs where mdbg leaves the
+ * sentinel untouched or returns all-zero bytes, preventing SYSTEM_XO_VIOLATION). */
+FG_HOST_TESTABLE int prx_text_mdbg_readable(uint32_t pid, uint64_t start, uint64_t seg_sz) {
+    uint8_t a[64], b[64];
+    uint64_t probe = start + (seg_sz >= 0x2000ull ? 0x1000ull : 0ull);
+    uint32_t len = (seg_sz >= 64ull) ? 64u : (uint32_t)seg_sz;
+    uint32_t i;
+    int all_a = 1, all_b = 1, all_zero = 1;
+
+    if (len < 16u)
+        return 0;
+    memset(a, 0x5a, len);
+    if (proc_read(pid, probe, a, len) != 0)
+        return 0;
+    for (i = 0; i < len; i++) {
+        if (a[i] != 0x5au) all_a = 0;
+        if (a[i] != 0x00u) all_zero = 0;
+    }
+    if (all_zero)
+        return 0;
+    if (all_a) {
+        memset(b, 0xa5, len);
+        if (proc_read(pid, probe, b, len) != 0)
+            return 0;
+        for (i = 0; i < len; i++) {
+            if (b[i] != 0xa5u) {
+                all_b = 0;
+                break;
+            }
+        }
+        if (all_b)
+            return 0;
+    }
+    return 1;
+}
+
 #ifndef HOST_TEST
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -441,8 +479,10 @@ static int find_private_prx_cave(uint32_t pid, uint64_t base,
             break;
         ptr += (size_t)kv->kve_structsize;
 
-        if ((kv->kve_protection & (KVME_PROT_READ | KVME_PROT_EXEC)) !=
-                (KVME_PROT_READ | KVME_PROT_EXEC) ||
+        /* Allow prot=0x4 (PF_X without PF_R) for FPKG/FSELF private PRXs on FW 14.xx,
+         * gated below by a safe read-only mdbg_copyout probe before scanning or writing. */
+        if (!(kv->kve_protection & KVME_PROT_EXEC) ||
+            (kv->kve_protection & KVME_PROT_WRITE) ||
             kv->kve_end <= kv->kve_start)
             continue;
         start = kv->kve_start;
@@ -480,15 +520,39 @@ static int find_private_prx_cave(uint32_t pid, uint64_t base,
         if (!label)
             continue;
 
+        if (!(kv->kve_protection & KVME_PROT_READ) &&
+            !prx_text_mdbg_readable(pid, start, seg_sz)) {
+            logmsg("INFO", "exec_cave: skipping %s (prot=0x%x unreadable XOM)",
+                   label, (unsigned)kv->kve_protection);
+            continue;
+        }
+
         scan_sz = (seg_sz > sizeof(scan_buf)) ? sizeof(scan_buf) : (size_t)seg_sz;
+        memset(scan_buf, 0x5a, scan_sz);
         if (proc_read(pid, end - scan_sz, scan_buf, (uint32_t)scan_sz))
             continue;
+        {
+            size_t k;
+            int untouched = 1;
+            for (k = 0; k < scan_sz; k++) {
+                if (scan_buf[k] != 0x5au) {
+                    untouched = 0;
+                    break;
+                }
+            }
+            if (untouched) {
+                logmsg("INFO", "exec_cave: skipping %s (prot=0x%x tail untouched XOM)",
+                       label, (unsigned)kv->kve_protection);
+                continue;
+            }
+        }
 
         if (fg_find_prx_tail_offset(scan_buf, scan_sz, patched_blob, blob_sz,
                                     magic_off, &cand_off, &clean_tail, &reused)) {
             uint64_t cand_va = (end - scan_sz) + cand_off;
-            logmsg("INFO", "exec_cave: %s rx=[0x%llx..0x%llx] (%llu KB) tail=%u B",
+            logmsg("INFO", "exec_cave: %s rx=[0x%llx..0x%llx] prot=0x%x (%llu KB) tail=%u B",
                    label, (unsigned long long)start, (unsigned long long)end,
+                   (unsigned)kv->kve_protection,
                    (unsigned long long)(seg_sz / 1024ull), (unsigned)clean_tail);
             if (!reused) {
                 if (!best_clean || clean_tail > best_tail) {
@@ -503,8 +567,9 @@ static int find_private_prx_cave(uint32_t pid, uint64_t base,
                 snprintf(best_label, sizeof(best_label), "%s (reused)", label);
             }
         } else {
-            logmsg("INFO", "exec_cave: %s rx=[0x%llx..0x%llx] (%llu KB) tail=%u B",
+            logmsg("INFO", "exec_cave: %s rx=[0x%llx..0x%llx] prot=0x%x (%llu KB) tail=%u B",
                    label, (unsigned long long)start, (unsigned long long)end,
+                   (unsigned)kv->kve_protection,
                    (unsigned long long)(seg_sz / 1024ull), (unsigned)clean_tail);
         }
     }

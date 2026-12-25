@@ -291,11 +291,11 @@ int check_eboot_text_xom(uint32_t pid, uint64_t base, uint32_t *out_prot) {
             uint32_t prot = (uint32_t)kv->kve_protection;
             if (out_prot) *out_prot = prot;
             is_xom = ((prot & (KVME_PROT_READ | KVME_PROT_EXEC)) == KVME_PROT_EXEC);
-            logmsg(is_xom ? "WARN" : "INFO",
+            logmsg("INFO",
                    "eboot .text VMA [0x%llx..0x%llx] prot=0x%x (%s)",
                    (unsigned long long)kv->kve_start,
                    (unsigned long long)kv->kve_end, prot,
-                   is_xom ? "execute-only XOM" : "readable");
+                   is_xom ? "execute-only VMA; probing mdbg" : "readable");
             break;
         }
     }
@@ -352,6 +352,82 @@ int verify_rw_scratch_page(uint32_t pid, uint64_t base, uint32_t rva, uint32_t s
 #else
     (void)pid; (void)base; (void)rva; (void)size;
     return 1;
+#endif
+}
+
+int verify_ro_data_range(uint32_t pid, uint64_t base, uint32_t rva, uint32_t size) {
+#ifndef HOST_TEST
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+    size_t vm_sz = 0;
+    uint8_t *vm_buf, *ptr;
+    uint64_t want_lo = base + (uint64_t)rva;
+    uint64_t want_hi = want_lo + (uint64_t)size;
+    int ok = 0;
+
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return 0;
+    vm_sz += vm_sz / 4u + 4096u;
+    vm_buf = (uint8_t *)malloc(vm_sz);
+    if (!vm_buf)
+        return 0;
+    if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) != 0) {
+        free(vm_buf);
+        return 0;
+    }
+    for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+        struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+        if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        if (want_lo >= kv->kve_start && want_hi <= kv->kve_end) {
+            uint32_t prot = (uint32_t)kv->kve_protection;
+            ok = ((prot & KVME_PROT_READ) != 0u) && ((prot & KVME_PROT_EXEC) == 0u);
+            break;
+        }
+    }
+    free(vm_buf);
+    return ok;
+#else
+    (void)pid; (void)base; (void)rva; (void)size;
+    return 0;
+#endif
+}
+
+void log_eboot_vmas(uint32_t pid, uint64_t base) {
+#ifndef HOST_TEST
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+    size_t vm_sz = 0;
+    uint8_t *vm_buf, *ptr;
+    unsigned logged = 0;
+
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return;
+    vm_sz += vm_sz / 4u + 4096u;
+    vm_buf = (uint8_t *)malloc(vm_sz);
+    if (!vm_buf)
+        return;
+    if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) != 0) {
+        free(vm_buf);
+        return;
+    }
+    for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+        struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+        if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        if (kv->kve_start >= base && kv->kve_start < base + 0x10000000ull && logged < 8u) {
+            logmsg("INFO", "xom: diag VMA[%u] +0x%llx..+0x%llx (sz=0x%llx) prot=0x%x",
+                   logged,
+                   (unsigned long long)(kv->kve_start - base),
+                   (unsigned long long)(kv->kve_end - base),
+                   (unsigned long long)(kv->kve_end - kv->kve_start),
+                   (unsigned)kv->kve_protection);
+            logged++;
+        }
+    }
+    free(vm_buf);
+#else
+    (void)pid; (void)base;
 #endif
 }
 

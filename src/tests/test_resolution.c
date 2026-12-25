@@ -285,6 +285,40 @@ int main(void) {
             assert(vt_config_load(&c2, p) == 0 && c2.fg == 0u && c2.lfc == 0u);
             unlink(p);
         }
+        /* Issue #130: skipped[] prunes exited PIDs and evicts oldest instead of log flooding */
+        {
+            uint32_t skipped[MAX_SKIPPED];
+            unsigned skipped_n = 0;
+            struct eboot_proc procs[2];
+            uint32_t pid;
+            for (pid = 100u; pid < 180u; pid++)
+                add_skipped_pid(skipped, &skipped_n, pid);
+            assert(skipped_n == MAX_SKIPPED);
+            assert(!is_skipped_pid(skipped, skipped_n, 100u)); /* oldest evicted */
+            assert(is_skipped_pid(skipped, skipped_n, 179u));  /* newest tracked */
+            procs[0].pid = 150u;
+            procs[1].pid = 179u;
+            prune_skipped_pids(skipped, &skipped_n, procs, 2u);
+            assert(skipped_n == 2u);
+            assert(is_skipped_pid(skipped, skipped_n, 150u));
+            assert(is_skipped_pid(skipped, skipped_n, 179u));
+            assert(!is_skipped_pid(skipped, skipped_n, 178u));
+        }
+        /* Issue #131: fg=1 + refresh_hz=60 clamps FPS only in Full mode, never in XOM Data-Only */
+        {
+            struct vt_config c;
+            vt_config_defaults(&c);
+            c.fps = 60u;
+            c.fg = 1u;
+            c.refresh_hz = REFRESH_HZ_60;
+            g_xom_mode = 0;
+            sync_from_vt_config(&c);
+            assert(g_cfg.fps == 30u);
+            g_xom_mode = 1;
+            sync_from_vt_config(&c);
+            assert(g_cfg.fps == 60u);
+            g_xom_mode = 0;
+        }
     }
     puts("all resolution, 120Hz & ViceTuner checks passed");
     return 0;

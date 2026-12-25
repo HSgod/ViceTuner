@@ -1408,25 +1408,63 @@ static void test_xom_data_only_mode(void) {
         u32 = 2160u; memcpy(g_vgame.gfx_mgr_mem + 0x0e14u, &u32, 4u); /* OutputHeight */
         u32 = 30u;   memcpy(g_vgame.gfx_mgr_mem + 0x0e1cu, &u32, 4u); /* TargetFPS */
 
-        /* Boot-readiness guard: while frame_count < 180, ApplySettings MUST NOT trigger
-         * even when Pro res_pct=60 & low_shadows=3 are requested (prevents early-boot SIGSEGV). */
+        /* Issue #132: leftover Pro res_pct=60 at boot MUST NOT auto-trigger ApplySettings
+         * even once frame_count >= 180 (avoids loading-screen crash), and changing only FPS
+         * must not spuriously fire ApplySettings either. */
+        vt_bridge_detach();
         g_captured_vt_state->is_pro = 1;
+        g_captured_vt_state->cfg.fps = 60u;
         g_captured_vt_state->cfg.res_pct = 60u;
-        g_captured_vt_state->cfg.low_shadows = 3u;
-        g_captured_vt_state->shm.frame_count = 60ull;
-        g_captured_vt_state->on_config_save(g_captured_vt_state);
-        assert(g_vgame.gfx_mgr_mem[0x22f0u] == 0u);
-        g_captured_vt_state->shm.frame_count = 550ull;
         g_captured_vt_state->cfg.low_shadows = 0u;
-        g_captured_vt_state->is_pro = 0;
-
-        /* With all tweaks OFF (res_pct=50 ignored on Base): locks CSettingsManager with ZERO writes */
-        g_captured_vt_state->cfg.res_pct = 50u;
+        g_captured_vt_state->cfg.low_reflections = 0u;
+        g_captured_vt_state->cfg.low_volumetric = 0u;
+        g_captured_vt_state->cfg.low_bvh = 0u;
+        g_captured_vt_state->cfg.pro_rt_half = 0u;
+        vt_bridge_attach_ex(77u, MOCK_BASE, 1);
+        vt_bridge_set_xom_fps_scan(0x0e6873b0u, 0x0e68bc48u);
+        {
+            struct {
+                uint32_t cur_ms, fc, prev_ms;
+                float dt_sec;
+                uint32_t dt_ms;
+                float inv_dt, frac_ms;
+            } ft2;
+            ft2.cur_ms = 12000u; ft2.fc = 560u; ft2.prev_ms = 11983u;
+            ft2.dt_sec = 1.0f / 60.0f; ft2.dt_ms = 16u; ft2.inv_dt = 60.0f; ft2.frac_ms = 0.666f;
+            memcpy(g_vgame.fwtimer_blk, &ft2, sizeof(ft2));
+            vt_bridge_test_rewind_fps_clock(1100u);
+            vt_bridge_poll(0);
+            ft2.prev_ms = 12483u; ft2.cur_ms = 12500u; ft2.fc = 590u;
+            memcpy(g_vgame.fwtimer_blk, &ft2, sizeof(ft2));
+            vt_bridge_test_rewind_fps_clock(500u);
+            vt_bridge_poll(0);
+        }
         vt_bridge_test_rewind_fps_clock(1100u);
         vt_bridge_poll(0);
         assert(g_vgame.gfx_mgr_mem[0x22f0u] == 0u);
         vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
         assert(strstr(diag, "\"xom_gfx_rva\":241744960") != NULL); /* 0x0e68bc40 */
+
+        /* Changing FPS alone with leftover res_pct=60 MUST NOT trigger ApplySettings */
+        g_captured_vt_state->cfg.fps = 40u;
+        g_captured_vt_state->on_config_save(g_captured_vt_state);
+        assert(g_vgame.gfx_mgr_mem[0x22f0u] == 0u);
+        g_captured_vt_state->cfg.fps = 60u;
+
+        /* Toggling Low Shadows alone applies shadows without sneaking in leftover res_pct=60 */
+        g_captured_vt_state->cfg.low_shadows = 1u;
+        g_captured_vt_state->on_config_save(g_captured_vt_state);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0c64u, 4u); assert(u32 == 1u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0c68u, 4u); assert(u32 == 2u); /* stayed stock */
+        assert(g_vgame.gfx_mgr_mem[0x22f0u] == 1u);
+        g_vgame.gfx_mgr_mem[0x22f0u] = 0u;
+
+        /* Boot-readiness guard: while frame_count < 180, ApplySettings stays deferred */
+        g_captured_vt_state->shm.frame_count = 60ull;
+        g_captured_vt_state->cfg.low_shadows = 2u;
+        g_captured_vt_state->on_config_save(g_captured_vt_state);
+        assert(g_vgame.gfx_mgr_mem[0x22f0u] == 0u);
+        g_captured_vt_state->shm.frame_count = 590ull;
 
         /* Enable Shadows T3 + Reflections + Volumetrics + BVH + Pro Half-Res RT + Pro PSSR 50% */
         g_captured_vt_state->is_pro = 1;
@@ -1561,6 +1599,15 @@ static void test_skip_intro(void) {
     assert(apply_skip_intro(1, MOCK_BASE, rva));
     assert(slot[0] == 0xc7 && slot[13] == 0x81 && g_write_calls == 2);
     assert(apply_skip_intro(1, MOCK_BASE, rva) && g_write_calls == 2);
+
+    /* PRX prot=0x4 mdbg readability probe: rejects all-zero XOM, accepts real code */
+    mock_reset();
+    memset(g_mem + 0x1000u, 0x00, 64u);
+    assert(prx_text_mdbg_readable(1, MOCK_BASE, 0x4000u) == 0);
+    g_mem[0x1000u] = 0x55u; /* push rbp */
+    g_mem[0x1001u] = 0x48u;
+    assert(prx_text_mdbg_readable(1, MOCK_BASE, 0x4000u) == 1);
+    assert(prx_text_mdbg_readable(1, MOCK_BASE, 8u) == 0);
 }
 
 int main(void) {

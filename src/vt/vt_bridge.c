@@ -53,12 +53,17 @@ struct xom_gfx_stock {
     uint32_t shad, fsr, gi, refl, bvh, soft, vol_l, vol_r;
     uint8_t  rt_lod_shad, rt_shad;
 };
+struct xom_gfx_cfg_snap {
+    uint32_t low_shadows, low_reflections, low_volumetric, low_bvh, pro_rt_half, res_pct;
+};
 static uint32_t            g_xom_gfx_ptr_rva = 0u;
 static uint64_t            g_xom_gfx_mgr_va = 0ull;
 static struct xom_gfx_stock g_xom_gfx_stock;
+static struct xom_gfx_cfg_snap g_xom_last_gfx_cfg;
 static unsigned long       g_xom_gfx_scan_ms = 0;
 static int                 g_xom_gfx_dirty = 0;
 static int                 g_xom_gfx_owned = 0;
+static int                 g_xom_res_live = 0;
 static int                 g_xom_gfx_reapply_check = 0;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
@@ -872,15 +877,16 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
             g_xom_gfx_ptr_rva = hit_rva;
             g_xom_gfx_mgr_va  = hit_mgr;
             g_xom_gfx_stock   = stock;
-            if (xom_gfx_any_requested(st))
-                g_xom_gfx_dirty = 1;
-            if (g_io.log_fn)
+            if (g_io.log_fn) {
                 g_io.log_fn("OK", "xom: CSettingsManager locked @ 0x%x -> mgr 0x%llx "
                             "(stock: fsr=%u shad=%u soft=%u rt=%u/%u refl=%u vol=%u/%u bvh=%u gi=%u)",
                             hit_rva, (unsigned long long)hit_mgr,
                             stock.fsr, stock.shad, stock.soft,
                             (unsigned)stock.rt_shad, (unsigned)stock.rt_lod_shad,
                             stock.refl, stock.vol_l, stock.vol_r, stock.bvh, stock.gi);
+                if (!g_xom_gfx_dirty && xom_gfx_any_requested(st))
+                    g_io.log_fn("INFO", "xom: skipping boot-time ApplySettings to avoid loading-screen crash (#132); toggle graphics/PSSR live in Web UI once in-game");
+            }
         }
         if (g_xom_gfx_ptr_rva == 0u)
             return;
@@ -918,8 +924,9 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
         want_vol_r   = st->cfg.low_volumetric ? 0u : g_xom_gfx_stock.vol_r;
         want_bvh     = st->cfg.low_bvh ? 0u : g_xom_gfx_stock.bvh;
         want_gi      = (st->is_pro && st->cfg.pro_rt_half) ? 0u : g_xom_gfx_stock.gi;
-        want_fsr     = st->is_pro ? xom_pro_fsr_tier(st->cfg.res_pct, g_xom_gfx_stock.fsr)
-                                  : g_xom_gfx_stock.fsr;
+        want_fsr     = (st->is_pro && g_xom_res_live)
+                           ? xom_pro_fsr_tier(st->cfg.res_pct, g_xom_gfx_stock.fsr)
+                           : g_xom_gfx_stock.fsr;
 
         differs_from_stock = (want_shad != g_xom_gfx_stock.shad ||
                               want_soft != g_xom_gfx_stock.soft ||
@@ -1214,13 +1221,29 @@ static void on_config_save_cb(struct vt_state *st) {
     vt_build_shm(&st->shm, st->cfg.preset, &st->sliders, st->auto_lod);
     vt_config_save(&st->cfg, VT_CONFIG_PATH);
     if (st->xom_mode) {
+        int gfx_changed =
+            st->cfg.low_shadows     != g_xom_last_gfx_cfg.low_shadows ||
+            st->cfg.low_reflections != g_xom_last_gfx_cfg.low_reflections ||
+            st->cfg.low_volumetric  != g_xom_last_gfx_cfg.low_volumetric ||
+            st->cfg.low_bvh         != g_xom_last_gfx_cfg.low_bvh ||
+            (st->is_pro && st->cfg.pro_rt_half != g_xom_last_gfx_cfg.pro_rt_half);
+        int res_changed = (st->is_pro && st->cfg.res_pct != g_xom_last_gfx_cfg.res_pct);
         if (st->cfg.auto_fps == 0u && st->auto_lod < 0.999f) {
             st->auto_lod = 1.00f;
             g_low_streak = 0;
             g_high_streak = 0;
         }
-        if (xom_gfx_any_requested(st) || g_xom_gfx_owned)
+        if (res_changed)
+            g_xom_res_live = 1;
+        if (gfx_changed || res_changed) {
+            g_xom_last_gfx_cfg.low_shadows     = st->cfg.low_shadows;
+            g_xom_last_gfx_cfg.low_reflections = st->cfg.low_reflections;
+            g_xom_last_gfx_cfg.low_volumetric  = st->cfg.low_volumetric;
+            g_xom_last_gfx_cfg.low_bvh         = st->cfg.low_bvh;
+            g_xom_last_gfx_cfg.pro_rt_half     = st->cfg.pro_rt_half;
+            g_xom_last_gfx_cfg.res_pct         = st->cfg.res_pct;
             g_xom_gfx_dirty = 1;
+        }
         xom_keepalive_tick(st);
         xom_gfx_tick(st, now_ms());
     } else {
@@ -1362,9 +1385,16 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_gfx_ptr_rva     = 0u;
     g_xom_gfx_mgr_va      = 0ull;
     memset(&g_xom_gfx_stock, 0, sizeof(g_xom_gfx_stock));
+    g_xom_last_gfx_cfg.low_shadows     = g_st.cfg.low_shadows;
+    g_xom_last_gfx_cfg.low_reflections = g_st.cfg.low_reflections;
+    g_xom_last_gfx_cfg.low_volumetric  = g_st.cfg.low_volumetric;
+    g_xom_last_gfx_cfg.low_bvh         = g_st.cfg.low_bvh;
+    g_xom_last_gfx_cfg.pro_rt_half     = g_st.cfg.pro_rt_half;
+    g_xom_last_gfx_cfg.res_pct         = g_st.cfg.res_pct;
     g_xom_gfx_scan_ms     = 0;
     g_xom_gfx_dirty       = 0;
     g_xom_gfx_owned       = 0;
+    g_xom_res_live        = 0;
     g_xom_gfx_reapply_check = 0;
     g_last_fps_ms      = now_ms();
     /* Flush any pending debounced slider/toggle save before rebuilding SHM for the detected profile */
@@ -1444,9 +1474,11 @@ void vt_bridge_detach(void) {
     g_xom_gfx_ptr_rva     = 0u;
     g_xom_gfx_mgr_va      = 0ull;
     memset(&g_xom_gfx_stock, 0, sizeof(g_xom_gfx_stock));
+    memset(&g_xom_last_gfx_cfg, 0, sizeof(g_xom_last_gfx_cfg));
     g_xom_gfx_scan_ms     = 0;
     g_xom_gfx_dirty       = 0;
     g_xom_gfx_owned       = 0;
+    g_xom_res_live        = 0;
     g_xom_gfx_reapply_check = 0;
 }
 
