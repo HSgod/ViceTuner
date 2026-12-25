@@ -40,6 +40,15 @@ static uint32_t            g_xom_last_logged_us = 0;
 static uint8_t             g_xom_last_logged_lock = 0xffu;
 static int                 g_xom_lod_owned = 0;
 static uint32_t            g_xom_last_logged_lod = 0u;
+static uint32_t            g_xom_fwtimer_rva = 0u;
+static uint32_t            g_xom_cand_rva = 0u;
+static uint32_t            g_xom_cand_fc = 0u;
+static uint32_t            g_xom_cand_ms = 0u;
+static uint32_t            g_xom_last_fc = 0u;
+static unsigned long       g_xom_scan_ms = 0;
+static uint32_t            g_xom_scan_lo = 0u;
+static uint32_t            g_xom_scan_hi = 0u;
+static int                 g_xom_scan_bounds_set = 0;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
 static int                 g_sky_fix_owned = 0;
@@ -407,6 +416,177 @@ static void xom_keepalive_tick(struct vt_state *st) {
     }
 }
 
+/* Read-only live FPS telemetry for XOM Data-Only mode:
+ * Reads RAGE fwTimer's 28-byte system timer block in verified PH7 rw- .bss
+ * (0x0e76ac80 on 01.000-01.002; auto-located via 7-field invariant on 01.003+).
+ * Never touches .text or writes anything. */
+struct vt_fw_sys_timer {
+    uint32_t cur_time_ms;   /* +0x00: system time in ms */
+    uint32_t frame_count;   /* +0x04: ++1 every frame (gameplay, menus, pause) */
+    uint32_t prev_time_ms;  /* +0x08: previous frame's cur_time_ms */
+    float    dt_sec;        /* +0x0c: frame dt in seconds */
+    uint32_t dt_ms;         /* +0x10: trunc(dt_sec * 1000.0f) */
+    float    inv_dt;        /* +0x14: 1.0f / dt_sec */
+    float    frac_ms;       /* +0x18: fractional ms remainder [0.0f, 1.0f) */
+};
+_Static_assert(sizeof(struct vt_fw_sys_timer) == 28u, "vt_fw_sys_timer must be 28 bytes");
+
+static int fw_sys_timer_plausible(const struct vt_fw_sys_timer *t) {
+    float prod;
+    uint32_t exp_ms, diff_ms;
+    if (t->frame_count == 0u || t->cur_time_ms == 0u)
+        return 0;
+    if (!(t->dt_sec >= 0.002f && t->dt_sec <= 0.5f))
+        return 0;
+    if (!(t->inv_dt >= 2.0f && t->inv_dt <= 500.0f))
+        return 0;
+    prod = t->dt_sec * t->inv_dt;
+    if (!(prod >= 0.999f && prod <= 1.001f))
+        return 0;
+    if (t->dt_ms > 505u)
+        return 0;
+    exp_ms = (uint32_t)(t->dt_sec * 1000.0f);
+    if (t->dt_ms + 1u < exp_ms || t->dt_ms > exp_ms + 1u)
+        return 0;
+    diff_ms = t->cur_time_ms - t->prev_time_ms;
+    if (diff_ms > 505u)
+        return 0;
+    if (diff_ms + 1u < t->dt_ms || diff_ms > t->dt_ms + 2u)
+        return 0;
+    if (!(t->frac_ms >= 0.0f && t->frac_ms < 1.001f))
+        return 0;
+    return 1;
+}
+
+static int xom_scan_fwtimer_range(uint32_t pid, uint64_t base,
+                                  uint32_t lo, uint32_t hi,
+                                  uint32_t *out_rva, struct vt_fw_sys_timer *out_t) {
+    uint8_t buf[1024u + sizeof(struct vt_fw_sys_timer)];
+    uint32_t cur = lo & ~3u;
+    if (hi <= cur || hi - cur < sizeof(struct vt_fw_sys_timer))
+        return 0;
+    while (cur < hi && hi - cur >= sizeof(struct vt_fw_sys_timer)) {
+        uint32_t rem = hi - cur;
+        uint32_t rd = rem > (uint32_t)sizeof(buf) ? (uint32_t)sizeof(buf) : rem;
+        if (g_io.read_mem(pid, base + cur, buf, rd) == 0) {
+            uint32_t off;
+            for (off = 0u; off + (uint32_t)sizeof(struct vt_fw_sys_timer) <= rd; off += 4u) {
+                struct vt_fw_sys_timer t;
+                memcpy(&t, buf + off, sizeof(t));
+                if (fw_sys_timer_plausible(&t)) {
+                    *out_rva = cur + off;
+                    *out_t = t;
+                    return 1;
+                }
+            }
+        }
+        if (rd <= 1024u)
+            break;
+        cur += 1024u;
+    }
+    return 0;
+}
+
+static void xom_fps_tick(struct vt_state *st, unsigned long now) {
+    const struct vt_build_profile *prof = vt_profile_get();
+    uint32_t pid;
+    uint64_t base;
+    unsigned long dt;
+
+    if (!st->game_attached || !st->xom_mode || !g_io.read_mem)
+        return;
+    if (now - g_last_fps_ms < 500u)
+        return;
+    dt = now - g_last_fps_ms;
+    g_last_fps_ms = now;
+    pid = (uint32_t)st->game_pid;
+    base = st->game_base;
+
+    /* 1. Already locked: single 4-byte atomic read of fwTimer::sm_uSystemFrameCount */
+    if (g_xom_fwtimer_rva != 0u) {
+        uint32_t fc = 0u;
+        if (g_io.read_mem(pid, base + g_xom_fwtimer_rva + 4u, (uint8_t *)&fc, 4u) != 0)
+            return;
+        st->shm.frame_count = (uint64_t)fc;
+        if (g_xom_last_fc != 0u && fc >= g_xom_last_fc && dt > 0u) {
+            uint32_t dfc = fc - g_xom_last_fc;
+            float fps = (float)dfc * 1000.0f / (float)dt;
+            if (fps <= 240.0f)
+                st->live_fps = fps;
+        }
+        g_xom_last_fc = fc;
+        return;
+    }
+
+    /* 2. Verify pending candidate across two ticks to prove live frame_count progression */
+    if (g_xom_cand_rva != 0u) {
+        struct vt_fw_sys_timer t;
+        if (g_io.read_mem(pid, base + g_xom_cand_rva, (uint8_t *)&t, sizeof(t)) == 0) {
+            uint32_t dfc = t.frame_count - g_xom_cand_fc;
+            uint32_t dms = t.cur_time_ms - g_xom_cand_ms;
+            if (dfc >= 1u && dfc <= 300u && dms >= 50u && dms <= 5000u &&
+                fw_sys_timer_plausible(&t)) {
+                float fps = (dt > 0u) ? ((float)dfc * 1000.0f / (float)dt) : 0.0f;
+                g_xom_fwtimer_rva = g_xom_cand_rva;
+                g_xom_cand_rva = 0u;
+                g_xom_last_fc = t.frame_count;
+                st->shm.frame_count = (uint64_t)t.frame_count;
+                if (fps > 0.0f && fps <= 240.0f)
+                    st->live_fps = fps;
+                if (g_io.log_fn)
+                    g_io.log_fn("OK", "xom: live FPS counter locked @ fwTimer 0x%x (%.1f FPS)",
+                                g_xom_fwtimer_rva, (double)st->live_fps);
+                return;
+            }
+        }
+        g_xom_cand_rva = 0u;
+    }
+
+    /* 3. Bounded read-only discovery (throttled to once per second until game renders) */
+    if (g_xom_scan_ms != 0u && now - g_xom_scan_ms < 1000u)
+        return;
+    g_xom_scan_ms = now;
+
+    if (prof->fwtimer_sys_rva != 0u) {
+        struct vt_fw_sys_timer t;
+        if (g_xom_scan_bounds_set &&
+            (prof->fwtimer_sys_rva < g_xom_scan_lo ||
+             prof->fwtimer_sys_rva + sizeof(t) > g_xom_scan_hi))
+            return;
+        if (g_io.read_mem(pid, base + prof->fwtimer_sys_rva, (uint8_t *)&t, sizeof(t)) == 0 &&
+            fw_sys_timer_plausible(&t)) {
+            g_xom_cand_rva = prof->fwtimer_sys_rva;
+            g_xom_cand_fc  = t.frame_count;
+            g_xom_cand_ms  = t.cur_time_ms;
+        }
+        return;
+    }
+
+    if (prof->fwtimer_sys_hint_rva >= 0x10000u) {
+        uint32_t lo, hi, tight_lo, tight_hi, hit_rva = 0u;
+        struct vt_fw_sys_timer hit_t;
+        if (g_xom_scan_bounds_set) {
+            lo = g_xom_scan_lo;
+            hi = g_xom_scan_hi;
+        } else {
+            lo = (prof->fwtimer_sys_hint_rva - 0x10000u) & ~0xfffu;
+            hi = lo + 0x20000u;
+        }
+        if (hi <= lo || hi - lo < sizeof(struct vt_fw_sys_timer))
+            return;
+        tight_lo = (prof->fwtimer_sys_hint_rva > lo + 0x200u)
+                       ? (prof->fwtimer_sys_hint_rva - 0x200u) : lo;
+        tight_hi = (prof->fwtimer_sys_hint_rva + 0x200u < hi)
+                       ? (prof->fwtimer_sys_hint_rva + 0x200u) : hi;
+        if (xom_scan_fwtimer_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_t) ||
+            xom_scan_fwtimer_range(pid, base, lo, hi, &hit_rva, &hit_t)) {
+            g_xom_cand_rva = hit_rva;
+            g_xom_cand_fc  = hit_t.frame_count;
+            g_xom_cand_ms  = hit_t.cur_time_ms;
+        }
+    }
+}
+
 int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
     const struct vt_build_profile *prof = vt_profile_get();
     char warn[256];
@@ -454,7 +634,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         }
     }
     return snprintf(buf, cap,
-        "{\"version\":\"%s\",\"attached\":%d,\"is_pro\":%d,\"xom_mode\":%d,\"dry_run\":%d,\"dry_ok\":%d,"
+        "{\"version\":\"%s\",\"attached\":%d,\"is_pro\":%d,\"xom_mode\":%d,\"xom_fps_rva\":%u,\"dry_run\":%d,\"dry_ok\":%d,"
         "\"hooks\":{\"timecycle\":%d,\"cam_fov\":%d,\"cam_aspect\":%d,"
         "\"sky_fix\":%d,\"lod_lock\":%d,\"quality_lock\":%d},"
         "\"fg\":{\"enabled\":%u,\"mode\":%u,\"reg_state\":%u,\"flips\":%u,\"skips\":%u,"
@@ -462,7 +642,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         "\"lfc\":{\"enabled\":%u,\"rate\":%d,\"changes\":%u},"
         "\"drs\":{\"target\":%u,\"pct\":%u,\"max_pct\":%u},"
         "\"compat_flags\":%u,\"compat_warn\":\"%s\"}",
-        VT_VERSION, g_st.game_attached, g_st.is_pro, g_st.xom_mode ? 1 : 0, dry_run ? 1 : 0, dry_ok,
+        VT_VERSION, g_st.game_attached, g_st.is_pro, g_st.xom_mode ? 1 : 0, g_xom_fwtimer_rva, dry_run ? 1 : 0, dry_ok,
         (int)g_tc_hook_rc, (int)g_fov_hook_rc, (int)g_asp_hook_rc,
         g_sky_fix_owned, g_lod_lock_owned, g_quality_lock_owned,
         g_st.cfg.fg, g_st.cfg.fg_mode, g_st.fg_reg_state, g_st.fg_flips, g_st.fg_skips,
@@ -505,6 +685,12 @@ int vt_bridge_xom_active(void) {
     return g_st.xom_mode ? 1 : 0;
 }
 
+void vt_bridge_set_xom_fps_scan(uint32_t lo_rva, uint32_t hi_rva) {
+    g_xom_scan_lo = lo_rva;
+    g_xom_scan_hi = hi_rva;
+    g_xom_scan_bounds_set = 1;
+}
+
 #ifdef HOST_TEST
 void vt_bridge_test_rewind_fps_clock(unsigned long ms);
 void vt_bridge_test_rewind_fps_clock(unsigned long ms) {
@@ -520,6 +706,10 @@ void vt_bridge_test_rewind_fps_clock(unsigned long ms) {
         g_last_xom_ms -= ms;
     else
         g_last_xom_ms = 0;
+    if (g_xom_scan_ms >= ms)
+        g_xom_scan_ms -= ms;
+    else
+        g_xom_scan_ms = 0;
 }
 #endif
 
@@ -751,6 +941,15 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_last_logged_lock = 0xffu;
     g_xom_lod_owned       = 0;
     g_xom_last_logged_lod = 0u;
+    g_xom_fwtimer_rva     = 0u;
+    g_xom_cand_rva        = 0u;
+    g_xom_cand_fc         = 0u;
+    g_xom_cand_ms         = 0u;
+    g_xom_last_fc         = 0u;
+    g_xom_scan_ms         = 0;
+    g_xom_scan_lo         = 0u;
+    g_xom_scan_hi         = 0u;
+    g_xom_scan_bounds_set = 0;
     g_last_fps_ms      = now_ms();
     /* Flush any pending debounced slider/toggle save before rebuilding SHM for the detected profile */
     if (g_cfg_save_dirty) {
@@ -817,6 +1016,15 @@ void vt_bridge_detach(void) {
     g_xom_last_logged_lock = 0xffu;
     g_xom_lod_owned       = 0;
     g_xom_last_logged_lod = 0u;
+    g_xom_fwtimer_rva     = 0u;
+    g_xom_cand_rva        = 0u;
+    g_xom_cand_fc         = 0u;
+    g_xom_cand_ms         = 0u;
+    g_xom_last_fc         = 0u;
+    g_xom_scan_ms         = 0;
+    g_xom_scan_lo         = 0u;
+    g_xom_scan_hi         = 0u;
+    g_xom_scan_bounds_set = 0;
 }
 
 void vt_bridge_poll(int timeout_ms) {
@@ -869,6 +1077,7 @@ void vt_bridge_poll(int timeout_ms) {
             g_last_xom_ms = now;
             xom_keepalive_tick(&g_st);
         }
+        xom_fps_tick(&g_st, now);
         return;
     }
     const struct vt_build_profile *prof = vt_profile_get();

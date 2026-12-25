@@ -1324,6 +1324,23 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         g_active_pid = pid;
         g_active_base = base;
         vt_bridge_attach_ex(pid, base, 1);
+        {
+            uint32_t fps_lo = 0u, fps_hi = 0u;
+            if (prof->fwtimer_sys_rva != 0u) {
+                if (verify_rw_scratch_page(pid, base, prof->fwtimer_sys_rva, 28u)) {
+                    fps_lo = prof->fwtimer_sys_rva;
+                    fps_hi = prof->fwtimer_sys_rva + 28u;
+                }
+            } else if (prof->fwtimer_sys_hint_rva >= 0x10000u) {
+                uint32_t lo = (prof->fwtimer_sys_hint_rva - 0x10000u) & ~0xfffu;
+                uint32_t sz = 0x20000u;
+                if (verify_rw_scratch_page(pid, base, lo, sz)) {
+                    fps_lo = lo;
+                    fps_hi = lo + sz;
+                }
+            }
+            vt_bridge_set_xom_fps_scan(fps_lo, fps_hi);
+        }
         vt_bridge_set_compat(0, 0, titleid);
         vt_bridge_set_drs_bounds(0u, 0u);
 #endif

@@ -414,6 +414,8 @@ struct vt_mock_game {
     uint8_t              req_framelock;
     uint8_t              applied_framelock;
     uint8_t              motion_blur;
+    uint32_t             fwtimer_rva;
+    uint8_t              fwtimer_blk[28];
     uint8_t              tc_hook[7];
     uint8_t              tc_cave[160];
     int                  on_cfg_change_calls;
@@ -479,6 +481,21 @@ static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
     } else if (rva == prof->g_lod_scale_rva && len == 4u) {
         slot = (uint8_t *)&g_vgame.lod_scale;
         cap = 4u;
+    } else if (!is_write && g_vgame.fwtimer_rva != 0u &&
+               rva >= g_vgame.fwtimer_rva - 0x18000u &&
+               rva + len <= g_vgame.fwtimer_rva + 0x18000u) {
+        /* Read-only PH7 rw- window containing simulated 28-byte fwTimer block */
+        memset(buf, 0, len);
+        if (rva < g_vgame.fwtimer_rva + sizeof(g_vgame.fwtimer_blk) &&
+            rva + len > g_vgame.fwtimer_rva) {
+            uint64_t ov_lo = rva > g_vgame.fwtimer_rva ? rva : g_vgame.fwtimer_rva;
+            uint64_t ov_hi = (rva + len) < (g_vgame.fwtimer_rva + sizeof(g_vgame.fwtimer_blk))
+                                 ? (rva + len) : (g_vgame.fwtimer_rva + sizeof(g_vgame.fwtimer_blk));
+            memcpy(buf + (ov_lo - rva),
+                   g_vgame.fwtimer_blk + (ov_lo - g_vgame.fwtimer_rva),
+                   (size_t)(ov_hi - ov_lo));
+        }
+        return 0;
     } else if (rva == prof->vt_tc_hook_rva && len <= sizeof(g_vgame.tc_hook)) {
         g_vgame.text_accesses++;
         slot = g_vgame.tc_hook;
@@ -1255,6 +1272,89 @@ static void test_xom_data_only_mode(void) {
     assert(g_vgame.lod_scale > 0.99f && g_vgame.lod_scale < 1.01f);
     assert(g_vgame.motion_blur == 1u);
     assert(g_vgame.text_accesses == 0);
+
+    /* Live XOM FPS counter auto-discovery on Profile 1 (01.003.001):
+     * Place valid 28-byte fwTimer system block at 0x0e687344 (inside tight scan window). */
+    {
+        struct {
+            uint32_t cur_ms, fc, prev_ms;
+            float dt_sec;
+            uint32_t dt_ms;
+            float inv_dt, frac_ms;
+        } ft;
+        g_vgame.fwtimer_rva = 0x0e687344u;
+        ft.cur_ms  = 10000u;
+        ft.fc      = 500u;
+        ft.prev_ms = 9983u;
+        ft.dt_sec  = 1.0f / 60.0f;
+        ft.dt_ms   = 16u;
+        ft.inv_dt  = 60.0f;
+        ft.frac_ms = 0.666f;
+        memcpy(g_vgame.fwtimer_blk, &ft, sizeof(ft));
+
+        /* Tick 1: discovers candidate at 0x0e687344 */
+        vt_bridge_test_rewind_fps_clock(1100u);
+        vt_bridge_poll(0);
+        assert(g_vgame.text_accesses == 0);
+
+        /* Advance 30 frames / 500 ms -> Tick 2 verifies progression & locks ~60 FPS */
+        ft.prev_ms = 10483u;
+        ft.cur_ms  = 10500u;
+        ft.fc      = 530u;
+        memcpy(g_vgame.fwtimer_blk, &ft, sizeof(ft));
+        vt_bridge_test_rewind_fps_clock(500u);
+        vt_bridge_poll(0);
+        assert(g_captured_vt_state->live_fps > 55.0f && g_captured_vt_state->live_fps < 65.0f);
+        assert(g_captured_vt_state->shm.frame_count == 530ull);
+        vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
+        assert(strstr(diag, "\"xom_fps_rva\":241726276") != NULL); /* 0x0e687344 */
+
+        /* Tick 3 (locked): 20 frames / 500 ms -> ~40 FPS with ZERO .text access */
+        ft.prev_ms = 10975u;
+        ft.cur_ms  = 11000u;
+        ft.fc      = 550u;
+        memcpy(g_vgame.fwtimer_blk, &ft, sizeof(ft));
+        vt_bridge_test_rewind_fps_clock(500u);
+        vt_bridge_poll(0);
+        assert(g_captured_vt_state->live_fps > 37.0f && g_captured_vt_state->live_fps < 43.0f);
+        assert(g_captured_vt_state->shm.frame_count == 550ull);
+        assert(g_vgame.text_accesses == 0);
+    }
+
+    /* Profile 0 (01.000-01.002): exact fwTimer RVA 0x0e76ac80 locks directly without scanning */
+    vt_bridge_detach();
+    vt_profile_set(vt_profile_by_index(0));
+    {
+        struct {
+            uint32_t cur_ms, fc, prev_ms;
+            float dt_sec;
+            uint32_t dt_ms;
+            float inv_dt, frac_ms;
+        } ft;
+        g_vgame.fwtimer_rva = 0x0e76ac80u;
+        ft.cur_ms  = 20000u;
+        ft.fc      = 900u;
+        ft.prev_ms = 19967u;
+        ft.dt_sec  = 1.0f / 30.0f;
+        ft.dt_ms   = 33u;
+        ft.inv_dt  = 30.0f;
+        ft.frac_ms = 0.333f;
+        memcpy(g_vgame.fwtimer_blk, &ft, sizeof(ft));
+
+        vt_bridge_attach_ex(78u, MOCK_BASE, 1);
+        vt_bridge_set_xom_fps_scan(0x0e76ac80u, 0x0e76ac80u + 28u);
+        vt_bridge_test_rewind_fps_clock(1100u);
+        vt_bridge_poll(0);
+        ft.prev_ms = 20467u;
+        ft.cur_ms  = 20500u;
+        ft.fc      = 915u;
+        memcpy(g_vgame.fwtimer_blk, &ft, sizeof(ft));
+        vt_bridge_test_rewind_fps_clock(500u);
+        vt_bridge_poll(0);
+        assert(g_captured_vt_state->live_fps > 27.0f && g_captured_vt_state->live_fps < 33.0f);
+        assert(g_captured_vt_state->shm.frame_count == 915ull);
+        assert(g_vgame.text_accesses == 0);
+    }
 
     vt_bridge_detach();
     assert(vt_bridge_xom_active() == 0);
