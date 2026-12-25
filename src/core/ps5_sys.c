@@ -246,6 +246,17 @@ int proc_write(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
 #endif
 }
 
+/* Kernel-locked write for already-writable (rw-) RAM in XOM mode: uses mdbg_copyin
+ * directly without lockless DMAP page-table walks (prevents races during game exit/heap moves). */
+int proc_write_rw(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
+#ifndef HOST_TEST
+    return mdbg_copyin((pid_t)pid, data, (intptr_t)addr, len) ? -1 : 0;
+#else
+    (void)pid; (void)addr; (void)data; (void)len;
+    return -1;
+#endif
+}
+
 int eboot_base(uint32_t pid, uint64_t *base) {
 #ifndef HOST_TEST
     uint32_t handle;

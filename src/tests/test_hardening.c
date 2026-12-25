@@ -1407,9 +1407,20 @@ static void test_xom_data_only_mode(void) {
         u32 = 2160u; memcpy(g_vgame.gfx_mgr_mem + 0x0e14u, &u32, 4u); /* OutputHeight */
         u32 = 30u;   memcpy(g_vgame.gfx_mgr_mem + 0x0e1cu, &u32, 4u); /* TargetFPS */
 
-        /* With all tweaks OFF (res_pct=0 on Base): locks CSettingsManager with ZERO writes */
+        /* Boot-readiness guard: while frame_count < 180, ApplySettings MUST NOT trigger
+         * even when Pro res_pct=60 & low_shadows=3 are requested (prevents early-boot SIGSEGV). */
+        g_captured_vt_state->is_pro = 1;
+        g_captured_vt_state->cfg.res_pct = 60u;
+        g_captured_vt_state->cfg.low_shadows = 3u;
+        g_captured_vt_state->shm.frame_count = 60ull;
+        g_captured_vt_state->on_config_save(g_captured_vt_state);
+        assert(g_vgame.gfx_mgr_mem[0x22f0u] == 0u);
+        g_captured_vt_state->shm.frame_count = 550ull;
+        g_captured_vt_state->cfg.low_shadows = 0u;
         g_captured_vt_state->is_pro = 0;
-        g_captured_vt_state->cfg.res_pct = 50u; /* ignored on Base PS5 in XOM */
+
+        /* With all tweaks OFF (res_pct=50 ignored on Base): locks CSettingsManager with ZERO writes */
+        g_captured_vt_state->cfg.res_pct = 50u;
         vt_bridge_test_rewind_fps_clock(1100u);
         vt_bridge_poll(0);
         assert(g_vgame.gfx_mgr_mem[0x22f0u] == 0u);

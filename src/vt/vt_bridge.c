@@ -838,6 +838,13 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
 
     if (!st->game_attached || !st->xom_mode || !g_io.read_mem || !g_io.write_mem)
         return;
+    /* CRITICAL boot guard: CSettingsManager is allocated ~0.8s into boot BEFORE
+     * the renderer / swapchain / PSSR subsystems exist. Triggering ApplySettings
+     * early dereferences NULL (+0x13 SIGSEGV) on startup. Wait until fwTimer is
+     * locked and the game has rendered >= 180 real frames (~4-6 s) first so both
+     * stock snapshotting and live ApplySettings happen after full engine init. */
+    if (g_xom_fwtimer_rva == 0u || st->shm.frame_count < 180ull)
+        return;
     pid = (uint32_t)st->game_pid;
     base = st->game_base;
 
@@ -1516,12 +1523,12 @@ void vt_bridge_poll(int timeout_ms) {
     }
     if (!g_st.game_attached || !g_io.read_mem) return;
     if (g_st.xom_mode) {
+        xom_fps_tick(&g_st, now);
         if (g_last_xom_ms == 0 || now - g_last_xom_ms >= 250u) {
             g_last_xom_ms = now;
             xom_keepalive_tick(&g_st);
             xom_gfx_tick(&g_st, now);
         }
-        xom_fps_tick(&g_st, now);
         return;
     }
     const struct vt_build_profile *prof = vt_profile_get();
