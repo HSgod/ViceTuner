@@ -1427,10 +1427,10 @@ static void test_xom_data_only_mode(void) {
         vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
         assert(strstr(diag, "\"xom_gfx_rva\":241744960") != NULL); /* 0x0e68bc40 */
 
-        /* Enable Shadows T3 + Reflections + Volumetrics + BVH + Pro Half-Res RT + Pro PSSR 50% + 1440p */
+        /* Enable Shadows T3 + Reflections + Volumetrics + BVH + Pro Half-Res RT + Pro PSSR 50% */
         g_captured_vt_state->is_pro = 1;
         g_captured_vt_state->cfg.res_pct = 50u;
-        g_captured_vt_state->cfg.output_res = 1440u;
+        g_captured_vt_state->cfg.output_res = 1440u; /* ignored in XOM (boot-only swapchain) */
         g_captured_vt_state->cfg.low_shadows = 3u;
         g_captured_vt_state->cfg.low_reflections = 1u;
         g_captured_vt_state->cfg.low_volumetric = 1u;
@@ -1448,8 +1448,8 @@ static void test_xom_data_only_mode(void) {
         memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0da4u, 4u); assert(u32 == 0u);
         memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0da8u, 4u); assert(u32 == 0u);
         memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0cbcu, 4u); assert(u32 == 0u);
-        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0e10u, 4u); assert(u32 == 2560u);
-        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0e14u, 4u); assert(u32 == 1440u);
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0e10u, 4u); assert(u32 == 3840u); /* untouched */
+        memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0e14u, 4u); assert(u32 == 2160u); /* untouched */
         memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0e1cu, 4u); assert(u32 == 60u);
         assert(g_vgame.gfx_mgr_mem[0x22f0u] == 1u);
         assert(g_vgame.text_accesses == 0);

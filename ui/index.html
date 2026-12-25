@@ -205,7 +205,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 </nav>
 
 <div class="warn-bar err" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
-<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Cap, Auto-FPS LOD, Motion Blur, LOD Scale, Output Res, Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Scale &amp; Half-Res RT, and live FPS telemetry</b> work via safe RAM writes; Base PS5 Render %, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump (e.g. via kstuff-ng / ElKerninoStuff).</div>
+<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Cap, Auto-FPS LOD, Motion Blur, LOD Scale, Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Render Scale &amp; Half-Res RT, and live FPS telemetry</b> work via safe RAM writes; Base PS5 Render %, Output Res, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump (e.g. via kstuff-ng / ElKerninoStuff).</div>
 <div class="warn-bar" id="formatBar">Frame Generation is paused because the display buffer format is unsupported.</div>
 <div class="warn-bar" id="compatBar"></div>
 <div class="sys-bar" id="sysBar"><span>Detecting console &amp; display...</span></div>
@@ -345,7 +345,6 @@ const QUICK_CFG=[
 const XOM_QUICK_CFG=[
   {k:'fps',l:'FPS Cap (Live)',s:'Set 60 for unlocked framerate on 60 Hz output, or 30 for stock',t:'seg',vals:[30,40,60],names:['30','40','60'],live:1},
   {k:'res_pct',l:'Render Scale % (Live PSSR)',s:'Native PS5 Pro PSSR tiers via CSettingsManager (safe within stock VRAM)',t:'seg',vals:[0,50,60,65],names:['Stock','50%','59%','67%'],m:'pro',live:1},
-  {k:'output_res',l:'Output Resolution (Live)',s:'Swapchain resolution via CSettingsManager (1440p/1080p experimental in XOM)',t:'seg',vals:[0,1440,1080],names:['4K','1440p','1080p'],live:1},
   {k:'auto_fps',l:'Auto-FPS Dynamic LOD (Live)',s:'Smoothly lowers LOD Scale when live FPS drops below target',t:'seg',vals:[0,40,60],names:['OFF','40','60'],live:1},
   {k:'motion_blur',l:'Motion Blur (Live)',s:'OFF for sharper motion &amp; small GPU savings',t:'sw',live:1},
   {k:'lod_scale',l:'LOD Scale (Live)',s:'Draw distance % (70-80% boosts CPU &amp; GPU FPS in dense city areas)',t:'sel',vals:[0,60,70,80,90,100],names:['Stock','60%','70%','80%','90%','100%'],live:1},
@@ -358,7 +357,7 @@ const XOM_QUICK_CFG=[
 const TUN_DISP=[
   {k:'fps',l:'FPS Cap',s:'30 for 30&rarr;60/90 FG, 40 for 120Hz, 60 for VRR',t:'seg',vals:[30,40,60],names:['30','40','60'],live:1},
   {k:'res_pct',l:'Render Scale %',s:'50-60% ideal for FG; XOM Pro maps to 50/59/67% PSSR; &gt;66% needs HighRes Heap',t:'sel',vals:[0,45,50,55,60,65,70,80,90,100],names:['Stock','45%','50%','55%','60%','65%','70%','80%','90%','100%'],xom_live:1,dis:()=>state.xom_mode&&!state.is_pro?XOM_MSG:''},
-  {k:'output_res',l:'Output Resolution',s:'4K recommended; match PS5 &amp; in-game HDR if using 1080p (live experimental in XOM)',t:'seg',vals:[0,1440,1080],names:['4K','1440p','1080p'],xom_live:1},
+  {k:'output_res',l:'Output Resolution',s:'4K recommended; match PS5 &amp; in-game HDR if using 1080p',t:'seg',vals:[0,1440,1080],names:['4K','1440p','1080p'],dis:()=>state.xom_mode?XOM_MSG:''},
   {k:'refresh_hz',l:'HDMI Refresh Rate',s:'Auto enables 120Hz when TV supports it',t:'seg',vals:[0,60,120],names:['Auto','60 Hz','120 Hz'],dis:()=>state.xom_mode?XOM_MSG:''},
   {k:'drs',l:'Dynamic Resolution (DRS)',s:'Scales render % down live (clamped &le; FPS cap; needs res_pct &gt; 0; active downscaling can offset mirrors)',t:'seg',vals:[0,30,40,60],names:['OFF','30','40','60'],live:1,dis:()=>state.xom_mode?XOM_MSG:''},
   {k:'lfc',l:'VRR LFC',s:'Zero-cost flip-rate LFC for 120Hz VRR when FG is OFF',t:'sw',live:1,dis:()=>state.xom_mode?XOM_MSG:(+state.config.fg&&!state.no_fg?'Not used while Frame Generation is on':(state.vrr_on===0?'PS5 HDMI VRR is OFF':''))}

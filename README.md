@@ -27,7 +27,7 @@ An all-in-one `.elf` runtime payload for jailbroken **PlayStation 5** & **PS5 Pr
 
 ## Requirements & Compatibility
 
-* Jailbroken PlayStation 5 or PS5 Pro (firmware up to **14.42**; decrypted FSELF/dump builds run in **Full mode**, while retail PSN/disc copies with hardware XOM `.text` automatically run in safe **XOM Data-Only** mode with FPS Unlock, Auto-FPS Dynamic LOD, Motion Blur, LOD Scale, Output Res, Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Render Scale & Half-Res RT, and live Web UI FPS telemetry)
+* Jailbroken PlayStation 5 or PS5 Pro (firmware up to **14.42**; decrypted FSELF/dump builds run in **Full mode**, while retail PSN/disc copies with hardware XOM `.text` automatically run in safe **XOM Data-Only** mode with FPS Unlock, Auto-FPS Dynamic LOD, Motion Blur, LOD Scale, Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Render Scale & Half-Res RT, and live Web UI FPS telemetry)
 * **Grand Theft Auto VI (`PPSA01547`, `PPSA29660`, `PPSA38500` — `v01.000.000` – `v01.003.001`)**
 * **Compatible with `VI-Patch` & `CheatRunner`:** FrameGen and VRR LFC run from a clean game-private `.prx` tail (`libc.prx`), and all small `eboot.bin` hooks sit in `0x08F6B400–0x08F6B62F` — completely clear of `VI-Patch`'s `caves.map` (Gyro Aim, Custom Radio, Freecam, Gore, Character Swap, etc.), `RawAim`, and `CheatRunner`. When running alongside `VI-Patch`, simply disable duplicate features (FPS/Res, 120 Hz, Weather Fix, FOV/Ultrawide) in one of the two mods.
 
