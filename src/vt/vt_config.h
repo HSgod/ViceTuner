@@ -53,6 +53,10 @@ struct vt_config {
     uint32_t sky_fix;         /* 0/1: Sky & Side Darkening Fix */
     uint32_t quality_lock;    /* 0/1 */
 
+    /* Persistent camera overrides (survive game & console restarts) */
+    float    fov_scale;       /* 0.70..1.40 (default 1.00) */
+    uint32_t aspect_mode;     /* 0 = 16:9, 1 = 21:9, 2 = 32:9 */
+
     /* Persistent post-FX toggles (0/1) & custom ReShade slider overrides */
     uint32_t no_vignette;     /* 0/1 */
     uint32_t no_grain;        /* 0/1 */

@@ -1664,7 +1664,7 @@ static void test_xom_data_only_mode(void) {
         g_vgame.bss_hi_rva        = 0x0e750000u;
         g_vgame.decoy_fwtimer_rva = 0x0e6eb000u; /* frozen decoy inside Stage-1 96 KB window */
         g_vgame.fwtimer_rva       = 0x0e6f2e00u; /* shifted build (~372 KB below bss_hi) */
-        g_vgame.gfx_ptr_rva       = 0x0e6f2e00u + 0x4890u;
+        g_vgame.gfx_ptr_rva       = 0x0e6f2e00u + 0x4890u + 0x2270u; /* shifted +0x2270 (like 01.002.002) */
         g_vgame.dyn_ft_rva        = 0x0e6f2e00u - 0x003ac900u; /* 0x0e346500 */
         g_vgame.dyn_ft_us         = 33333u;
         g_vgame.dyn_applied_lock  = 2u;
@@ -1742,7 +1742,7 @@ static void test_xom_data_only_mode(void) {
         assert(g_vgame.write_calls == 0);
         vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
         assert(strstr(diag, "\"xom_fps_rva\":242167296") != NULL); /* 0x0e6f2e00 */
-        assert(strstr(diag, "\"xom_gfx_rva\":242185872") != NULL); /* 0x0e6f7690 */
+        assert(strstr(diag, "\"xom_gfx_rva\":242194688") != NULL); /* 0x0e6f9900 */
 
         /* Auto-FPS must NOT drift auto_lod in generic-xom (g_lod_scale_rva == 0u) */
         for (int k = 0; k < 4; k++) {
@@ -1833,6 +1833,28 @@ static void test_xom_data_only_mode(void) {
         assert(g_vgame.text_accesses == 0);
         assert(g_vgame.dmap_write_calls == 0);
         assert(g_vgame.rw_write_calls > 0);
+    }
+
+    /* Persistent camera FOV & Aspect Ratio config save/load/clamp check */
+    {
+        struct vt_config c1, c2;
+        char cjson[1024];
+        const char *tmp_cfg = "/tmp/vt_test_cam_cfg.txt";
+        vt_config_defaults(&c1);
+        assert(c1.fov_scale > 0.99f && c1.fov_scale < 1.01f && c1.aspect_mode == 0u);
+        assert(vt_config_set_kv(&c1, "fov_scale", "1.25") == 0);
+        assert(vt_config_set_kv(&c1, "aspect_mode", "1") == 0);
+        assert(c1.fov_scale > 1.24f && c1.fov_scale < 1.26f && c1.aspect_mode == 1u);
+        assert(vt_config_save(&c1, tmp_cfg) == 0);
+        assert(vt_config_load(&c2, tmp_cfg) == 0);
+        assert(c2.fov_scale > 1.24f && c2.fov_scale < 1.26f && c2.aspect_mode == 1u);
+        assert(vt_config_to_json(&c2, cjson, sizeof(cjson)) > 0);
+        assert(strstr(cjson, "\"fov_scale\":1.25") != NULL);
+        assert(strstr(cjson, "\"aspect_mode\":1") != NULL);
+        /* Clamping out-of-range values */
+        assert(vt_config_set_kv(&c2, "fov_scale", "2.50") == 0 && c2.fov_scale <= 1.401f);
+        assert(vt_config_set_kv(&c2, "aspect_mode", "9") == 0 && c2.aspect_mode == 0u);
+        remove(tmp_cfg);
     }
 
     vt_bridge_detach();

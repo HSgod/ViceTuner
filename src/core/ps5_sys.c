@@ -248,10 +248,12 @@ int proc_is_rw_va(uint32_t pid, uint64_t va, uint32_t len) {
         uint64_t start;
         uint64_t end;
     };
-    static uint32_t            s_pid = 0u;
-    static unsigned long       s_ms  = 0ul;
-    static struct rw_vma_entry s_vmas[512];
-    static uint32_t            s_n   = 0u;
+    static uint32_t             s_pid = 0u;
+    static unsigned long        s_ms  = 0ul;
+    static struct rw_vma_entry *s_vmas = NULL;
+    static uint32_t             s_n   = 0u;
+    static uint32_t             s_cap = 0u;
+    static uint32_t             s_logged_pid = 0u;
     unsigned long now;
     uint32_t i;
 
@@ -264,6 +266,8 @@ int proc_is_rw_va(uint32_t pid, uint64_t va, uint32_t len) {
         int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
         size_t vm_sz = 0;
         uint8_t *vm_buf, *ptr;
+        uint32_t total_vmas = 0u;
+        uint64_t max_end = 0ull;
         s_pid = pid;
         s_ms  = now;
         s_n   = 0u;
@@ -273,19 +277,34 @@ int proc_is_rw_va(uint32_t pid, uint64_t va, uint32_t len) {
             if (vm_buf) {
                 if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) == 0) {
                     for (ptr = vm_buf;
-                         ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz &&
-                         s_n < (uint32_t)(sizeof(s_vmas) / sizeof(s_vmas[0]));) {
+                         ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
                         struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
                         uint32_t prot;
                         if (kv->kve_structsize <= 0 ||
                             ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
                             break;
                         ptr += (size_t)kv->kve_structsize;
+                        total_vmas++;
                         if (kv->kve_end <= kv->kve_start)
                             continue;
                         prot = (uint32_t)kv->kve_protection;
                         if ((prot & (KVME_PROT_READ | KVME_PROT_WRITE | KVME_PROT_EXEC)) ==
                             (KVME_PROT_READ | KVME_PROT_WRITE)) {
+                            if (kv->kve_end > max_end)
+                                max_end = kv->kve_end;
+                            if (s_n > 0u && s_vmas[s_n - 1u].end == kv->kve_start) {
+                                s_vmas[s_n - 1u].end = kv->kve_end;
+                                continue;
+                            }
+                            if (s_n >= s_cap) {
+                                uint32_t new_cap = s_cap ? (s_cap * 2u) : 512u;
+                                struct rw_vma_entry *nv = (struct rw_vma_entry *)realloc(
+                                    s_vmas, (size_t)new_cap * sizeof(*nv));
+                                if (!nv)
+                                    break;
+                                s_vmas = nv;
+                                s_cap = new_cap;
+                            }
                             s_vmas[s_n].start = kv->kve_start;
                             s_vmas[s_n].end   = kv->kve_end;
                             s_n++;
@@ -294,6 +313,11 @@ int proc_is_rw_va(uint32_t pid, uint64_t va, uint32_t len) {
                 }
                 free(vm_buf);
             }
+        }
+        if (pid != s_logged_pid) {
+            s_logged_pid = pid;
+            logmsg("INFO", "xom: rw_vma_cache pid=%u rw=%u total=%u max=0x%llx",
+                   pid, s_n, total_vmas, (unsigned long long)max_end);
         }
     }
 

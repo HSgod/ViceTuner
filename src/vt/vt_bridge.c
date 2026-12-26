@@ -56,6 +56,7 @@ static unsigned long       g_xom_attach_ms = 0;
 static uint32_t            g_xom_scan_attempts = 0u;
 static int                 g_xom_scan_logged = 0;
 static int                 g_xom_gfx_scan_logged = 0;
+static int                 g_xom_gfx_miss_logged = 0;
 static uint32_t            g_xom_reject_rvas[8];
 static uint32_t            g_xom_reject_n = 0u;
 struct xom_gfx_stock {
@@ -891,7 +892,7 @@ static int xom_scan_gfx_mgr_range(uint32_t pid, uint64_t base, uint32_t lo, uint
     uint32_t probes = 0u;
     if (hi <= cur || hi - cur < 8u)
         return 0;
-    while (cur < hi && hi - cur >= 8u && probes < 256u) {
+    while (cur < hi && hi - cur >= 8u && probes < 2048u) {
         uint32_t page_end = (cur & ~0xfffu) + 0x1000u;
         uint32_t chunk_end = (page_end < hi) ? page_end : hi;
         uint32_t rd = (chunk_end - cur) & ~7u;
@@ -900,7 +901,7 @@ static int xom_scan_gfx_mgr_range(uint32_t pid, uint64_t base, uint32_t lo, uint
         memset(qbuf, 0, rd);
         if (g_io.read_mem(pid, base + cur, (uint8_t *)qbuf, rd) == 0) {
             uint32_t i, n = rd / 8u;
-            for (i = 0u; i < n && probes < 256u; i++) {
+            for (i = 0u; i < n && probes < 2048u; i++) {
                 uint64_t cand = qbuf[i];
                 if (cand < 0x100000ull || cand >= 0x0000800000000000ull || (cand & 7ull) != 0ull)
                     continue;
@@ -1060,14 +1061,29 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                     if (!xom_scan_gfx_mgr_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_mgr, &stock))
                         xom_scan_gfx_mgr_range(pid, base, lo, hi, &hit_rva, &hit_mgr, &stock);
                 } else {
-                    /* Universal XOM: strictly bound pointer scan to +/-16 KB around fwTimer+0x4890
-                     * (NEVER sweep megabytes of .bss chasing arbitrary pointers). */
+                    /* Universal XOM: search outward +/-32 KB around fwTimer+0x4890 (upper half
+                     * first so slight shifts or an earlier fwTimer struct never miss CSettingsManager*). */
                     uint32_t anchor = g_xom_fwtimer_rva + 0x4890u;
-                    tight_lo = (anchor > lo + 0x4000u) ? (anchor - 0x4000u) : lo;
-                    tight_hi = (anchor + 0x4000u < hi) ? (anchor + 0x4000u) : hi;
-                    xom_scan_gfx_mgr_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_mgr, &stock);
+                    uint32_t up_lo = (anchor >= lo && anchor < hi) ? anchor : lo;
+                    uint32_t up_hi = (anchor + 0x8000u < hi) ? (anchor + 0x8000u) : hi;
+                    uint32_t dn_lo = (anchor > lo + 0x8000u) ? (anchor - 0x8000u) : lo;
+                    uint32_t dn_hi = (anchor < hi) ? anchor : hi;
+                    if (!xom_scan_gfx_mgr_range(pid, base, up_lo, up_hi, &hit_rva, &hit_mgr, &stock))
+                        xom_scan_gfx_mgr_range(pid, base, dn_lo, dn_hi, &hit_rva, &hit_mgr, &stock);
                 }
             }
+        }
+        if (hit_rva == 0u && !g_xom_gfx_miss_logged && g_io.log_fn && g_xom_fwtimer_rva != 0u) {
+            uint32_t near_rva = g_xom_fwtimer_rva + 0x4890u;
+            uint64_t p1 = 0ull, mgr = 0ull;
+            int p1_ok = (g_io.read_mem(pid, base + near_rva, (uint8_t *)&p1, 8u) == 0);
+            int p1_rw = (p1_ok && (!g_io.is_rw_va || g_io.is_rw_va(pid, p1, 16u))) ? 1 : 0;
+            int m_ok  = (p1_rw && g_io.read_mem(pid, p1 + 8u, (uint8_t *)&mgr, 8u) == 0);
+            int m_rw  = (m_ok && (!g_io.is_rw_va || g_io.is_rw_va(pid, mgr + XOM_GFX_WIN_BASE,
+                                                                  XOM_GFX_OFF_BUSY + 1u - XOM_GFX_WIN_BASE))) ? 1 : 0;
+            g_xom_gfx_miss_logged = 1;
+            g_io.log_fn("INFO", "xom: gfx_miss near=+0x%x p1=0x%llx(rw=%d) mgr=0x%llx(rw=%d)",
+                        near_rva, (unsigned long long)p1, p1_rw, (unsigned long long)mgr, m_rw);
         }
         if (hit_rva != 0u) {
             g_xom_gfx_ptr_rva = hit_rva;
@@ -1351,7 +1367,11 @@ static void on_live_update_cb(struct vt_state *st) {
 }
 
 static void on_camera_update_cb(struct vt_state *st) {
+    st->cfg.fov_scale   = st->cam.fov_scale;
+    st->cfg.aspect_mode = st->cam.aspect_mode;
     push_camera_to_game(st);
+    g_cfg_save_dirty  = 1;
+    g_cfg_save_due_ms = now_ms() + 350u;
 }
 
 static void on_lod_lock_update_cb(struct vt_state *st) {
@@ -1517,6 +1537,10 @@ static void on_config_save_cb(struct vt_state *st) {
     st->lod_lock             = st->cfg.lod_lock ? 1u : 0u;
     st->sky_fix              = st->cfg.sky_fix ? 1u : 0u;
     st->quality_lock         = st->cfg.quality_lock ? 1u : 0u;
+    st->cam.fov_scale        = st->cfg.fov_scale;
+    st->cam.aspect_mode      = st->cfg.aspect_mode;
+    vt_camera_clamp(&st->cam);
+    vt_camera_build_shm(&st->cam_shm, &st->cam);
     vt_build_shm(&st->shm, st->cfg.preset, &st->sliders, st->auto_lod);
     vt_config_save(&st->cfg, VT_CONFIG_PATH);
     if (st->xom_mode) {
@@ -1560,6 +1584,7 @@ static void on_config_save_cb(struct vt_state *st) {
         xom_gfx_tick(st, now_ms());
     } else {
         push_shm_to_game(st);
+        push_camera_to_game(st);
         apply_antidowngrade_to_game(st);
         push_fg_ctrl_to_game(st);
         if (st->cfg.drs == 0u && st->drs_max_pct > 0u && st->drs_pct != st->drs_max_pct) {
@@ -1615,6 +1640,9 @@ int vt_bridge_init(const struct vt_bridge_io *io, struct vt_config *out_cfg,
     g_st.sliders.no_lens_dist = g_st.cfg.no_lens_dist ? 1u : 0u;
     vt_build_shm(&g_st.shm, g_st.cfg.preset, &g_st.sliders, g_st.auto_lod);
     vt_camera_defaults(&g_st.cam);
+    g_st.cam.fov_scale   = g_st.cfg.fov_scale;
+    g_st.cam.aspect_mode = g_st.cfg.aspect_mode;
+    vt_camera_clamp(&g_st.cam);
     vt_camera_build_shm(&g_st.cam_shm, &g_st.cam);
 
     g_srv_fd = vt_web_start((uint16_t)g_st.cfg.web_port);
@@ -1701,6 +1729,7 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_scan_attempts   = 0u;
     g_xom_scan_logged     = 0;
     g_xom_gfx_scan_logged = 0;
+    g_xom_gfx_miss_logged = 0;
     g_xom_reject_n        = 0u;
     g_xom_gfx_ptr_rva     = 0u;
     g_xom_gfx_mgr_va      = 0ull;
@@ -1807,6 +1836,7 @@ void vt_bridge_detach(void) {
     g_xom_scan_attempts   = 0u;
     g_xom_scan_logged     = 0;
     g_xom_gfx_scan_logged = 0;
+    g_xom_gfx_miss_logged = 0;
     g_xom_reject_n        = 0u;
     g_xom_gfx_ptr_rva     = 0u;
     g_xom_gfx_mgr_va      = 0ull;
@@ -2208,6 +2238,10 @@ void vt_bridge_reload_config(void) {
     g_st.sliders.no_grain     = g_st.cfg.no_grain ? 1u : 0u;
     g_st.sliders.no_ca        = g_st.cfg.no_ca ? 1u : 0u;
     g_st.sliders.no_lens_dist = g_st.cfg.no_lens_dist ? 1u : 0u;
+    g_st.cam.fov_scale        = g_st.cfg.fov_scale;
+    g_st.cam.aspect_mode      = g_st.cfg.aspect_mode;
+    vt_camera_clamp(&g_st.cam);
+    vt_camera_build_shm(&g_st.cam_shm, &g_st.cam);
     vt_build_shm(&g_st.shm, g_st.cfg.preset, &g_st.sliders, g_st.auto_lod);
 }
 

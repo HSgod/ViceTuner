@@ -253,7 +253,7 @@ static void handle_client(int cfd, struct vt_state *st) {
     }
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
-        char sl_json[512], cfg_json[768], cam_json[128], cwarn[256], out[3072];
+        char sl_json[512], cfg_json[1024], cam_json[128], cwarn[256], out[3584];
         vt_sliders_to_json(&st->sliders, sl_json, sizeof(sl_json));
         vt_config_to_json(&st->cfg, cfg_json, sizeof(cfg_json));
         vt_camera_to_json(&st->cam, cam_json, sizeof(cam_json));

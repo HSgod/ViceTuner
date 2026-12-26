@@ -46,6 +46,8 @@ void vt_config_defaults(struct vt_config *cfg) {
     cfg->lod_lock        = 0u;
     cfg->sky_fix         = 0u;
     cfg->quality_lock    = 0u;
+    cfg->fov_scale       = 1.00f;
+    cfg->aspect_mode     = 0u;
     cfg->no_vignette     = 0u;
     cfg->no_grain        = 0u;
     cfg->no_ca           = 0u;
@@ -121,6 +123,12 @@ void vt_config_clamp(struct vt_config *cfg) {
     cfg->lod_lock     = cfg->lod_lock ? 1u : 0u;
     cfg->sky_fix      = cfg->sky_fix ? 1u : 0u;
     cfg->quality_lock = cfg->quality_lock ? 1u : 0u;
+    if (!(cfg->fov_scale >= 0.70f && cfg->fov_scale <= 1.40f)) {
+        if (cfg->fov_scale > 1.40f) cfg->fov_scale = 1.40f;
+        else if (cfg->fov_scale > 0.0f && cfg->fov_scale < 0.70f) cfg->fov_scale = 0.70f;
+        else cfg->fov_scale = 1.00f;
+    }
+    if (cfg->aspect_mode > 2u) cfg->aspect_mode = 0u;
     cfg->no_vignette    = cfg->no_vignette ? 1u : 0u;
     cfg->no_grain       = cfg->no_grain ? 1u : 0u;
     cfg->no_ca          = cfg->no_ca ? 1u : 0u;
@@ -180,6 +188,12 @@ int vt_config_set_kv(struct vt_config *cfg, const char *key, const char *val) {
     if (strcmp(key, "daemon") == 0)
         return 0; /* legacy no-op keys */
 
+    if (strcmp(key, "fov_scale") == 0) {
+        if (!parse_f32_strict(val, &fv)) return -1;
+        cfg->fov_scale = fv;
+        vt_config_clamp(cfg);
+        return 0;
+    }
     if (strncmp(key, "sl_", 3) == 0) {
         if (!parse_f32_strict(val, &fv)) return -1;
         if      (strcmp(key, "sl_saturation") == 0)  cfg->sl_saturation  = fv;
@@ -233,6 +247,7 @@ int vt_config_set_kv(struct vt_config *cfg, const char *key, const char *val) {
     else if (strcmp(key, "lod_lock") == 0)        cfg->lod_lock = v;
     else if (strcmp(key, "sky_fix") == 0)         cfg->sky_fix = v;
     else if (strcmp(key, "quality_lock") == 0)    cfg->quality_lock = v;
+    else if (strcmp(key, "aspect_mode") == 0)     cfg->aspect_mode = v;
     else if (strcmp(key, "no_vignette") == 0)     cfg->no_vignette = v;
     else if (strcmp(key, "no_grain") == 0)        cfg->no_grain = v;
     else if (strcmp(key, "no_ca") == 0)           cfg->no_ca = v;
@@ -324,6 +339,8 @@ int vt_config_save(const struct vt_config *cfg, const char *path) {
         "lod_lock=%u\n"
         "sky_fix=%u\n"
         "quality_lock=%u\n"
+        "fov_scale=%.2f\n"
+        "aspect_mode=%u\n"
         "no_vignette=%u\n"
         "no_grain=%u\n"
         "no_ca=%u\n"
@@ -336,6 +353,7 @@ int vt_config_save(const struct vt_config *cfg, const char *path) {
         cfg->fg_sharpness, cfg->fg_depth_fx, cfg->fg_dof_focus, cfg->reflex, cfg->atw, cfg->lfc, cfg->shortcuts,
         cfg->web_port, cfg->preset, cfg->auto_fps, cfg->drs,
         cfg->lod_lock, cfg->sky_fix, cfg->quality_lock,
+        (double)cfg->fov_scale, cfg->aspect_mode,
         cfg->no_vignette, cfg->no_grain, cfg->no_ca, cfg->no_lens_dist);
     if (cfg->sliders_custom) {
         fprintf(f,
@@ -376,6 +394,7 @@ int vt_config_to_json(const struct vt_config *cfg, char *buf, size_t cap) {
         "\"weather_fix\":%u,\"fg\":%u,\"fg_mode\":%u,\"fg_enhanced_hud\":%u,\"fg_sharpness\":%u,\"fg_depth_fx\":%u,\"fg_dof_focus\":%u,\"reflex\":%u,\"atw\":%u,\"lfc\":%u,\"shortcuts\":%u,"
         "\"web_port\":%u,\"preset\":%u,\"auto_fps\":%u,\"drs\":%u,"
         "\"lod_lock\":%u,\"sky_fix\":%u,\"quality_lock\":%u,"
+        "\"fov_scale\":%.2f,\"aspect_mode\":%u,"
         "\"no_vignette\":%u,\"no_grain\":%u,\"no_ca\":%u,\"no_lens_dist\":%u}",
         cfg->fps, cfg->res_pct, cfg->refresh_hz, cfg->output_res,
         cfg->pro_highres, cfg->base_highres, cfg->pro_rt_half, cfg->pro_taa2u,
@@ -385,6 +404,7 @@ int vt_config_to_json(const struct vt_config *cfg, char *buf, size_t cap) {
         cfg->fg_sharpness, cfg->fg_depth_fx, cfg->fg_dof_focus, cfg->reflex, cfg->atw, cfg->lfc, cfg->shortcuts,
         cfg->web_port, cfg->preset, cfg->auto_fps, cfg->drs,
         cfg->lod_lock, cfg->sky_fix, cfg->quality_lock,
+        (double)cfg->fov_scale, cfg->aspect_mode,
         cfg->no_vignette, cfg->no_grain, cfg->no_ca, cfg->no_lens_dist);
 }
 
