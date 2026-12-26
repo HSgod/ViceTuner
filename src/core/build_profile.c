@@ -268,6 +268,16 @@ static const struct vt_build_profile g_profiles[] = {
     },
 };
 
+/* Universal fallback profile for unmapped retail XOM builds (e.g. 01.002.002,
+ * 01.003.000, future retail updates): ALL hardcoded global RVAs are 0 so zero
+ * unverified addresses are ever written; fwTimer & CSettingsManager* are located
+ * dynamically in verified rw- .bss via strict multi-field invariants. */
+static const struct vt_build_profile g_generic_xom_profile = {
+    .name = "generic-xom",
+    .exact_ctx = 0,
+    .text_max_rva = 0x09800000u,
+};
+
 static const struct vt_build_profile *g_active_profile = &g_profiles[0];
 
 const struct vt_build_profile *vt_profile_get(void) {
@@ -286,4 +296,8 @@ const struct vt_build_profile *vt_profile_by_index(size_t idx) {
     if (idx >= vt_profile_count())
         return NULL;
     return &g_profiles[idx];
+}
+
+const struct vt_build_profile *vt_profile_generic_xom(void) {
+    return &g_generic_xom_profile;
 }

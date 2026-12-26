@@ -393,6 +393,58 @@ int verify_ro_data_range(uint32_t pid, uint64_t base, uint32_t rva, uint32_t siz
 #endif
 }
 
+int find_eboot_bss_vma(uint32_t pid, uint64_t base, uint32_t *out_lo_rva, uint32_t *out_hi_rva) {
+#ifndef HOST_TEST
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+    size_t vm_sz = 0;
+    uint8_t *vm_buf, *ptr;
+    uint64_t best_lo = 0ull, best_hi = 0ull, best_sz = 0ull;
+
+    if (out_lo_rva) *out_lo_rva = 0u;
+    if (out_hi_rva) *out_hi_rva = 0u;
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return 0;
+    vm_sz += vm_sz / 4u + 4096u;
+    vm_buf = (uint8_t *)malloc(vm_sz);
+    if (!vm_buf)
+        return 0;
+    if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) != 0) {
+        free(vm_buf);
+        return 0;
+    }
+    for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+        struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+        if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        if (kv->kve_start >= base + 0x08000000ull &&
+            kv->kve_end <= base + 0x18000000ull &&
+            kv->kve_end > kv->kve_start) {
+            uint32_t prot = (uint32_t)kv->kve_protection;
+            uint64_t sz = kv->kve_end - kv->kve_start;
+            if ((prot & (KVME_PROT_READ | KVME_PROT_WRITE)) == (KVME_PROT_READ | KVME_PROT_WRITE) &&
+                !(prot & KVME_PROT_EXEC) &&
+                sz >= 0x01000000ull && sz > best_sz) {
+                best_lo = kv->kve_start - base;
+                best_hi = kv->kve_end - base;
+                best_sz = sz;
+            }
+        }
+    }
+    free(vm_buf);
+    if (best_sz == 0ull)
+        return 0;
+    if (out_lo_rva) *out_lo_rva = (uint32_t)best_lo;
+    if (out_hi_rva) *out_hi_rva = (uint32_t)best_hi;
+    return 1;
+#else
+    (void)pid; (void)base;
+    if (out_lo_rva) *out_lo_rva = 0u;
+    if (out_hi_rva) *out_hi_rva = 0u;
+    return 0;
+#endif
+}
+
 void log_eboot_vmas(uint32_t pid, uint64_t base) {
 #ifndef HOST_TEST
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };

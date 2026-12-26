@@ -49,12 +49,19 @@ static unsigned long       g_xom_scan_ms = 0;
 static uint32_t            g_xom_scan_lo = 0u;
 static uint32_t            g_xom_scan_hi = 0u;
 static int                 g_xom_scan_bounds_set = 0;
+static uint32_t            g_xom_bss_lo = 0u;
+static uint32_t            g_xom_bss_hi = 0u;
+static int                 g_xom_bss_bounds_set = 0;
+static uint32_t            g_xom_reject_rvas[8];
+static uint32_t            g_xom_reject_n = 0u;
 struct xom_gfx_stock {
-    uint32_t shad, fsr, gi, refl, bvh, soft, vol_l, vol_r;
-    uint8_t  rt_lod_shad, rt_shad;
+    uint32_t shad, fsr, gi, refl, bvh, soft, vol_l, vol_r, fps;
+    uint8_t  rt_lod_shad, rt_shad, mb;
+    float    lod;
 };
 struct xom_gfx_cfg_snap {
     uint32_t low_shadows, low_reflections, low_volumetric, low_bvh, pro_rt_half, res_pct;
+    uint32_t fps, motion_blur, lod_scale;
 };
 static uint32_t            g_xom_gfx_ptr_rva = 0u;
 static uint64_t            g_xom_gfx_mgr_va = 0ull;
@@ -63,8 +70,15 @@ static struct xom_gfx_cfg_snap g_xom_last_gfx_cfg;
 static unsigned long       g_xom_gfx_scan_ms = 0;
 static int                 g_xom_gfx_dirty = 0;
 static int                 g_xom_gfx_owned = 0;
+static int                 g_xom_gfx_live = 0;
 static int                 g_xom_res_live = 0;
 static int                 g_xom_gfx_reapply_check = 0;
+static int                 g_xom_univ_boot_done = 0;
+static uint32_t            g_xom_dyn_ft_us_rva = 0u;
+static uint32_t            g_xom_ft_cands[16];
+static uint32_t            g_xom_ft_cand_n = 0u;
+static uint32_t            g_xom_ft_want_us = 0u;
+static unsigned long       g_xom_univ_last_reapply_ms = 0;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
 static int                 g_sky_fix_owned = 0;
@@ -412,17 +426,20 @@ static void xom_keepalive_tick(struct vt_state *st) {
     pid = (uint32_t)st->game_pid;
     base = st->game_base;
 
-    if (g_io.read_mem(pid, base + prof->g_min_frame_sec_rva, (uint8_t *)&cur_f, 4u) == 0 &&
+    if (prof->g_min_frame_sec_rva != 0u &&
+        g_io.read_mem(pid, base + prof->g_min_frame_sec_rva, (uint8_t *)&cur_f, 4u) == 0 &&
         cur_f != floor_bits) {
         g_io.write_mem(pid, base + prof->g_min_frame_sec_rva, (const uint8_t *)&floor_bits, 4u);
     }
-    if (g_io.read_mem(pid, base + prof->g_target_frame_sec_rva, (uint8_t *)&cur_f, 4u) == 0 &&
+    if (prof->g_target_frame_sec_rva != 0u &&
+        g_io.read_mem(pid, base + prof->g_target_frame_sec_rva, (uint8_t *)&cur_f, 4u) == 0 &&
         cur_f != floor_bits) {
         g_io.write_mem(pid, base + prof->g_target_frame_sec_rva, (const uint8_t *)&floor_bits, 4u);
     }
 
     want_mb = st->cfg.motion_blur ? 1u : 0u;
-    if (g_io.read_mem(pid, base + prof->g_motion_blur_rva, &cur_mb, 1u) == 0 &&
+    if (prof->g_motion_blur_rva != 0u &&
+        g_io.read_mem(pid, base + prof->g_motion_blur_rva, &cur_mb, 1u) == 0 &&
         cur_mb != want_mb) {
         g_io.write_mem(pid, base + prof->g_motion_blur_rva, &want_mb, 1u);
     }
@@ -431,11 +448,13 @@ static void xom_keepalive_tick(struct vt_state *st) {
 
     want_fps = st->cfg.fps ? st->cfg.fps : 60u;
     want_us = 1000000u / want_fps;
-    if (g_io.read_mem(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&cur_us, 4u) == 0 &&
+    if (prof->g_target_frametime_us_rva != 0u &&
+        g_io.read_mem(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&cur_us, 4u) == 0 &&
         cur_us != 0u && cur_us != want_us) {
         if (g_io.write_mem(pid, base + prof->g_target_frametime_us_rva,
                            (const uint8_t *)&want_us, 4u) == 0) {
-            g_io.write_mem(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1u);
+            if (prof->g_requested_framelock_rva != 0u)
+                g_io.write_mem(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1u);
             if (g_io.log_fn && g_xom_last_logged_us != want_us) {
                 g_xom_last_logged_us = want_us;
                 g_io.log_fn("OK", "xom: applied data-only FPS target %u (%u -> %u us)",
@@ -444,7 +463,8 @@ static void xom_keepalive_tick(struct vt_state *st) {
         }
     }
 
-    if (g_io.read_mem(pid, base + prof->g_applied_framelock_rva, &applied, 1u) == 0) {
+    if (prof->g_applied_framelock_rva != 0u &&
+        g_io.read_mem(pid, base + prof->g_applied_framelock_rva, &applied, 1u) == 0) {
         st->xom_applied_lock = applied;
         if (g_io.log_fn && applied != g_xom_last_logged_lock && g_xom_last_logged_us != 0u) {
             g_xom_last_logged_lock = applied;
@@ -496,6 +516,15 @@ static int fw_sys_timer_plausible(const struct vt_fw_sys_timer *t) {
     return 1;
 }
 
+static int xom_rva_rejected(uint32_t rva) {
+    uint32_t i;
+    for (i = 0u; i < g_xom_reject_n; i++) {
+        if (g_xom_reject_rvas[i] == rva)
+            return 1;
+    }
+    return 0;
+}
+
 static int xom_scan_fwtimer_range(uint32_t pid, uint64_t base,
                                   uint32_t lo, uint32_t hi,
                                   uint32_t *out_rva, struct vt_fw_sys_timer *out_t) {
@@ -510,9 +539,12 @@ static int xom_scan_fwtimer_range(uint32_t pid, uint64_t base,
             uint32_t off;
             for (off = 0u; off + (uint32_t)sizeof(struct vt_fw_sys_timer) <= rd; off += 4u) {
                 struct vt_fw_sys_timer t;
+                uint32_t rva = cur + off;
+                if (xom_rva_rejected(rva))
+                    continue;
                 memcpy(&t, buf + off, sizeof(t));
                 if (fw_sys_timer_plausible(&t)) {
-                    *out_rva = cur + off;
+                    *out_rva = rva;
                     *out_t = t;
                     return 1;
                 }
@@ -552,8 +584,9 @@ static void xom_fps_tick(struct vt_state *st, unsigned long now) {
             if (fps <= 240.0f)
                 st->live_fps = fps;
             /* XOM Auto-FPS Dynamic LOD: only adjust while actively rendering (>= 10 FPS)
-             * so PS5 Home/Media-Tile suspension never drags LOD down. */
-            if ((st->cfg.auto_fps == 40u || st->cfg.auto_fps == 60u) && st->live_fps >= 10.0f) {
+             * and only when direct g_lod_scale_rva is mapped (avoid ApplySettings stutter in generic-xom). */
+            if (prof->g_lod_scale_rva != 0u &&
+                (st->cfg.auto_fps == 40u || st->cfg.auto_fps == 60u) && st->live_fps >= 10.0f) {
                 uint32_t eff_tgt = st->cfg.auto_fps;
                 if (st->cfg.fps > 0u && eff_tgt > st->cfg.fps)
                     eff_tgt = st->cfg.fps;
@@ -607,6 +640,8 @@ static void xom_fps_tick(struct vt_state *st, unsigned long now) {
                 return;
             }
         }
+        if (g_xom_reject_n < (uint32_t)(sizeof(g_xom_reject_rvas) / sizeof(g_xom_reject_rvas[0])))
+            g_xom_reject_rvas[g_xom_reject_n++] = g_xom_cand_rva;
         g_xom_cand_rva = 0u;
     }
 
@@ -630,9 +665,10 @@ static void xom_fps_tick(struct vt_state *st, unsigned long now) {
         }
     }
 
-    if (prof->fwtimer_sys_hint_rva >= 0x10000u) {
-        uint32_t lo, hi, tight_lo, tight_hi, hit_rva = 0u;
+    if (prof->fwtimer_sys_hint_rva >= 0x10000u || g_xom_scan_bounds_set) {
+        uint32_t lo, hi, hit_rva = 0u;
         struct vt_fw_sys_timer hit_t;
+        int found = 0;
         if (g_xom_scan_bounds_set) {
             lo = g_xom_scan_lo;
             hi = g_xom_scan_hi;
@@ -642,15 +678,26 @@ static void xom_fps_tick(struct vt_state *st, unsigned long now) {
         }
         if (hi <= lo || hi - lo < sizeof(struct vt_fw_sys_timer))
             return;
-        tight_lo = (prof->fwtimer_sys_hint_rva > lo + 0x200u)
-                       ? (prof->fwtimer_sys_hint_rva - 0x200u) : lo;
-        tight_hi = (prof->fwtimer_sys_hint_rva + 0x200u < hi)
-                       ? (prof->fwtimer_sys_hint_rva + 0x200u) : hi;
-        if (xom_scan_fwtimer_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_t) ||
-            xom_scan_fwtimer_range(pid, base, lo, hi, &hit_rva, &hit_t)) {
+        if (prof->fwtimer_sys_hint_rva >= 0x10000u) {
+            uint32_t tight_lo = (prof->fwtimer_sys_hint_rva > lo + 0x200u)
+                                    ? (prof->fwtimer_sys_hint_rva - 0x200u) : lo;
+            uint32_t tight_hi = (prof->fwtimer_sys_hint_rva + 0x200u < hi)
+                                    ? (prof->fwtimer_sys_hint_rva + 0x200u) : hi;
+            found = xom_scan_fwtimer_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_t);
+        } else if (hi - lo > 0x80000u) {
+            /* Universal XOM: fwTimer sits ~370 KB below bss_end on all known builds;
+             * probe the tail 512 KB first so discovery takes ~1 ms instead of 4 ms. */
+            found = xom_scan_fwtimer_range(pid, base, hi - 0x80000u, hi, &hit_rva, &hit_t);
+        }
+        if (!found)
+            found = xom_scan_fwtimer_range(pid, base, lo, hi, &hit_rva, &hit_t);
+        if (found) {
             g_xom_cand_rva = hit_rva;
             g_xom_cand_fc  = hit_t.frame_count;
             g_xom_cand_ms  = hit_t.cur_time_ms;
+        } else if (g_xom_reject_n > 0u) {
+            /* All candidates were frozen (e.g. game paused in menu); clear rejects for next retry */
+            g_xom_reject_n = 0u;
         }
     }
 }
@@ -769,8 +816,11 @@ static int xom_validate_gfx_mgr(uint32_t pid, uint64_t base, uint64_t p1,
         out_stock->soft        = soft;
         out_stock->vol_l       = vol_l;
         out_stock->vol_r       = vol_r;
+        out_stock->fps         = fps;
         out_stock->rt_lod_shad = rt_lod;
         out_stock->rt_shad     = rt_shad;
+        out_stock->mb          = mb;
+        out_stock->lod         = lod;
     }
     return 1;
 }
@@ -818,8 +868,68 @@ static int xom_gfx_any_requested(const struct vt_state *st) {
     return 0;
 }
 
+/* Universal XOM read-only snapshot of g_TargetFrameTimeUs candidates in verified
+ * rw- .bss before CSettingsManager::ApplySettings runs. On both 01.002 & 01.003:
+ *   fwTimer - g_TargetFrameTimeUs ≈ 0x3acab0 (within 176 bytes across builds)
+ *   g_applied_framelock - g_TargetFrameTimeUs == +0x10b4 (value 1..4) */
+static void xom_snapshot_ft_cands(uint32_t pid, uint64_t base,
+                                  uint32_t cur_mgr_fps, uint32_t want_fps) {
+    uint32_t old_us, want_us, center, lo, hi, cur;
+    uint32_t buf[256]; /* 1024 B chunks */
+
+    g_xom_ft_cand_n = 0u;
+    g_xom_ft_want_us = 0u;
+    if (!g_xom_bss_bounds_set || g_xom_fwtimer_rva <= 0x003d0000u)
+        return;
+    if (cur_mgr_fps < 30u || cur_mgr_fps > 120u || cur_mgr_fps == want_fps)
+        return;
+    old_us = 1000000u / cur_mgr_fps;
+    want_us = 1000000u / want_fps;
+    if (old_us == want_us)
+        return;
+
+    center = g_xom_fwtimer_rva - 0x003acab0u;
+    lo = (center > 0x00020000u) ? ((center - 0x00020000u) & ~3u) : 0u;
+    hi = (center + 0x00020000u) & ~3u;
+    if (lo < g_xom_bss_lo) lo = (g_xom_bss_lo + 3u) & ~3u;
+    if (g_xom_bss_hi <= 0x10b8u) return;
+    if (hi > g_xom_bss_hi - 0x10b8u) hi = (g_xom_bss_hi - 0x10b8u) & ~3u;
+    if (hi <= lo)
+        return;
+
+    cur = lo;
+    while (cur < hi) {
+        uint32_t rem = hi - cur;
+        uint32_t rd = rem > (uint32_t)sizeof(buf) ? (uint32_t)sizeof(buf) : (rem & ~3u);
+        uint32_t i, n;
+        if (rd < 4u)
+            break;
+        if (g_io.read_mem(pid, base + cur, (uint8_t *)buf, rd) == 0) {
+            n = rd / 4u;
+            for (i = 0u; i < n; i++) {
+                if (buf[i] == old_us) {
+                    uint32_t rva = cur + i * 4u;
+                    uint8_t lk = 0xffu;
+                    if (g_io.read_mem(pid, base + rva + 0x10b4u, &lk, 1u) == 0 &&
+                        lk >= 1u && lk <= 4u) {
+                        if (g_xom_ft_cand_n >= 16u) {
+                            g_xom_ft_cand_n = 0u; /* too noisy -> skip dynamic lock safely */
+                            return;
+                        }
+                        g_xom_ft_cands[g_xom_ft_cand_n++] = rva;
+                    }
+                }
+            }
+        }
+        cur += rd;
+    }
+    if (g_xom_ft_cand_n > 0u)
+        g_xom_ft_want_us = want_us;
+}
+
 static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
     const struct vt_build_profile *prof = vt_profile_get();
+    int univ_xom = (prof->g_target_frametime_us_rva == 0u);
     uint32_t pid;
     uint64_t base;
 
@@ -835,7 +945,7 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
     pid = (uint32_t)st->game_pid;
     base = st->game_base;
 
-    /* 1. Locate CSettingsManager* once (exact profile RVA first, bounded rw- fallback scan) */
+    /* 1. Locate CSettingsManager* once (exact profile RVA -> fwTimer+0x4890 -> bounded rw- scan) */
     if (g_xom_gfx_ptr_rva == 0u) {
         uint32_t hit_rva = 0u;
         uint64_t hit_mgr = 0ull;
@@ -855,7 +965,19 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                 hit_rva = prof->settings_mgr_ptr_rva;
             }
         }
-        if (hit_rva == 0u && prof->settings_mgr_hint_rva >= 0x4000u) {
+        /* Cross-build invariant: CSettingsManager* sits at fwTimer + 0x4890 on 01.000-01.003.001 */
+        if (hit_rva == 0u && g_xom_fwtimer_rva != 0u) {
+            uint32_t near_rva = g_xom_fwtimer_rva + 0x4890u;
+            uint64_t p1 = 0ull;
+            int in_bounds = (!g_xom_scan_bounds_set ||
+                             (near_rva >= g_xom_scan_lo && near_rva + 8u <= g_xom_scan_hi));
+            if (in_bounds &&
+                g_io.read_mem(pid, base + near_rva, (uint8_t *)&p1, 8u) == 0 &&
+                xom_validate_gfx_mgr(pid, base, p1, &hit_mgr, &stock)) {
+                hit_rva = near_rva;
+            }
+        }
+        if (hit_rva == 0u && (prof->settings_mgr_hint_rva >= 0x4000u || g_xom_scan_bounds_set)) {
             uint32_t lo, hi, tight_lo, tight_hi;
             if (g_xom_scan_bounds_set) {
                 lo = g_xom_scan_lo;
@@ -865,10 +987,16 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                 hi = lo + 0x8000u;
             }
             if (hi > lo && hi - lo >= 8u) {
-                tight_lo = (prof->settings_mgr_hint_rva > lo + 0x200u)
-                               ? (prof->settings_mgr_hint_rva - 0x200u) : lo;
-                tight_hi = (prof->settings_mgr_hint_rva + 0x200u < hi)
-                               ? (prof->settings_mgr_hint_rva + 0x200u) : hi;
+                if (prof->settings_mgr_hint_rva >= 0x4000u) {
+                    tight_lo = (prof->settings_mgr_hint_rva > lo + 0x200u)
+                                   ? (prof->settings_mgr_hint_rva - 0x200u) : lo;
+                    tight_hi = (prof->settings_mgr_hint_rva + 0x200u < hi)
+                                   ? (prof->settings_mgr_hint_rva + 0x200u) : hi;
+                } else {
+                    uint32_t anchor = g_xom_fwtimer_rva + 0x4890u;
+                    tight_lo = (anchor > lo + 0x10000u) ? (anchor - 0x10000u) : lo;
+                    tight_hi = (anchor + 0x10000u < hi) ? (anchor + 0x10000u) : hi;
+                }
                 if (!xom_scan_gfx_mgr_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_mgr, &stock))
                     xom_scan_gfx_mgr_range(pid, base, lo, hi, &hit_rva, &hit_mgr, &stock);
             }
@@ -879,13 +1007,17 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
             g_xom_gfx_stock   = stock;
             if (g_io.log_fn) {
                 g_io.log_fn("OK", "xom: CSettingsManager locked @ 0x%x -> mgr 0x%llx "
-                            "(stock: fsr=%u shad=%u soft=%u rt=%u/%u refl=%u vol=%u/%u bvh=%u gi=%u)",
+                            "(stock: fps=%u mb=%u lod=%.2f fsr=%u shad=%u soft=%u rt=%u/%u refl=%u vol=%u/%u bvh=%u gi=%u)",
                             hit_rva, (unsigned long long)hit_mgr,
+                            stock.fps, (unsigned)stock.mb, (double)stock.lod,
                             stock.fsr, stock.shad, stock.soft,
                             (unsigned)stock.rt_shad, (unsigned)stock.rt_lod_shad,
                             stock.refl, stock.vol_l, stock.vol_r, stock.bvh, stock.gi);
-                if (!g_xom_gfx_dirty && xom_gfx_any_requested(st))
+                if (univ_xom) {
+                    g_io.log_fn("INFO", "xom: universal mode ready (post-load FPS/MB/LOD apply after ~40s; graphics/PSSR apply when toggled live)");
+                } else if (!g_xom_gfx_dirty && xom_gfx_any_requested(st)) {
                     g_io.log_fn("INFO", "xom: skipping boot-time ApplySettings to avoid loading-screen crash (#132); toggle graphics/PSSR live in Web UI once in-game");
+                }
             }
         }
         if (g_xom_gfx_ptr_rva == 0u)
@@ -893,40 +1025,115 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
     }
 
     /* 2. Log previous reapply consumption (0 = engine processed ApplySettings) */
-    if (g_xom_gfx_reapply_check) {
+    if (g_xom_gfx_reapply_check > 0) {
         uint8_t flag_after = 0xffu;
-        g_xom_gfx_reapply_check = 0;
-        if (g_io.read_mem(pid, g_xom_gfx_mgr_va + XOM_GFX_OFF_REAPPLY, &flag_after, 1u) == 0 &&
-            g_io.log_fn) {
-            g_io.log_fn("INFO", "xom: ApplySettings flag_after=%u (%s)",
-                        (unsigned)flag_after, flag_after == 0u ? "consumed by game" : "pending");
+        if (g_io.read_mem(pid, g_xom_gfx_mgr_va + XOM_GFX_OFF_REAPPLY, &flag_after, 1u) == 0) {
+            if (flag_after == 0u) {
+                g_xom_gfx_reapply_check = 0;
+                if (g_io.log_fn)
+                    g_io.log_fn("INFO", "xom: ApplySettings flag_after=0 (consumed by game)");
+                if (univ_xom && g_xom_dyn_ft_us_rva == 0u && g_xom_ft_cand_n > 0u) {
+                    uint32_t i, match_rva = 0u, matches = 0u;
+                    for (i = 0u; i < g_xom_ft_cand_n; i++) {
+                        uint32_t v = 0u;
+                        if (g_io.read_mem(pid, base + g_xom_ft_cands[i], (uint8_t *)&v, 4u) == 0 &&
+                            v == g_xom_ft_want_us) {
+                            match_rva = g_xom_ft_cands[i];
+                            matches++;
+                        }
+                    }
+                    g_xom_ft_cand_n = 0u;
+                    if (matches == 1u) {
+                        g_xom_dyn_ft_us_rva = match_rva;
+                        if (g_io.log_fn)
+                            g_io.log_fn("OK", "xom: dynamic g_TargetFrameTimeUs locked @ 0x%x (read-only keepalive)",
+                                        g_xom_dyn_ft_us_rva);
+                    }
+                }
+            } else if (--g_xom_gfx_reapply_check == 0) {
+                g_xom_ft_cand_n = 0u;
+                if (g_io.log_fn)
+                    g_io.log_fn("INFO", "xom: ApplySettings flag_after=%u (pending)", (unsigned)flag_after);
+            }
+        } else {
+            g_xom_gfx_reapply_check = 0;
+            g_xom_ft_cand_n = 0u;
         }
     }
 
-    /* 3. Apply changed safe graphics fields & trigger manager+0x22f0 = 1 */
+    /* 2b. Universal XOM post-load auto-apply (>= 1200 frames, ~40s past loading screen, #132)
+     *     and read-only g_TargetFrameTimeUs keepalive for cutscene/reload FPS resets. */
+    if (univ_xom && !g_xom_gfx_dirty && st->shm.frame_count >= 1200ull) {
+        if (!g_xom_univ_boot_done) {
+            uint32_t want_fps = st->cfg.fps ? st->cfg.fps : 60u;
+            uint8_t  want_mb  = st->cfg.motion_blur ? 1u : 0u;
+            float    want_lod = (st->cfg.lod_scale > 0u)
+                                    ? ((float)st->cfg.lod_scale / 100.0f) : g_xom_gfx_stock.lod;
+            float    lod_diff = want_lod > g_xom_gfx_stock.lod
+                                    ? (want_lod - g_xom_gfx_stock.lod)
+                                    : (g_xom_gfx_stock.lod - want_lod);
+            g_xom_univ_boot_done = 1;
+            if (want_fps != g_xom_gfx_stock.fps || want_mb != g_xom_gfx_stock.mb || lod_diff > 0.005f) {
+                g_xom_gfx_dirty = 1;
+                if (g_io.log_fn)
+                    g_io.log_fn("INFO", "xom: universal post-load auto-apply ready (fc=%llu, fps=%u, mb=%u, lod=%.2f)",
+                                (unsigned long long)st->shm.frame_count, want_fps,
+                                (unsigned)want_mb, (double)want_lod);
+            }
+        } else if (g_xom_dyn_ft_us_rva != 0u) {
+            uint32_t cur_us = 0u;
+            uint32_t want_fps = st->cfg.fps ? st->cfg.fps : 60u;
+            uint32_t want_us = 1000000u / want_fps;
+            if (g_io.read_mem(pid, base + g_xom_dyn_ft_us_rva, (uint8_t *)&cur_us, 4u) == 0) {
+                uint8_t applied = 0xffu;
+                if (g_xom_bss_bounds_set &&
+                    g_xom_dyn_ft_us_rva + 0x10b4u < g_xom_bss_hi &&
+                    g_io.read_mem(pid, base + g_xom_dyn_ft_us_rva + 0x10b4u, &applied, 1u) == 0 &&
+                    applied <= 4u) {
+                    st->xom_applied_lock = applied;
+                }
+                if (cur_us != 0u && cur_us != want_us &&
+                    (g_xom_univ_last_reapply_ms == 0u || now - g_xom_univ_last_reapply_ms >= 5000u)) {
+                    g_xom_gfx_dirty = 1;
+                    if (g_io.log_fn)
+                        g_io.log_fn("INFO", "xom: universal keepalive detected FPS reset (%u -> %u us); re-applying",
+                                    cur_us, want_us);
+                }
+            }
+        }
+    }
+
+    /* 3. Apply changed safe fields & trigger manager+0x22f0 = 1 */
     if (!g_xom_gfx_dirty)
         return;
     {
         uint64_t p1 = 0ull, cur_mgr = 0ull;
         uint8_t busy = 1u, one = 1u;
         uint32_t want_shad, want_soft, want_refl, want_vol_l, want_vol_r, want_bvh, want_gi;
-        uint32_t want_fsr, want_fps;
+        uint32_t want_fsr, want_fps, cur_mgr_fps = 0u;
         uint8_t want_rt_shad, want_rt_lod, want_mb;
-        float want_lod;
+        float want_lod, lod_diff;
         int differs_from_stock;
 
-        want_shad    = (st->cfg.low_shadows >= 1u) ? 1u : g_xom_gfx_stock.shad;
-        want_soft    = (st->cfg.low_shadows >= 2u) ? 0u : g_xom_gfx_stock.soft;
-        want_rt_shad = (st->cfg.low_shadows >= 3u) ? 0u : g_xom_gfx_stock.rt_shad;
-        want_rt_lod  = (st->cfg.low_shadows >= 3u) ? 0u : g_xom_gfx_stock.rt_lod_shad;
-        want_refl    = st->cfg.low_reflections ? 0u : g_xom_gfx_stock.refl;
-        want_vol_l   = st->cfg.low_volumetric ? 0u : g_xom_gfx_stock.vol_l;
-        want_vol_r   = st->cfg.low_volumetric ? 0u : g_xom_gfx_stock.vol_r;
-        want_bvh     = st->cfg.low_bvh ? 0u : g_xom_gfx_stock.bvh;
-        want_gi      = (st->is_pro && st->cfg.pro_rt_half) ? 0u : g_xom_gfx_stock.gi;
+        want_shad    = (g_xom_gfx_live && st->cfg.low_shadows >= 1u) ? 1u : g_xom_gfx_stock.shad;
+        want_soft    = (g_xom_gfx_live && st->cfg.low_shadows >= 2u) ? 0u : g_xom_gfx_stock.soft;
+        want_rt_shad = (g_xom_gfx_live && st->cfg.low_shadows >= 3u) ? 0u : g_xom_gfx_stock.rt_shad;
+        want_rt_lod  = (g_xom_gfx_live && st->cfg.low_shadows >= 3u) ? 0u : g_xom_gfx_stock.rt_lod_shad;
+        want_refl    = (g_xom_gfx_live && st->cfg.low_reflections) ? 0u : g_xom_gfx_stock.refl;
+        want_vol_l   = (g_xom_gfx_live && st->cfg.low_volumetric) ? 0u : g_xom_gfx_stock.vol_l;
+        want_vol_r   = (g_xom_gfx_live && st->cfg.low_volumetric) ? 0u : g_xom_gfx_stock.vol_r;
+        want_bvh     = (g_xom_gfx_live && st->cfg.low_bvh) ? 0u : g_xom_gfx_stock.bvh;
+        want_gi      = (g_xom_gfx_live && st->is_pro && st->cfg.pro_rt_half) ? 0u : g_xom_gfx_stock.gi;
         want_fsr     = (st->is_pro && g_xom_res_live)
                            ? xom_pro_fsr_tier(st->cfg.res_pct, g_xom_gfx_stock.fsr)
                            : g_xom_gfx_stock.fsr;
+        want_fps     = st->cfg.fps ? st->cfg.fps : 60u;
+        want_mb      = st->cfg.motion_blur ? 1u : 0u;
+        want_lod     = (st->cfg.lod_scale > 0u || st->auto_lod < 0.999f)
+                           ? xom_effective_lod(st) : g_xom_gfx_stock.lod;
+        lod_diff     = want_lod > g_xom_gfx_stock.lod
+                           ? (want_lod - g_xom_gfx_stock.lod)
+                           : (g_xom_gfx_stock.lod - want_lod);
 
         differs_from_stock = (want_shad != g_xom_gfx_stock.shad ||
                               want_soft != g_xom_gfx_stock.soft ||
@@ -937,7 +1144,10 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                               want_vol_r != g_xom_gfx_stock.vol_r ||
                               want_bvh != g_xom_gfx_stock.bvh ||
                               want_gi != g_xom_gfx_stock.gi ||
-                              want_fsr != g_xom_gfx_stock.fsr);
+                              want_fsr != g_xom_gfx_stock.fsr ||
+                              (univ_xom && (want_fps != g_xom_gfx_stock.fps ||
+                                            want_mb != g_xom_gfx_stock.mb ||
+                                            lod_diff > 0.005f)));
         if (!differs_from_stock && !g_xom_gfx_owned) {
             g_xom_gfx_dirty = 0;
             return;
@@ -954,10 +1164,10 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
         if (g_io.read_mem(pid, cur_mgr + XOM_GFX_OFF_BUSY, &busy, 1u) != 0 || busy != 0u)
             return; /* busy: retry on next 250 ms tick */
 
-        want_fps = st->cfg.fps ? st->cfg.fps : 60u;
-        want_mb  = st->cfg.motion_blur ? 1u : 0u;
-        want_lod = (st->cfg.lod_scale > 0u || st->auto_lod < 0.999f)
-                       ? xom_effective_lod(st) : 1.0f;
+        if (univ_xom && g_xom_dyn_ft_us_rva == 0u &&
+            g_io.read_mem(pid, cur_mgr + XOM_GFX_OFF_FPS, (uint8_t *)&cur_mgr_fps, 4u) == 0) {
+            xom_snapshot_ft_cands(pid, base, cur_mgr_fps, want_fps);
+        }
 
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_SHAD,    (const uint8_t *)&want_shad, 4u);
         g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_SOFT,    (const uint8_t *)&want_soft, 4u);
@@ -978,12 +1188,16 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
         if (g_io.write_mem(pid, cur_mgr + XOM_GFX_OFF_REAPPLY, &one, 1u) == 0) {
             g_xom_gfx_dirty = 0;
             g_xom_gfx_owned = differs_from_stock ? 1 : 0;
-            g_xom_gfx_reapply_check = 1;
+            g_xom_gfx_reapply_check = 4;
+            g_xom_univ_last_reapply_ms = now;
             if (g_io.log_fn)
-                g_io.log_fn("OK", "xom: triggered live ApplySettings (fsr=%u shad=%u refl=%u vol=%u bvh=%u rt_half=%u)",
-                            want_fsr, st->cfg.low_shadows, st->cfg.low_reflections,
-                            st->cfg.low_volumetric, st->cfg.low_bvh,
-                            st->is_pro ? st->cfg.pro_rt_half : 0u);
+                g_io.log_fn("OK", "xom: triggered live ApplySettings (fps=%u mb=%u lod=%.2f fsr=%u shad=%u refl=%u vol=%u bvh=%u rt_half=%u)",
+                            want_fps, (unsigned)want_mb, (double)want_lod, want_fsr,
+                            g_xom_gfx_live ? st->cfg.low_shadows : 0u,
+                            g_xom_gfx_live ? st->cfg.low_reflections : 0u,
+                            g_xom_gfx_live ? st->cfg.low_volumetric : 0u,
+                            g_xom_gfx_live ? st->cfg.low_bvh : 0u,
+                            (g_xom_gfx_live && st->is_pro) ? st->cfg.pro_rt_half : 0u);
         } else if (g_io.log_fn) {
             g_io.log_fn("WARN", "xom: failed writing ApplySettings trigger at 0x%llx",
                         (unsigned long long)(cur_mgr + XOM_GFX_OFF_REAPPLY));
@@ -1001,8 +1215,11 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         uint64_t base = g_st.game_base;
         if (g_st.xom_mode) {
             uint32_t tmp_us = 0u;
-            if (g_io.read_mem(pid, base + prof->g_target_frametime_us_rva,
-                              (uint8_t *)&tmp_us, 4u) != 0)
+            uint32_t probe_rva = prof->g_target_frametime_us_rva
+                                     ? prof->g_target_frametime_us_rva
+                                     : (g_xom_fwtimer_rva ? g_xom_fwtimer_rva + 4u : 0u);
+            if (probe_rva != 0u &&
+                g_io.read_mem(pid, base + probe_rva, (uint8_t *)&tmp_us, 4u) != 0)
                 dry_ok = 0;
         } else {
             uint8_t cur[8], tc_orig[7], tc_patch[7];
@@ -1038,7 +1255,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         }
     }
     return snprintf(buf, cap,
-        "{\"version\":\"%s\",\"attached\":%d,\"is_pro\":%d,\"xom_mode\":%d,\"xom_fps_rva\":%u,\"xom_gfx_rva\":%u,\"dry_run\":%d,\"dry_ok\":%d,"
+        "{\"version\":\"%s\",\"profile\":\"%s\",\"attached\":%d,\"is_pro\":%d,\"xom_mode\":%d,\"xom_fps_rva\":%u,\"xom_gfx_rva\":%u,\"xom_ft_rva\":%u,\"dry_run\":%d,\"dry_ok\":%d,"
         "\"hooks\":{\"timecycle\":%d,\"cam_fov\":%d,\"cam_aspect\":%d,"
         "\"sky_fix\":%d,\"lod_lock\":%d,\"quality_lock\":%d},"
         "\"fg\":{\"enabled\":%u,\"mode\":%u,\"reg_state\":%u,\"flips\":%u,\"skips\":%u,"
@@ -1046,7 +1263,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         "\"lfc\":{\"enabled\":%u,\"rate\":%d,\"changes\":%u},"
         "\"drs\":{\"target\":%u,\"pct\":%u,\"max_pct\":%u},"
         "\"compat_flags\":%u,\"compat_warn\":\"%s\"}",
-        VT_VERSION, g_st.game_attached, g_st.is_pro, g_st.xom_mode ? 1 : 0, g_xom_fwtimer_rva, g_xom_gfx_ptr_rva, dry_run ? 1 : 0, dry_ok,
+        VT_VERSION, prof->name ? prof->name : "", g_st.game_attached, g_st.is_pro, g_st.xom_mode ? 1 : 0, g_xom_fwtimer_rva, g_xom_gfx_ptr_rva, g_xom_dyn_ft_us_rva, dry_run ? 1 : 0, dry_ok,
         (int)g_tc_hook_rc, (int)g_fov_hook_rc, (int)g_asp_hook_rc,
         g_sky_fix_owned, g_lod_lock_owned, g_quality_lock_owned,
         g_st.cfg.fg, g_st.cfg.fg_mode, g_st.fg_reg_state, g_st.fg_flips, g_st.fg_skips,
@@ -1095,6 +1312,12 @@ void vt_bridge_set_xom_fps_scan(uint32_t lo_rva, uint32_t hi_rva) {
     g_xom_scan_bounds_set = 1;
 }
 
+void vt_bridge_set_xom_bss_bounds(uint32_t lo_rva, uint32_t hi_rva) {
+    g_xom_bss_lo = lo_rva;
+    g_xom_bss_hi = hi_rva;
+    g_xom_bss_bounds_set = (hi_rva > lo_rva) ? 1 : 0;
+}
+
 #ifdef HOST_TEST
 void vt_bridge_test_rewind_fps_clock(unsigned long ms);
 void vt_bridge_test_rewind_fps_clock(unsigned long ms) {
@@ -1118,6 +1341,10 @@ void vt_bridge_test_rewind_fps_clock(unsigned long ms) {
         g_xom_gfx_scan_ms -= ms;
     else
         g_xom_gfx_scan_ms = 0;
+    if (g_xom_univ_last_reapply_ms >= ms)
+        g_xom_univ_last_reapply_ms -= ms;
+    else
+        g_xom_univ_last_reapply_ms = 0;
 }
 #endif
 
@@ -1221,6 +1448,8 @@ static void on_config_save_cb(struct vt_state *st) {
     vt_build_shm(&st->shm, st->cfg.preset, &st->sliders, st->auto_lod);
     vt_config_save(&st->cfg, VT_CONFIG_PATH);
     if (st->xom_mode) {
+        const struct vt_build_profile *prof = vt_profile_get();
+        int univ_xom = (prof->g_target_frametime_us_rva == 0u);
         int gfx_changed =
             st->cfg.low_shadows     != g_xom_last_gfx_cfg.low_shadows ||
             st->cfg.low_reflections != g_xom_last_gfx_cfg.low_reflections ||
@@ -1228,20 +1457,31 @@ static void on_config_save_cb(struct vt_state *st) {
             st->cfg.low_bvh         != g_xom_last_gfx_cfg.low_bvh ||
             (st->is_pro && st->cfg.pro_rt_half != g_xom_last_gfx_cfg.pro_rt_half);
         int res_changed = (st->is_pro && st->cfg.res_pct != g_xom_last_gfx_cfg.res_pct);
+        int core_changed = univ_xom &&
+            (st->cfg.fps         != g_xom_last_gfx_cfg.fps ||
+             st->cfg.motion_blur != g_xom_last_gfx_cfg.motion_blur ||
+             st->cfg.lod_scale   != g_xom_last_gfx_cfg.lod_scale);
         if (st->cfg.auto_fps == 0u && st->auto_lod < 0.999f) {
             st->auto_lod = 1.00f;
             g_low_streak = 0;
             g_high_streak = 0;
         }
+        if (gfx_changed)
+            g_xom_gfx_live = 1;
         if (res_changed)
             g_xom_res_live = 1;
-        if (gfx_changed || res_changed) {
+        if (core_changed)
+            g_xom_univ_boot_done = 1;
+        if (gfx_changed || res_changed || core_changed) {
             g_xom_last_gfx_cfg.low_shadows     = st->cfg.low_shadows;
             g_xom_last_gfx_cfg.low_reflections = st->cfg.low_reflections;
             g_xom_last_gfx_cfg.low_volumetric  = st->cfg.low_volumetric;
             g_xom_last_gfx_cfg.low_bvh         = st->cfg.low_bvh;
             g_xom_last_gfx_cfg.pro_rt_half     = st->cfg.pro_rt_half;
             g_xom_last_gfx_cfg.res_pct         = st->cfg.res_pct;
+            g_xom_last_gfx_cfg.fps             = st->cfg.fps;
+            g_xom_last_gfx_cfg.motion_blur     = st->cfg.motion_blur;
+            g_xom_last_gfx_cfg.lod_scale       = st->cfg.lod_scale;
             g_xom_gfx_dirty = 1;
         }
         xom_keepalive_tick(st);
@@ -1382,6 +1622,10 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_scan_lo         = 0u;
     g_xom_scan_hi         = 0u;
     g_xom_scan_bounds_set = 0;
+    g_xom_bss_lo          = 0u;
+    g_xom_bss_hi          = 0u;
+    g_xom_bss_bounds_set  = 0;
+    g_xom_reject_n        = 0u;
     g_xom_gfx_ptr_rva     = 0u;
     g_xom_gfx_mgr_va      = 0ull;
     memset(&g_xom_gfx_stock, 0, sizeof(g_xom_gfx_stock));
@@ -1391,11 +1635,20 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_last_gfx_cfg.low_bvh         = g_st.cfg.low_bvh;
     g_xom_last_gfx_cfg.pro_rt_half     = g_st.cfg.pro_rt_half;
     g_xom_last_gfx_cfg.res_pct         = g_st.cfg.res_pct;
+    g_xom_last_gfx_cfg.fps             = g_st.cfg.fps;
+    g_xom_last_gfx_cfg.motion_blur     = g_st.cfg.motion_blur;
+    g_xom_last_gfx_cfg.lod_scale       = g_st.cfg.lod_scale;
     g_xom_gfx_scan_ms     = 0;
     g_xom_gfx_dirty       = 0;
     g_xom_gfx_owned       = 0;
+    g_xom_gfx_live        = 0;
     g_xom_res_live        = 0;
     g_xom_gfx_reapply_check = 0;
+    g_xom_univ_boot_done  = 0;
+    g_xom_dyn_ft_us_rva   = 0u;
+    g_xom_ft_cand_n       = 0u;
+    g_xom_ft_want_us      = 0u;
+    g_xom_univ_last_reapply_ms = 0;
     g_last_fps_ms      = now_ms();
     /* Flush any pending debounced slider/toggle save before rebuilding SHM for the detected profile */
     if (g_cfg_save_dirty) {
@@ -1471,6 +1724,10 @@ void vt_bridge_detach(void) {
     g_xom_scan_lo         = 0u;
     g_xom_scan_hi         = 0u;
     g_xom_scan_bounds_set = 0;
+    g_xom_bss_lo          = 0u;
+    g_xom_bss_hi          = 0u;
+    g_xom_bss_bounds_set  = 0;
+    g_xom_reject_n        = 0u;
     g_xom_gfx_ptr_rva     = 0u;
     g_xom_gfx_mgr_va      = 0ull;
     memset(&g_xom_gfx_stock, 0, sizeof(g_xom_gfx_stock));
@@ -1478,8 +1735,14 @@ void vt_bridge_detach(void) {
     g_xom_gfx_scan_ms     = 0;
     g_xom_gfx_dirty       = 0;
     g_xom_gfx_owned       = 0;
+    g_xom_gfx_live        = 0;
     g_xom_res_live        = 0;
     g_xom_gfx_reapply_check = 0;
+    g_xom_univ_boot_done  = 0;
+    g_xom_dyn_ft_us_rva   = 0u;
+    g_xom_ft_cand_n       = 0u;
+    g_xom_ft_want_us      = 0u;
+    g_xom_univ_last_reapply_ms = 0;
 }
 
 void vt_bridge_poll(int timeout_ms) {

@@ -186,7 +186,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 <div class="hdr-in">
 <div class="brand">
   <img src="/icon.png" alt="" onerror="this.style.display='none'">
-  <h1>ViceTuner <span class="ver" id="ver">v2.4.3b</span></h1>
+  <h1>ViceTuner <span class="ver" id="ver">v2.4.4</span></h1>
 </div>
 <div class="hero-stats">
   <span class="chip fps" id="fps">-- FPS</span>
@@ -205,7 +205,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 </nav>
 
 <div class="warn-bar err" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
-<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Cap, Auto-FPS LOD, Motion Blur, LOD Scale &amp; live FPS telemetry</b> apply automatically; <b>Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Render Scale &amp; Half-Res RT</b> apply live when toggled in-game (skipped during boot/loading for stability). Base PS5 Render %, Output Res, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump.</div>
+<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Cap, Motion Blur, LOD Scale &amp; live FPS telemetry</b> apply automatically (unmapped builds auto-apply ~40s post-load via CSettingsManager); <b>Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Render Scale &amp; Half-Res RT</b> apply live when toggled in-game. Base PS5 Render %, Output Res, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump.</div>
 <div class="warn-bar" id="formatBar">Frame Generation is paused because the display buffer format is unsupported.</div>
 <div class="warn-bar" id="compatBar"></div>
 <div class="sys-bar" id="sysBar"><span>Detecting console &amp; display...</span></div>
@@ -454,8 +454,8 @@ function renderCfgRows(elId,list){
   });
 }
 function renderAllCfg(){
-  document.getElementById('secBase').style.display=state.is_pro?'none':'';
-  document.getElementById('secPro').style.display=state.is_pro?'':'none';
+  document.getElementById('secBase').style.display=(state.is_pro||state.xom_mode)?'none':'';
+  document.getElementById('secPro').style.display=(!state.is_pro||state.xom_mode)?'none':'';
   renderPresetTiles('pBase',BASE_PRESETS);renderPresetTiles('pPro',PRO_PRESETS);
   renderCfgRows('quickLive',state.xom_mode?XOM_QUICK_CFG:QUICK_CFG);
   renderCfgRows('tunDisp',TUN_DISP);renderCfgRows('tunFg',TUN_FG);renderCfgRows('tunGfx',TUN_GFX);
@@ -544,7 +544,7 @@ async function loadDiag(){
     const dryCls=!d.attached?'':(d.dry_ok===1?'d-ok':'d-warn');
     const items=[
       ['Dry-Run Check',dryTxt,dryCls],
-      ['Exec Mode',!d.attached?'Waiting':(d.xom_mode?'XOM Data-Only':'Full (.text R+X)'),!d.attached?'':(d.xom_mode?'d-warn':'d-ok')],
+      ['Exec Mode',!d.attached?'Waiting':(d.xom_mode?(d.profile==='generic-xom'?'XOM Universal':'XOM Data-Only'):'Full (.text R+X)'),!d.attached?'':(d.xom_mode?'d-warn':'d-ok')],
       ['Timecycle Hook',d.xom_mode?'Skipped (XOM)':hkTxt(h.timecycle),d.xom_mode?'d-warn':hkCls(h.timecycle)],
       ['FPS Telemetry',!d.attached?'Waiting':(d.xom_mode?(d.xom_fps_rva?('Live (0x'+d.xom_fps_rva.toString(16)+')'):'Scanning RW...'):'Live (Timecycle)'),!d.attached?'':(d.xom_mode?(d.xom_fps_rva?'d-ok':'d-warn'):'d-ok')],
       ['Settings Mgr',!d.attached?'Waiting':(d.xom_mode?(d.xom_gfx_rva?('Live (0x'+d.xom_gfx_rva.toString(16)+')'):'Scanning RW...'):'Boot Patch'),!d.attached?'':(d.xom_mode?(d.xom_gfx_rva?'d-ok':'d-warn'):'d-ok')],
