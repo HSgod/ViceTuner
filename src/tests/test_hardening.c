@@ -434,6 +434,9 @@ struct vt_mock_game {
     int                  on_cfg_saw_pause120;
     int                  text_accesses;
     int                  write_calls;
+    int                  dmap_write_calls;
+    int                  rw_write_calls;
+    int                  read_calls;
 };
 
 static struct vt_mock_game g_vgame;
@@ -599,6 +602,7 @@ static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
 
 static int vt_mock_read(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t len) {
     (void)pid;
+    g_vgame.read_calls++;
     return vt_mock_rw(addr, out, len, 0);
 }
 
@@ -607,8 +611,30 @@ static int vt_mock_write(uint32_t pid, uint64_t addr, const uint8_t *data, uint3
     (void)pid;
     if (len > sizeof(tmp))
         return -1;
+    g_vgame.dmap_write_calls++;
     memcpy(tmp, data, len);
     return vt_mock_rw(addr, tmp, len, 1);
+}
+
+static int vt_mock_write_rw(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
+    uint8_t tmp[256];
+    (void)pid;
+    if (len > sizeof(tmp))
+        return -1;
+    g_vgame.rw_write_calls++;
+    memcpy(tmp, data, len);
+    return vt_mock_rw(addr, tmp, len, 1);
+}
+
+static int vt_mock_is_rw_va(uint32_t pid, uint64_t va, uint32_t len) {
+    (void)pid;
+    if (g_vgame.gfx_p1_va != 0ull && va >= g_vgame.gfx_p1_va &&
+        va + len <= g_vgame.gfx_p1_va + 0x1000u)
+        return 1;
+    if (g_vgame.gfx_mgr_va != 0ull && va >= g_vgame.gfx_mgr_va &&
+        va + len <= g_vgame.gfx_mgr_va + sizeof(g_vgame.gfx_mgr_mem))
+        return 1;
+    return 0;
 }
 
 static void vt_mock_on_cfg_change(const struct vt_config *cfg, int live_only) {
@@ -1278,8 +1304,10 @@ static void test_xom_data_only_mode(void) {
     g_vgame.lod_scale = 1.0f;
 
     memset(&io, 0, sizeof(io));
-    io.read_mem  = vt_mock_read;
-    io.write_mem = vt_mock_write;
+    io.read_mem     = vt_mock_read;
+    io.write_mem    = vt_mock_write;
+    io.write_rw_mem = vt_mock_write_rw;
+    io.is_rw_va     = vt_mock_is_rw_va;
     io.on_cfg_change = vt_mock_on_cfg_change;
     g_web_start_rc = 1;
     g_captured_vt_state = NULL;
@@ -1634,7 +1662,7 @@ static void test_xom_data_only_mode(void) {
         memset(&g_vgame, 0, sizeof(g_vgame));
         g_vgame.bss_lo_rva        = 0x0ab80000u;
         g_vgame.bss_hi_rva        = 0x0e750000u;
-        g_vgame.decoy_fwtimer_rva = 0x0e6e0000u; /* frozen decoy inside tail 512 KB ahead of real fwTimer */
+        g_vgame.decoy_fwtimer_rva = 0x0e6eb000u; /* frozen decoy inside Stage-1 96 KB window */
         g_vgame.fwtimer_rva       = 0x0e6f2e00u; /* shifted build (~372 KB below bss_hi) */
         g_vgame.gfx_ptr_rva       = 0x0e6f2e00u + 0x4890u;
         g_vgame.dyn_ft_rva        = 0x0e6f2e00u - 0x003ac900u; /* 0x0e346500 */
@@ -1682,17 +1710,24 @@ static void test_xom_data_only_mode(void) {
 
         vt_bridge_attach_ex(79u, MOCK_BASE, 1);
         vt_bridge_set_xom_bss_bounds(g_vgame.bss_lo_rva, g_vgame.bss_hi_rva);
-        vt_bridge_set_xom_fps_scan(g_vgame.bss_hi_rva - 0x00200000u, g_vgame.bss_hi_rva);
+        vt_bridge_set_xom_fps_scan(g_vgame.bss_hi_rva - 0x00100000u, g_vgame.bss_hi_rva - 0x00010000u);
         assert(g_vgame.text_accesses == 0);
         assert(g_vgame.write_calls == 0);
+        assert(g_vgame.dmap_write_calls == 0);
         vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
         assert(strstr(diag, "\"profile\":\"generic-xom\"") != NULL);
         assert(strstr(diag, "\"dry_ok\":1") != NULL);
 
-        /* Tick 1 picks frozen decoy -> Tick 2 rejects decoy -> Tick 3 picks real fwTimer */
-        vt_bridge_test_rewind_fps_clock(1100u);
+        /* First 8s after attach: boot grace period -> ZERO .bss scan reads */
+        g_vgame.read_calls = 0;
+        vt_bridge_test_rewind_fps_clock(1000u);
         vt_bridge_poll(0);
-        vt_bridge_test_rewind_fps_clock(1100u);
+        assert(g_vgame.read_calls == 0);
+
+        /* Past 8s boot grace: Tick 1 picks frozen decoy -> Tick 2 rejects decoy -> Tick 3 picks real fwTimer */
+        vt_bridge_test_rewind_fps_clock(8500u);
+        vt_bridge_poll(0);
+        vt_bridge_test_rewind_fps_clock(2500u);
         vt_bridge_poll(0);
         ft.prev_ms = 15467u; ft.cur_ms = 15500u; ft.fc = 515u;
         memcpy(g_vgame.fwtimer_blk, &ft, sizeof(ft));
@@ -1796,6 +1831,8 @@ static void test_xom_data_only_mode(void) {
         memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0c64u, 4u); assert(u32 == 0u);
         memcpy(&u32, g_vgame.gfx_mgr_mem + 0x0c68u, 4u); assert(u32 == 2u);
         assert(g_vgame.text_accesses == 0);
+        assert(g_vgame.dmap_write_calls == 0);
+        assert(g_vgame.rw_write_calls > 0);
     }
 
     vt_bridge_detach();

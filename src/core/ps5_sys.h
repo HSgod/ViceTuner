@@ -20,6 +20,8 @@ void ps5_sys_cleanup(void);
 void notify(const char *fmt, ...);
 void notify_raw(const char *fmt, ...);
 
+int  proc_write_rw(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len);
+int  proc_is_rw_va(uint32_t pid, uint64_t va, uint32_t len);
 int  lock_instance(const char *proc_name, uint16_t lock_port, int *replaced);
 int  eboot_base(uint32_t pid, uint64_t *base);
 int  check_eboot_text_xom(uint32_t pid, uint64_t base, uint32_t *out_prot);

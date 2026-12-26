@@ -16,10 +16,13 @@ typedef void (*vt_temp_read_fn)(int *cpu_c, int *soc_c);
 typedef void (*vt_vrr_read_fn)(int *vrr_on, uint16_t *min_hz, uint16_t *max_hz);
 typedef void (*vt_notify_fn)(const char *fmt, ...);
 typedef int  (*vt_hook_pad_fn)(uint32_t pid, uint64_t base);
+typedef int  (*vt_is_rw_va_fn)(uint32_t pid, uint64_t va, uint32_t len);
 
 struct vt_bridge_io {
     vt_mem_read_fn  read_mem;
     vt_mem_write_fn write_mem;
+    vt_mem_write_fn write_rw_mem;
+    vt_is_rw_va_fn  is_rw_va;
     vt_log_fn       log_fn;
     vt_cfg_apply_fn on_cfg_change;
     vt_temp_read_fn read_temps;

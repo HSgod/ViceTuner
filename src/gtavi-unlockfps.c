@@ -521,6 +521,8 @@ static int apply_site(uint32_t pid, uint64_t base, const struct patch_site *s,
     return -1;
 }
 
+static int g_xom_mode = 0;
+
 /* Update live RAM globals so both the FPS unlock and normal 1.0x game speed
  * (fwTimer min delta-time floor) take effect immediately, even mid-session. */
 static void update_live_globals(uint32_t pid, uint64_t base) {
@@ -530,18 +532,20 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
     uint8_t auto_lock = 0xffu;
     uint8_t buf[4];
     uint8_t floor_buf[4];
+    int (*wr)(uint32_t, uint64_t, const uint8_t *, uint32_t) =
+        g_xom_mode ? proc_write_rw : proc_write;
 
     /* Set fwTimer min/target frame floor to 1/3000s (0x39aec33e, native RAGE value) */
     if (prof->g_min_frame_sec_rva && prof->g_target_frame_sec_rva) {
         uint8_t orig_min[4];
         int have_orig = (proc_read(pid, base + prof->g_min_frame_sec_rva, orig_min, 4) == 0);
         put32le(floor_buf, 0x39aec33eu);
-        if (!proc_write(pid, base + prof->g_min_frame_sec_rva, floor_buf, 4)) {
-            if (!proc_write(pid, base + prof->g_target_frame_sec_rva, floor_buf, 4)) {
+        if (!wr(pid, base + prof->g_min_frame_sec_rva, floor_buf, 4)) {
+            if (!wr(pid, base + prof->g_target_frame_sec_rva, floor_buf, 4)) {
                 logmsg("OK", "updated fwTimer min/target frame floor to 1/3000s (1.0x speed)");
             } else {
                 if (have_orig)
-                    proc_write(pid, base + prof->g_min_frame_sec_rva, orig_min, 4);
+                    wr(pid, base + prof->g_min_frame_sec_rva, orig_min, 4);
                 logmsg("WARN", "could not update fwTimer target floor; rolled back min floor");
             }
         } else {
@@ -551,7 +555,7 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
 
     if (!g_cfg.motion_blur && prof->g_motion_blur_rva) {
         uint8_t zero = 0;
-        if (!proc_write(pid, base + prof->g_motion_blur_rva, &zero, 1))
+        if (!wr(pid, base + prof->g_motion_blur_rva, &zero, 1))
             logmsg("OK", "disabled live MotionBlur global");
     }
 
@@ -570,11 +574,11 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
         uint8_t orig_us[4];
         memcpy(orig_us, buf, 4);
         put32le(buf, want_us);
-        if (!proc_write(pid, base + prof->g_target_frametime_us_rva, buf, 4)) {
-            if (!proc_write(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1)) {
+        if (!wr(pid, base + prof->g_target_frametime_us_rva, buf, 4)) {
+            if (!wr(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1)) {
                 logmsg("OK", "updated live g_TargetFrameTimeUs: %u -> %u us", cur_us, want_us);
             } else {
-                proc_write(pid, base + prof->g_target_frametime_us_rva, orig_us, 4);
+                wr(pid, base + prof->g_target_frametime_us_rva, orig_us, 4);
                 logmsg("WARN", "could not trigger framelock recalc; rolled back g_TargetFrameTimeUs");
             }
         } else {
@@ -1191,7 +1195,6 @@ static void build_patches(struct patch_bundle *b) {
 
 static uint32_t g_active_pid = 0;
 static uint64_t g_active_base = 0;
-static int      g_xom_mode = 0;
 
 static void sync_from_vt_config(const struct vt_config *c) {
     g_cfg = *c;
@@ -1451,13 +1454,15 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             vt_bridge_attach_ex(pid, base, 1);
             vt_bridge_set_xom_bss_bounds(bss_lo, bss_hi);
             {
-                /* fwTimer & CSettingsManager* sit in the tail ~400 KB of PH7 RW .bss across
-                 * all GTA VI builds; bound the dynamic scan strictly to the verified last 2 MB. */
-                uint32_t scan_lo = (bss_hi > bss_lo + 0x00200000u)
-                                       ? (bss_hi - 0x00200000u) : bss_lo;
-                vt_bridge_set_xom_fps_scan(scan_lo, bss_hi);
+                /* fwTimer & CSettingsManager* sit ~372 KB below bss_hi across all GTA VI builds;
+                 * keep the fallback scan window <= 1 MB and 64 KB clear of the end of .bss. */
+                uint32_t scan_hi = (bss_hi > bss_lo + 0x00010000u)
+                                       ? (bss_hi - 0x00010000u) : bss_hi;
+                uint32_t scan_lo = (bss_hi > bss_lo + 0x00100000u)
+                                       ? (bss_hi - 0x00100000u) : bss_lo;
+                vt_bridge_set_xom_fps_scan(scan_lo, scan_hi);
                 logmsg("OK", "xom: Universal Data-Only mode attached (%s pid %u, unmapped build, bss=[+0x%x..+0x%x], scan=[+0x%x..+0x%x]) in %lu ms",
-                       titleid, pid, bss_lo, bss_hi, scan_lo, bss_hi, elapsed_ms() - found_ms);
+                       titleid, pid, bss_lo, bss_hi, scan_lo, scan_hi, elapsed_ms() - found_ms);
             }
             vt_bridge_set_compat(0, 0, titleid);
             vt_bridge_set_drs_bounds(0u, 0u);
@@ -1848,6 +1853,8 @@ int main(void) {
         struct vt_bridge_io vio = {
             .read_mem      = proc_read,
             .write_mem     = proc_write,
+            .write_rw_mem  = proc_write_rw,
+            .is_rw_va      = proc_is_rw_va,
             .log_fn        = logmsg,
             .on_cfg_change = on_vt_cfg_change,
             .read_temps    = read_ps5_temps,
