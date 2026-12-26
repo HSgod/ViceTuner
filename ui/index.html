@@ -204,6 +204,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
   <button class="tab" data-tab="3">System</button>
 </nav>
 
+<div class="warn-bar err" id="attachBar" role="status"></div>
 <div class="warn-bar err" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
 <div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Cap, Auto-FPS LOD, Motion Blur, LOD Scale &amp; live FPS telemetry</b> apply automatically; <b>Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Render Scale &amp; Half-Res RT</b> apply live when toggled in-game (skipped during boot/loading for stability). Base PS5 Render %, Output Res, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump.</div>
 <div class="warn-bar" id="formatBar">Frame Generation is paused because the display buffer format is unsupported.</div>
@@ -536,13 +537,25 @@ function drawFt(){
 }
 function hkTxt(v){return v===0?'Installed':(v===1?'Stock/Ready':(v===-2?'Cave Busy':'Error ('+v+')'));}
 function hkCls(v){return v>=0?'d-ok':(v===-2?'d-warn':'d-err');}
+function attachMessage(error){
+  switch(error){
+    case 'xom_no_match':return 'No matching XOM profile for this build. No changes applied.';
+    case 'xom_inconclusive':return 'XOM build check incomplete. Game data was unavailable or not ready.';
+    case 'xom_data_unsafe':return 'XOM data access check failed. No changes applied.';
+    default:return error?'Could not attach to GTA VI. See the system log.':'';
+  }
+}
 async function loadDiag(){
   try{
     const d=await fetch('/api/diagnostics?dry_run=1').then(r=>r.json());
     const h=d.hooks||{};
     const dryTxt=!d.attached?'Waiting':(d.xom_mode?(d.dry_ok===1?'Data-Only OK':'Read Err'):(d.dry_ok===1?'Pass':'Mismatch'));
     const dryCls=!d.attached?'':(d.dry_ok===1?'d-ok':'d-warn');
-    const items=[
+    const problem=!d.attached && attachMessage(d.attach_error);
+    const items=problem?[
+      ['Game detected',problem,'d-err'],
+      ['Dry-Run Check','Not run','']
+    ]:[
       ['Dry-Run Check',dryTxt,dryCls],
       ['Exec Mode',!d.attached?'Waiting':(d.xom_mode?'XOM Data-Only':'Full (.text R+X)'),!d.attached?'':(d.xom_mode?'d-warn':'d-ok')],
       ['Timecycle Hook',d.xom_mode?'Skipped (XOM)':hkTxt(h.timecycle),d.xom_mode?'d-warn':hkCls(h.timecycle)],
@@ -594,7 +607,11 @@ async function loadStatus(full=true){
     const te=document.getElementById('tmp');
     if(j.cpu_temp_c>0){te.style.display='inline-flex';te.innerHTML=j.cpu_temp_c+'&deg;C';}else te.style.display='none';
     document.getElementById('dot').className='dot'+(j.game_attached?' ok':'');
-    document.getElementById('st').textContent=j.game_attached?('GTA VI (PID '+j.pid+(xom?' \u00b7 XOM':'')+')'):'Waiting for GTA VI';
+    const problem=j.game_attached?'':attachMessage(j.attach_error);
+    const bar=document.getElementById('attachBar');
+    if(bar.textContent!==problem)bar.textContent=problem;
+    bar.classList.toggle('show',!!problem);
+    document.getElementById('st').textContent=problem?'GTA VI detected, inactive':j.game_attached?('GTA VI (PID '+j.pid+(xom?' \u00b7 XOM':'')+')'):'Waiting for GTA VI';
     document.getElementById('warnBar').classList.toggle('show',!!j.fg_conflict);
     document.getElementById('xomBar').classList.toggle('show',xom);
     const cb=document.getElementById('compatBar');
@@ -610,10 +627,14 @@ async function loadStatus(full=true){
     document.getElementById('formatBar').classList.toggle('show',badFormat);
     const fgLbl=xom?'Needs FSELF/dump':(badFormat?'Inactive':j.config&&j.config.fg?j.config.fg_mode===3?'ON (MOTION 2x)':(j.config.fg_mode===2?'ON (Smooth 3x)':(j.config.fg_mode===1?'ON (Smooth 2x)':'ON (Low-Latency)')):'OFF');
     document.getElementById('infoTxt').innerHTML=xom?('<span>Mode: <b>XOM Data-Only</b> &middot; FrameTime: <b>'+(ftMs>0?ftMs.toFixed(1)+' ms':'--')+'</b> &middot; Target: <b>'+(j.config&&j.config.fps?j.config.fps:60)+' FPS</b> &middot; Game Lock: <b>'+(j.xom_lock||'--')+'</b> &middot; Motion Blur: <b>'+(j.config&&j.config.motion_blur?'ON':'OFF')+'</b></span>'):('<span>FrameTime: <b>'+(ftMs>0?ftMs.toFixed(1)+' ms':'--')+'</b> &middot; FG: <b>'+fgLbl+'</b> &middot; Flips: <b>'+(j.fg_flips||0)+'</b> &middot; Skips: <b>'+(j.fg_skips||0)+'</b>'+(j.lfc_rate>=0?' &middot; LFC: <b>rate '+j.lfc_rate+'</b> ('+(j.lfc_changes||0)+')':'')+'</span>'+(j.drs_pct>0?'<span>Scale: <b>'+j.drs_pct+'%</b></span>':''));
+    if(problem)document.getElementById('infoTxt').textContent='Inactive for this launch';
     const noFg=j.game_attached&&!j.fg_reg_state?1:0;
     const vrrOn=typeof j.vrr_on==='number'?j.vrr_on:-1;
     const xomN=xom?1:0;
     if(noFg!==state.no_fg||vrrOn!==state.vrr_on||xomN!==state.xom_mode){state.no_fg=noFg;state.vrr_on=vrrOn;state.xom_mode=xomN;if(!full)renderAllCfg();}
+    const session=j.game_attached?(xom?'xom':'full'):(j.attach_error||'waiting');
+    if(session!==state.session && state.tab===3)loadDiag();
+    state.session=session;
     if(full){
       state.preset=j.preset;state.sliders=j.sliders;state.config=j.config;state.is_pro=j.is_pro?1:0;
       state.camera=j.camera||state.camera;state.lod_lock=j.lod_lock||0;state.sky_fix=j.sky_fix||0;state.quality_lock=j.quality_lock||0;state.vrr_on=vrrOn;state.xom_mode=xomN;

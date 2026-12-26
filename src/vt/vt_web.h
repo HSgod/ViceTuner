@@ -9,6 +9,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Terminal failure for this launch only. A failed session stays detached. */
+enum vt_attach_error {
+    VT_ATTACH_NONE = 0,
+    VT_ATTACH_XOM_MISMATCH,
+    VT_ATTACH_XOM_INCONCLUSIVE,
+    VT_ATTACH_XOM_DATA_UNSAFE,
+    VT_ATTACH_FAILED
+};
+
+static inline const char *vt_attach_error_name(enum vt_attach_error error) {
+    switch (error) {
+    case VT_ATTACH_NONE:             return "";
+    case VT_ATTACH_XOM_MISMATCH:     return "xom_no_match";
+    case VT_ATTACH_XOM_INCONCLUSIVE: return "xom_inconclusive";
+    case VT_ATTACH_XOM_DATA_UNSAFE:  return "xom_data_unsafe";
+    default:                         return "attach_failed";
+    }
+}
+
 struct vt_state {
     struct vt_config      cfg;
     struct vt_sliders     sliders;
@@ -41,6 +60,7 @@ struct vt_state {
     uint8_t               xom_applied_lock; /* live g_applied_framelock in XOM    */
     char                  title_id[16];
     int                   game_attached;
+    enum vt_attach_error  attach_error;
     int                   game_pid;
     uint64_t              game_base;
     float                 live_fps;

@@ -1,13 +1,96 @@
 /* Host self-check for compute_resolution(): cc -DHOST_TEST test_resolution.c && ./a.out */
+/* Isolate the real session entry point from process I/O and retry delays. */
+#include <unistd.h>
+#define eboot_base mock_base
+#define proc_read mock_read
+#define proc_write mock_write
+#define verify_rw_scratch_page mock_writable
+#define usleep(n) ((void)(n))
 #define main unlock_main
 #include "gtavi-unlockfps.c"
 #undef main
+#undef usleep
+#undef verify_rw_scratch_page
+#undef proc_write
+#undef proc_read
+#undef eboot_base
 #include "vt_config.h"
 #include "vt_timecycle.h"
 #include "vt_camera.h"
 #include "vt_antidowngrade.h"
 #include <assert.h>
 #include <math.h>
+
+enum sample { NO_MATCH, ZERO, READ_ERROR, PARTIAL, NO_COPY, BLOCKED_DATA };
+static enum sample sample_kind;
+static unsigned writes, samples;
+static const uint64_t fake_base = 0x10000000ull;
+
+int mock_base(uint32_t pid, uint64_t *base) {
+    (void)pid;
+    *base = fake_base;
+    return 0;
+}
+
+int mock_read(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t len) {
+    (void)pid;
+    if (len != sizeof(uint64_t)) {
+        memset(out, 0, len); /* existing host path for an unreadable code sample */
+        return 0;
+    }
+    samples++;
+    if (sample_kind == READ_ERROR) return -1;
+    if (sample_kind == NO_COPY) return 0;
+    uint64_t value = 1;
+    const struct vt_build_profile *p = vt_profile_by_index(0);
+    if (sample_kind == ZERO || (sample_kind == PARTIAL &&
+        addr == fake_base + p->pssr_exec_vtable_rva))
+        value = 0;
+    if (sample_kind == BLOCKED_DATA) {
+        if (addr == fake_base + p->taa2u_exec_vtable_rva) value = fake_base + p->taa2u_exec_rva;
+        if (addr == fake_base + p->pssr_exec_vtable_rva) value = fake_base + p->pssr_exec_rva;
+    }
+    memcpy(out, &value, sizeof(value));
+    return 0;
+}
+
+int mock_writable(uint32_t pid, uint64_t base, uint32_t rva, uint32_t size) {
+    (void)pid; (void)base; (void)rva; (void)size;
+    return sample_kind != BLOCKED_DATA;
+}
+
+int mock_write(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
+    (void)pid; (void)addr; (void)data; (void)len;
+    writes++;
+    return -1;
+}
+
+static void test_rejected_sessions(void) {
+    static const struct {
+        enum sample kind;
+        enum vt_attach_error expected;
+    } cases[] = {
+        {NO_MATCH, VT_ATTACH_XOM_MISMATCH},
+        {ZERO, VT_ATTACH_XOM_INCONCLUSIVE},
+        {READ_ERROR, VT_ATTACH_XOM_INCONCLUSIVE},
+        {PARTIAL, VT_ATTACH_XOM_INCONCLUSIVE},
+        {NO_COPY, VT_ATTACH_XOM_INCONCLUSIVE},
+        {BLOCKED_DATA, VT_ATTACH_XOM_DATA_UNSAFE}
+    };
+    const struct vt_build_profile *saved = vt_profile_get();
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct patch_bundle pb;
+        int frozen = 0;
+        enum vt_attach_error error = VT_ATTACH_NONE;
+        sample_kind = cases[i].kind;
+        samples = writes = 0;
+        build_patches(&pb);
+        assert(patch_gtavi_session(42, "TEST", 0, &frozen, &pb, &error) == EXIT_NO_TARGET);
+        assert(error == cases[i].expected);
+        assert(samples > 0 && writes == 0 && g_xom_mode == 0);
+    }
+    vt_profile_set(saved);
+}
 
 static void run(uint32_t pct, uint32_t highres, uint32_t out) {
     g_cfg.res_pct = pct; g_cfg.pro_highres = highres; g_cfg.output_res = out;
@@ -320,6 +403,7 @@ int main(void) {
             g_xom_mode = 0;
         }
     }
+    test_rejected_sessions();
     puts("all resolution, 120Hz & ViceTuner checks passed");
     return 0;
 }

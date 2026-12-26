@@ -1038,7 +1038,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         }
     }
     return snprintf(buf, cap,
-        "{\"version\":\"%s\",\"attached\":%d,\"is_pro\":%d,\"xom_mode\":%d,\"xom_fps_rva\":%u,\"xom_gfx_rva\":%u,\"dry_run\":%d,\"dry_ok\":%d,"
+        "{\"version\":\"%s\",\"attached\":%d,\"attach_error\":\"%s\",\"is_pro\":%d,\"xom_mode\":%d,\"xom_fps_rva\":%u,\"xom_gfx_rva\":%u,\"dry_run\":%d,\"dry_ok\":%d,"
         "\"hooks\":{\"timecycle\":%d,\"cam_fov\":%d,\"cam_aspect\":%d,"
         "\"sky_fix\":%d,\"lod_lock\":%d,\"quality_lock\":%d},"
         "\"fg\":{\"enabled\":%u,\"mode\":%u,\"reg_state\":%u,\"flips\":%u,\"skips\":%u,"
@@ -1046,7 +1046,8 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         "\"lfc\":{\"enabled\":%u,\"rate\":%d,\"changes\":%u},"
         "\"drs\":{\"target\":%u,\"pct\":%u,\"max_pct\":%u},"
         "\"compat_flags\":%u,\"compat_warn\":\"%s\"}",
-        VT_VERSION, g_st.game_attached, g_st.is_pro, g_st.xom_mode ? 1 : 0, g_xom_fwtimer_rva, g_xom_gfx_ptr_rva, dry_run ? 1 : 0, dry_ok,
+        VT_VERSION, g_st.game_attached, vt_attach_error_name(g_st.attach_error),
+        g_st.is_pro, g_st.xom_mode ? 1 : 0, g_xom_fwtimer_rva, g_xom_gfx_ptr_rva, dry_run ? 1 : 0, dry_ok,
         (int)g_tc_hook_rc, (int)g_fov_hook_rc, (int)g_asp_hook_rc,
         g_sky_fix_owned, g_lod_lock_owned, g_quality_lock_owned,
         g_st.cfg.fg, g_st.cfg.fg_mode, g_st.fg_reg_state, g_st.fg_flips, g_st.fg_skips,
@@ -1349,7 +1350,13 @@ void vt_bridge_set_drs_bounds(uint32_t boot_res_pct, uint32_t output_res) {
     g_drs_manual_lock = 0;
 }
 
+void vt_bridge_set_attach_error(enum vt_attach_error error) {
+    if (!g_st.game_attached)
+        g_st.attach_error = error;
+}
+
 void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
+    g_st.attach_error = VT_ATTACH_NONE;
     g_st.game_pid      = (int)pid;
     g_st.game_base     = base;
     g_st.game_attached = 1;
@@ -1427,6 +1434,7 @@ void vt_bridge_attach(uint32_t pid, uint64_t base) {
 }
 
 void vt_bridge_detach(void) {
+    g_st.attach_error = VT_ATTACH_NONE;
     g_st.game_attached = 0;
     g_st.game_pid      = 0;
     g_st.game_base     = 0;

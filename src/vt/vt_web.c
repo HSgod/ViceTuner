@@ -259,7 +259,7 @@ static void handle_client(int cfd, struct vt_state *st) {
         vt_camera_to_json(&st->cam, cam_json, sizeof(cam_json));
         vt_check_compat(&st->cfg, st->is_pro, cwarn, sizeof(cwarn));
         int len = snprintf(out, sizeof(out),
-            "{\"version\":\"%s\",\"game_attached\":%d,\"pid\":%d,"
+            "{\"version\":\"%s\",\"game_attached\":%d,\"attach_error\":\"%s\",\"pid\":%d,"
             "\"live_fps\":%.1f,\"frame_count\":%llu,\"auto_lod\":%.2f,\"drs_pct\":%u,"
             "\"preset\":%u,\"preset_name\":\"%s\",\"active_overrides\":%u,"
             "\"lod_lock\":%u,\"sky_fix\":%u,\"quality_lock\":%u,"
@@ -270,7 +270,7 @@ static void handle_client(int cfd, struct vt_state *st) {
             "\"fw_str\":\"%x.%02x\",\"hz120\":%d,\"vrr_on\":%d,\"vrr_min_hz\":%u,\"vrr_max_hz\":%u,\"fg_conflict\":%d,\"xom_mode\":%d,\"xom_lock\":%u,"
             "\"title_id\":\"%s\",\"compat_warn\":\"%s\","
             "\"camera\":%s,\"sliders\":%s,\"config\":%s}",
-            VT_VERSION, st->game_attached ? 1 : 0, st->game_pid,
+            VT_VERSION, st->game_attached ? 1 : 0, vt_attach_error_name(st->attach_error), st->game_pid,
             (double)st->live_fps, (unsigned long long)st->shm.frame_count,
             (double)st->auto_lod, st->drs_pct, st->cfg.preset, vt_preset_name(st->cfg.preset),
             st->shm.count, st->lod_lock, st->sky_fix, st->quality_lock,

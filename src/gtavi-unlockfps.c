@@ -46,6 +46,7 @@
 #include "fg_host.h"
 #include "heap_patch.h"
 #include "vt_config.h"
+#include "vt_web.h"
 
 #ifndef HOST_TEST
 #include <sys/syscall.h>
@@ -448,12 +449,16 @@ static void xom_log_vtable_diagnostics(uint32_t pid, uint64_t base) {
 
 /* Safe XOM profile verification: identifies the GTA VI build purely from
  * relocated upscaler vtable pointers in .data.rel.ro (r--), never reading .text.
- * Returns: 1 = matched, 0 = mismatch (unmapped build), -1 = unreadable. */
+ * Returns: 1 = matched, 0 = complete samples but no match, -1 = inconclusive.
+ * Keep the existing retry budget and acceptance criteria. Partial reads or
+ * zero slots alone cannot establish that the build is unsupported. */
 static int verify_gtavi_xom_vtables(uint32_t pid, uint64_t base) {
     unsigned tries, any_nonzero_mismatches = 0u;
+    int saw_complete_round = 0;
     size_t pi, nprof = vt_profile_count();
     for (tries = 1; tries <= RESOLVE_TRIES; tries++) {
         int any_nonzero = 0;
+        size_t complete = 0;
         for (pi = 0; pi < nprof; pi++) {
             const struct vt_build_profile *prof = vt_profile_by_index(pi);
             uint64_t vt0 = 0ull, vt1 = 0ull;
@@ -468,17 +473,19 @@ static int verify_gtavi_xom_vtables(uint32_t pid, uint64_t base) {
                 vt_profile_set(prof);
                 return 1;
             }
+            if (vt0 != 0ull && vt1 != 0ull)
+                complete++;
             if (vt0 != 0ull || vt1 != 0ull)
                 any_nonzero = 1;
         }
-        if (any_nonzero && ++any_nonzero_mismatches >= 15u) {
-            xom_log_vtable_diagnostics(pid, base);
-            return 0;
-        }
+        if (complete != 0 && complete == nprof)
+            saw_complete_round = 1;
+        if (any_nonzero && ++any_nonzero_mismatches >= 15u)
+            break;
         usleep(RESOLVE_USEC);
     }
     xom_log_vtable_diagnostics(pid, base);
-    return any_nonzero_mismatches ? 0 : -1;
+    return saw_complete_round ? 0 : -1;
 }
 
 static int apply_site(uint32_t pid, uint64_t base, const struct patch_site *s,
@@ -1353,7 +1360,8 @@ static int detect_ps5_pro(void) {
 #endif
 
 static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_open,
-                               int *frozen, struct patch_bundle *b) {
+                               int *frozen, struct patch_bundle *b,
+                               enum vt_attach_error *error) {
     uint64_t base = 0;
     int fps_alr = 0, already_ts = 0, already_ts2 = 0;
     int taa2u_applied = 0, taa2u_alr = 0;
@@ -1367,6 +1375,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     uint32_t text_prot = 0u;
     int is_xom = 0, match = 0;
 
+    *error = VT_ATTACH_NONE;
     g_xom_mode = 0;
     fg_host_reset_session();
     logmsg("OK", "found %s pid %u%s, verifying eboot...", titleid, pid,
@@ -1420,10 +1429,13 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
 #endif
         int xm = verify_gtavi_xom_vtables(pid, base);
         if (xm != 1) {
-            notify("%s .text is execute-only (retail XOM / no FSELF) and this build is not mapped yet (supported: 01.000-01.002 & 01.003.001).",
-                   titleid);
-            logmsg("WARN", "xom: .text prot=0x%x and vtable fingerprint did not match any supported profile (rc=%d)",
-                   text_prot, xm);
+            *error = xm == 0 ? VT_ATTACH_XOM_MISMATCH : VT_ATTACH_XOM_INCONCLUSIVE;
+            if (xm == 0)
+                notify("%s XOM: no matching build profile. Nothing changed.", titleid);
+            else
+                notify("%s XOM: build information unreadable or not ready. Nothing changed.", titleid);
+            logmsg("WARN", "xom: build check %s (prot=0x%x, rc=%d)",
+                   vt_attach_error_name(*error), text_prot, xm);
             return EXIT_NO_TARGET;
         }
         const struct vt_build_profile *prof = vt_profile_get();
@@ -1434,6 +1446,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             !verify_rw_scratch_page(pid, base, prof->g_min_frame_sec_rva, 8u) ||
             !verify_rw_scratch_page(pid, base, prof->g_motion_blur_rva, 4u) ||
             (prof->g_lod_scale_rva && !verify_rw_scratch_page(pid, base, prof->g_lod_scale_rva, 4u))) {
+            *error = VT_ATTACH_XOM_DATA_UNSAFE;
             notify("XOM mode: game data segment not writable; skipping writes for safety.");
             logmsg("WARN", "xom: target rw- globals failed VMA check; aborting safely");
             return EXIT_NO_TARGET;
@@ -1915,7 +1928,9 @@ int main(void) {
             if (freeze_req)
                 logmsg(frozen ? "OK" : "WARN", "GTAVI pid %u %s", pid,
                        frozen ? "frozen for early boot patches" : "could not be frozen");
-            int sess_rc = patch_gtavi_session(pid, titleid, first_session && poll == 0, &frozen, &patches);
+            enum vt_attach_error error;
+            int sess_rc = patch_gtavi_session(pid, titleid, first_session && poll == 0,
+                                              &frozen, &patches, &error);
 #ifndef HOST_TEST
             if (frozen && kill((pid_t)pid, SIGCONT))
                 logmsg("WARN", "SIGCONT to pid %u failed", pid);
@@ -1935,6 +1950,10 @@ int main(void) {
                 if (fail_tries >= 3u) {
                     logmsg("WARN", "GTAVI pid %u failed patching %u times; giving up until next launch",
                            pid, fail_tries);
+                    /* Track liveness until exit, without reporting a successful attach. */
+#ifndef HOST_TEST
+                    vt_bridge_set_attach_error(error == VT_ATTACH_NONE ? VT_ATTACH_FAILED : error);
+#endif
                     patched_pid = pid;
                 } else {
                     logmsg("WARN", "GTAVI pid %u patch attempt %u/3 failed (rc=%d); retrying",

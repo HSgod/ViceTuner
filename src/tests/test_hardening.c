@@ -153,7 +153,8 @@ int vt_mediatile_setup(uint16_t web_port,
     (void)web_port; (void)log_fn; return 0;
 }
 int vt_web_get_local_ip(char *buf, size_t cap) {
-    if (buf && cap) snprintf(buf, cap, "127.0.0.1"); return 0;
+    if (buf && cap) snprintf(buf, cap, "127.0.0.1");
+    return 0;
 }
 
 static int g_web_start_rc = -1;
@@ -1250,6 +1251,24 @@ static void test_xom_data_only_mode(void) {
     assert(strstr(diag, "\"dry_ok\":-1") != NULL);
     assert(vt_bridge_xom_active() == 0);
 
+    /* A rejected session remains detached. Polling and dry runs must not write. */
+    assert(strstr(diag, "\"attach_error\":\"\"") != NULL);
+    vt_bridge_set_attach_error(VT_ATTACH_XOM_INCONCLUSIVE);
+    vt_bridge_poll(0);
+    assert(g_captured_vt_state && !g_captured_vt_state->game_attached);
+    assert(g_captured_vt_state->attach_error == VT_ATTACH_XOM_INCONCLUSIVE);
+    int len = vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
+    assert(len > 0 && (size_t)len < sizeof(diag));
+    assert(strstr(diag, "\"attach_error\":\"xom_inconclusive\"") != NULL);
+    assert(strstr(diag, "\"dry_ok\":-1") != NULL);
+    assert(g_vgame.write_calls == 0);
+    vt_bridge_detach();
+    assert(g_captured_vt_state->attach_error == VT_ATTACH_NONE);
+    vt_bridge_set_attach_error(VT_ATTACH_XOM_MISMATCH);
+    vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
+    assert(strstr(diag, "\"attach_error\":\"xom_no_match\"") != NULL);
+    assert(g_vgame.write_calls == 0);
+
     /* Attach in XOM Data-Only mode: MUST NEVER touch .text (tc_hook / tc_cave) */
     vt_bridge_attach_ex(77u, MOCK_BASE, 1);
     assert(vt_bridge_xom_active() == 1);
@@ -1259,6 +1278,10 @@ static void test_xom_data_only_mode(void) {
     assert(g_vgame.target_ft_us == 1000000u / cfg.fps);
     assert(g_vgame.req_framelock == 0xffu);
     assert(g_vgame.lod_scale > 0.99f && g_vgame.lod_scale < 1.01f); /* untouched when lod_scale=0 */
+
+    assert(g_captured_vt_state->attach_error == VT_ATTACH_NONE);
+    vt_bridge_set_attach_error(VT_ATTACH_FAILED);
+    assert(g_captured_vt_state->attach_error == VT_ATTACH_NONE);
 
     /* Diagnostics in XOM mode must pass via rw- check with ZERO .text reads */
     vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
