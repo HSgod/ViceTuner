@@ -91,7 +91,7 @@ void logmsg(const char *lvl, const char *fmt, ...) {
         fprintf(g_log, "[%4lu.%03lu] %-4s %s\n", ms / 1000, ms % 1000, lvl, msg);
         fflush(g_log);
         if (lvl && (strcmp(lvl, "WARN") == 0 || strcmp(lvl, "ERROR") == 0 ||
-                    strcmp(lvl, "NOTE") == 0))
+                    strcmp(lvl, "NOTE") == 0 || strncmp(msg, "xom:", 4) == 0))
             fsync(fileno(g_log));
     }
 #ifndef HOST_TEST
@@ -228,6 +228,126 @@ int proc_read(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t len) {
 #else
     (void)pid; (void)addr; (void)out; (void)len;
     return -1;
+#endif
+}
+
+int proc_write_rw(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
+#ifndef HOST_TEST
+    /* 1. Try mdbg_copyin() first (handles COW natively on FW < 8.40 / debug processes). */
+    if (mdbg_copyin((pid_t)pid, data, (intptr_t)addr, len) == 0)
+        return 0;
+    /* 2. On FW >= 8.40 retail without kstuff, mdbg_copyin() is refused even on prot=0x3
+     *    pages. Fall back to COW-safe ptwalk_write_rw_only(), which strictly requires
+     *    PTE_RW=1 & PTE_USER=1 at every page-table level (never touches XOM or zero-page). */
+    if ((kernel_get_fw_version() & 0xffff0000u) >= 0x08400000u) {
+        int rc = ptwalk_write_rw_only(pid, addr, data, len);
+        if (rc == PTWALK_OK)
+            return 0;
+        {
+            static uint64_t s_last_fail_va = 0ull;
+            static int      s_last_fail_rc = 0;
+            if (addr != s_last_fail_va || rc != s_last_fail_rc) {
+                s_last_fail_va = addr;
+                s_last_fail_rc = rc;
+                logmsg("WARN", "xom: rw_write failed at 0x%llx (rc=%d)",
+                       (unsigned long long)addr, rc);
+            }
+        }
+    }
+    return -1;
+#else
+    (void)pid; (void)addr; (void)data; (void)len;
+    return -1;
+#endif
+}
+
+int proc_is_rw_va(uint32_t pid, uint64_t va, uint32_t len) {
+#ifndef HOST_TEST
+    struct rw_vma_entry {
+        uint64_t start;
+        uint64_t end;
+    };
+    static uint32_t             s_pid = 0u;
+    static unsigned long        s_ms  = 0ul;
+    static struct rw_vma_entry *s_vmas = NULL;
+    static uint32_t             s_n   = 0u;
+    static uint32_t             s_cap = 0u;
+    static uint32_t             s_logged_pid = 0u;
+    unsigned long now;
+    uint32_t i;
+
+    if (len == 0u || va < 0x100000ull || va + (uint64_t)len < va ||
+        va + (uint64_t)len >= 0x0000800000000000ull)
+        return 0;
+
+    now = elapsed_ms();
+    if (pid != s_pid || s_ms == 0ul || now - s_ms >= 1000ul) {
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+        size_t vm_sz = 0;
+        uint8_t *vm_buf, *ptr;
+        uint32_t total_vmas = 0u;
+        uint64_t max_end = 0ull;
+        s_pid = pid;
+        s_ms  = now;
+        s_n   = 0u;
+        if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) == 0 && vm_sz > 0) {
+            vm_sz += vm_sz / 4u + 4096u;
+            vm_buf = (uint8_t *)malloc(vm_sz);
+            if (vm_buf) {
+                if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) == 0) {
+                    for (ptr = vm_buf;
+                         ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+                        struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+                        uint32_t prot;
+                        if (kv->kve_structsize <= 0 ||
+                            ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+                            break;
+                        ptr += (size_t)kv->kve_structsize;
+                        total_vmas++;
+                        if (kv->kve_end <= kv->kve_start)
+                            continue;
+                        prot = (uint32_t)kv->kve_protection;
+                        if ((prot & (KVME_PROT_READ | KVME_PROT_WRITE | KVME_PROT_EXEC)) ==
+                            (KVME_PROT_READ | KVME_PROT_WRITE)) {
+                            if (kv->kve_end > max_end)
+                                max_end = kv->kve_end;
+                            if (s_n > 0u && s_vmas[s_n - 1u].end == kv->kve_start) {
+                                s_vmas[s_n - 1u].end = kv->kve_end;
+                                continue;
+                            }
+                            if (s_n >= s_cap) {
+                                uint32_t new_cap = s_cap ? (s_cap * 2u) : 512u;
+                                struct rw_vma_entry *nv = (struct rw_vma_entry *)realloc(
+                                    s_vmas, (size_t)new_cap * sizeof(*nv));
+                                if (!nv)
+                                    break;
+                                s_vmas = nv;
+                                s_cap = new_cap;
+                            }
+                            s_vmas[s_n].start = kv->kve_start;
+                            s_vmas[s_n].end   = kv->kve_end;
+                            s_n++;
+                        }
+                    }
+                }
+                free(vm_buf);
+            }
+        }
+        if (pid != s_logged_pid) {
+            s_logged_pid = pid;
+            logmsg("INFO", "xom: rw_vma_cache pid=%u rw=%u total=%u max=0x%llx",
+                   pid, s_n, total_vmas, (unsigned long long)max_end);
+        }
+    }
+
+    for (i = 0u; i < s_n; i++) {
+        if (va >= s_vmas[i].start && va + (uint64_t)len <= s_vmas[i].end)
+            return 1;
+    }
+    return 0;
+#else
+    (void)pid; (void)va; (void)len;
+    return 1;
 #endif
 }
 
@@ -389,6 +509,58 @@ int verify_ro_data_range(uint32_t pid, uint64_t base, uint32_t rva, uint32_t siz
     return ok;
 #else
     (void)pid; (void)base; (void)rva; (void)size;
+    return 0;
+#endif
+}
+
+int find_eboot_bss_vma(uint32_t pid, uint64_t base, uint32_t *out_lo_rva, uint32_t *out_hi_rva) {
+#ifndef HOST_TEST
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+    size_t vm_sz = 0;
+    uint8_t *vm_buf, *ptr;
+    uint64_t best_lo = 0ull, best_hi = 0ull, best_sz = 0ull;
+
+    if (out_lo_rva) *out_lo_rva = 0u;
+    if (out_hi_rva) *out_hi_rva = 0u;
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return 0;
+    vm_sz += vm_sz / 4u + 4096u;
+    vm_buf = (uint8_t *)malloc(vm_sz);
+    if (!vm_buf)
+        return 0;
+    if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) != 0) {
+        free(vm_buf);
+        return 0;
+    }
+    for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+        struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+        if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        if (kv->kve_start >= base + 0x08000000ull &&
+            kv->kve_end <= base + 0x18000000ull &&
+            kv->kve_end > kv->kve_start) {
+            uint32_t prot = (uint32_t)kv->kve_protection;
+            uint64_t sz = kv->kve_end - kv->kve_start;
+            if ((prot & (KVME_PROT_READ | KVME_PROT_WRITE)) == (KVME_PROT_READ | KVME_PROT_WRITE) &&
+                !(prot & KVME_PROT_EXEC) &&
+                sz >= 0x01000000ull && sz > best_sz) {
+                best_lo = kv->kve_start - base;
+                best_hi = kv->kve_end - base;
+                best_sz = sz;
+            }
+        }
+    }
+    free(vm_buf);
+    if (best_sz == 0ull)
+        return 0;
+    if (out_lo_rva) *out_lo_rva = (uint32_t)best_lo;
+    if (out_hi_rva) *out_hi_rva = (uint32_t)best_hi;
+    return 1;
+#else
+    (void)pid; (void)base;
+    if (out_lo_rva) *out_lo_rva = 0u;
+    if (out_hi_rva) *out_hi_rva = 0u;
     return 0;
 #endif
 }

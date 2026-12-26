@@ -186,7 +186,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 <div class="hdr-in">
 <div class="brand">
   <img src="/icon.png" alt="" onerror="this.style.display='none'">
-  <h1>ViceTuner <span class="ver" id="ver">v2.4.3b</span></h1>
+  <h1>ViceTuner <span class="ver" id="ver">v2.4.4</span></h1>
 </div>
 <div class="hero-stats">
   <span class="chip fps" id="fps">-- FPS</span>
@@ -205,7 +205,7 @@ details.acc .list{border:0;border-radius:0;background:transparent}
 </nav>
 
 <div class="warn-bar err" id="warnBar"><b>Compatibility warning:</b> Occupied .text cave detected (likely VI-Patch or another GTAVI patch) &mdash; Frame Generation could not attach. Disable other GTAVI patches and restart the game.</div>
-<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Cap, Auto-FPS LOD, Motion Blur, LOD Scale &amp; live FPS telemetry</b> apply automatically; <b>Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Render Scale &amp; Half-Res RT</b> apply live when toggled in-game (skipped during boot/loading for stability). Base PS5 Render %, Output Res, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump.</div>
+<div class="warn-bar" id="xomBar"><b>XOM Data-Only Mode (retail XOM / no FSELF):</b> Game code (.text) is hardware execute-only on retail copies. <b>FPS Cap, Motion Blur, LOD Scale &amp; live FPS telemetry</b> apply automatically (unmapped builds auto-apply ~40s post-load via CSettingsManager); <b>Low Shadows/Reflections/Volumetrics/BVH, Pro PSSR Render Scale &amp; Half-Res RT</b> apply live when toggled in-game. Base PS5 Render %, Output Res, 120 Hz, FrameGen, LFC, Visuals &amp; FOV require a decrypted FSELF/dump.</div>
 <div class="warn-bar" id="formatBar">Frame Generation is paused because the display buffer format is unsupported.</div>
 <div class="warn-bar" id="compatBar"></div>
 <div class="sys-bar" id="sysBar"><span>Detecting console &amp; display...</span></div>
@@ -454,8 +454,8 @@ function renderCfgRows(elId,list){
   });
 }
 function renderAllCfg(){
-  document.getElementById('secBase').style.display=state.is_pro?'none':'';
-  document.getElementById('secPro').style.display=state.is_pro?'':'none';
+  document.getElementById('secBase').style.display=(state.is_pro||state.xom_mode)?'none':'';
+  document.getElementById('secPro').style.display=(!state.is_pro||state.xom_mode)?'none':'';
   renderPresetTiles('pBase',BASE_PRESETS);renderPresetTiles('pPro',PRO_PRESETS);
   renderCfgRows('quickLive',state.xom_mode?XOM_QUICK_CFG:QUICK_CFG);
   renderCfgRows('tunDisp',TUN_DISP);renderCfgRows('tunFg',TUN_FG);renderCfgRows('tunGfx',TUN_GFX);
@@ -499,14 +499,14 @@ function renderCam(){
   const r1=document.createElement('div');r1.className='row';
   r1.innerHTML='<div><div class="rl">Camera FOV Multiplier</div><div class="rs">Wider field of view (0.70x &ndash; 1.40x)</div></div><div class="rng-wrap"><button class="stp" type="button">&minus;</button><input type="range" min="0.70" max="1.40" step="0.05" value="'+fov+'"><button class="stp" type="button">+</button><span class="val">'+fov.toFixed(2)+'x</span></div>';
   const fi=r1.querySelector('input'),fv=r1.querySelector('.val'),fb=r1.querySelectorAll('.stp');
-  const applyFov=v=>{v=Math.round(Math.max(0.70,Math.min(1.40,v))*100)/100;fi.value=v;state.camera.fov_scale=v;fv.textContent=v.toFixed(2)+'x';fetch('/api/camera',{method:'POST',body:'fov_scale='+v.toFixed(2)});};
+  const applyFov=v=>{v=Math.round(Math.max(0.70,Math.min(1.40,v))*100)/100;fi.value=v;state.camera.fov_scale=v;state.config.fov_scale=v;fv.textContent=v.toFixed(2)+'x';fetch('/api/camera',{method:'POST',body:'fov_scale='+v.toFixed(2)});};
   fi.oninput=()=>applyFov(+fi.value);fb[0].onclick=()=>applyFov(+fi.value-0.05);fb[1].onclick=()=>applyFov(+fi.value+0.05);
   el.appendChild(r1);
   const r2=document.createElement('div');r2.className='row';
   r2.innerHTML='<div><div class="rl">Ultrawide Aspect Ratio</div><div class="rs">Fix 3D proportions on 21:9 / 32:9 monitors</div></div><div class="seg"></div>';
   ASP_DEF.forEach(a=>{
     const b=document.createElement('button');b.className='seg-b'+(state.camera.aspect_mode===a.v?' on':'');b.textContent=a.n;
-    b.onclick=()=>{state.camera.aspect_mode=a.v;renderCam();fetch('/api/camera',{method:'POST',body:'aspect_mode='+a.v});toast('Aspect: '+a.n);};
+    b.onclick=()=>{state.camera.aspect_mode=a.v;state.config.aspect_mode=a.v;renderCam();fetch('/api/camera',{method:'POST',body:'aspect_mode='+a.v});toast('Aspect: '+a.n);};
     r2.querySelector('.seg').appendChild(b);
   });
   el.appendChild(r2);
@@ -544,7 +544,7 @@ async function loadDiag(){
     const dryCls=!d.attached?'':(d.dry_ok===1?'d-ok':'d-warn');
     const items=[
       ['Dry-Run Check',dryTxt,dryCls],
-      ['Exec Mode',!d.attached?'Waiting':(d.xom_mode?'XOM Data-Only':'Full (.text R+X)'),!d.attached?'':(d.xom_mode?'d-warn':'d-ok')],
+      ['Exec Mode',!d.attached?'Waiting':(d.xom_mode?(d.profile==='generic-xom'?'XOM Universal':'XOM Data-Only'):'Full (.text R+X)'),!d.attached?'':(d.xom_mode?'d-warn':'d-ok')],
       ['Timecycle Hook',d.xom_mode?'Skipped (XOM)':hkTxt(h.timecycle),d.xom_mode?'d-warn':hkCls(h.timecycle)],
       ['FPS Telemetry',!d.attached?'Waiting':(d.xom_mode?(d.xom_fps_rva?('Live (0x'+d.xom_fps_rva.toString(16)+')'):'Scanning RW...'):'Live (Timecycle)'),!d.attached?'':(d.xom_mode?(d.xom_fps_rva?'d-ok':'d-warn'):'d-ok')],
       ['Settings Mgr',!d.attached?'Waiting':(d.xom_mode?(d.xom_gfx_rva?('Live (0x'+d.xom_gfx_rva.toString(16)+')'):'Scanning RW...'):'Boot Patch'),!d.attached?'':(d.xom_mode?(d.xom_gfx_rva?'d-ok':'d-warn'):'d-ok')],
@@ -563,7 +563,7 @@ document.getElementById('btnResetCfg').onclick=async()=>{
   renderAllCfg();await saveCfg('Config reset to defaults');
 };
 document.getElementById('btnResetSliders').onclick=async()=>{await fetch('/api/preset',{method:'POST',body:'preset=0'});await loadStatus(true);toast('Sliders reset');};
-document.getElementById('btnResetCam').onclick=async()=>{state.camera={fov_scale:1,aspect_mode:0};state.sky_fix=0;state.lod_lock=0;state.quality_lock=0;state.config.sky_fix=0;state.config.lod_lock=0;state.config.quality_lock=0;await fetch('/api/camera',{method:'POST',body:'fov_scale=1.00&aspect_mode=0'});await fetch('/api/antidowngrade',{method:'POST',body:'sky_fix=0&lod_lock=0&quality_lock=0'});renderCam();toast('Camera & Anti-Downgrade reset');};
+document.getElementById('btnResetCam').onclick=async()=>{state.camera={fov_scale:1,aspect_mode:0};state.sky_fix=0;state.lod_lock=0;state.quality_lock=0;state.config.fov_scale=1;state.config.aspect_mode=0;state.config.sky_fix=0;state.config.lod_lock=0;state.config.quality_lock=0;await fetch('/api/camera',{method:'POST',body:'fov_scale=1.00&aspect_mode=0'});await fetch('/api/antidowngrade',{method:'POST',body:'sky_fix=0&lod_lock=0&quality_lock=0'});renderCam();toast('Camera & Anti-Downgrade reset');};
 
 function cfgText(){return Object.entries(state.config).map(([k,v])=>k+'='+v).join('\n');}
 function copyText(txt,msg){if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(()=>toast(msg),()=>fallbackCopy(txt,msg));}else fallbackCopy(txt,msg);}

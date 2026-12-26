@@ -57,7 +57,7 @@ extern int vt_bridge_pause120_active(void);
 static inline int vt_bridge_pause120_active(void) { return 0; }
 #endif
 
-#define TOOL_VERSION "2.4.3b"
+#define TOOL_VERSION "2.4.4"
 
 /* Process name shown by payload managers (PLDMGR lists names ending in .elf;
  * kernel keeps at most 19 chars). */
@@ -367,7 +367,8 @@ static int verify_gtavi_process(uint32_t pid, struct patch_site sites[2],
  * scan for the (PSSR::Execute, TAA2U::Execute) vtable pair (+0xa0 stride,
  * +0x4200 code delta), and a read-only peek of Profile 0 RW globals. */
 static void xom_scan_relro_vtable_pair(uint32_t pid, uint64_t base,
-                                       uint32_t center_rva, unsigned *hits_logged) {
+                                       uint32_t center_rva, int exact_gap,
+                                       unsigned *hits_logged) {
     uint32_t lo = (center_rva > 0x20000u) ? ((center_rva - 0x20000u) & ~0xfffu) : 0u;
     uint32_t hi = (center_rva + 0x20000u) & ~0xfffu;
     uint64_t chunk[512 + 21]; /* 4 KB + 168 B overlap for +0xa0 pair lookup */
@@ -384,9 +385,13 @@ static void xom_scan_relro_vtable_pair(uint32_t pid, uint64_t base,
         for (i = 0; i < nq && *hits_logged < 4u; i++) {
             uint64_t q_pssr = chunk[i];
             uint64_t q_taa  = chunk[i + (0xa0u / 8u)];
+            uint64_t gap;
             if (q_pssr < base + 0x05000000ull || q_pssr >= base + 0x07800000ull)
                 continue;
-            if (q_taa < q_pssr || q_taa - q_pssr < 0x3000ull || q_taa - q_pssr > 0x6000ull)
+            if (q_taa < q_pssr)
+                continue;
+            gap = q_taa - q_pssr;
+            if (exact_gap ? (gap != 0x4200ull) : (gap < 0x3000ull || gap > 0x6000ull))
                 continue;
             {
                 uint32_t pssr_vt = cur + i * 8u;
@@ -396,7 +401,7 @@ static void xom_scan_relro_vtable_pair(uint32_t pid, uint64_t base,
                 logmsg("INFO", "xom: diag pair pssr_vt=0x%x taa_vt=0x%x -> pssr_fn=0x%llx taa_fn=0x%llx (fn_gap=0x%llx, d_vt0=%+d, d_fn0=%+lld)",
                        pssr_vt, taa_vt,
                        (unsigned long long)pssr_fn, (unsigned long long)taa_fn,
-                       (unsigned long long)(taa_fn - pssr_fn),
+                       (unsigned long long)gap,
                        (int32_t)(pssr_vt - PSSR_EXEC_VTABLE_RVA),
                        (long long)((int64_t)pssr_fn - (int64_t)PSSR_EXEC_RVA));
                 (*hits_logged)++;
@@ -425,9 +430,15 @@ static void xom_log_vtable_diagnostics(uint32_t pid, uint64_t base) {
                (unsigned long long)(vt1 >= base ? vt1 - base : 0ull),
                prof->taa2u_exec_rva, prof->pssr_exec_rva);
     }
-    xom_scan_relro_vtable_pair(pid, base, PSSR_EXEC_VTABLE_RVA, &hits);
+    /* Prefer exact +0x4200 (PSSR::Execute -> TAA2U::Execute) gap first so unrelated
+     * vtable pairs do not fill the 4-hit cap ahead of the real upscaler pair. */
+    xom_scan_relro_vtable_pair(pid, base, PSSR_EXEC_VTABLE_RVA, 1, &hits);
     if (hits == 0u && nprof > 1u)
-        xom_scan_relro_vtable_pair(pid, base, vt_profile_by_index(1)->pssr_exec_vtable_rva, &hits);
+        xom_scan_relro_vtable_pair(pid, base, vt_profile_by_index(1)->pssr_exec_vtable_rva, 1, &hits);
+    if (hits == 0u)
+        xom_scan_relro_vtable_pair(pid, base, PSSR_EXEC_VTABLE_RVA, 0, &hits);
+    if (hits == 0u && nprof > 1u)
+        xom_scan_relro_vtable_pair(pid, base, vt_profile_by_index(1)->pssr_exec_vtable_rva, 0, &hits);
     if (hits == 0u)
         logmsg("INFO", "xom: diag pair scan found 0 candidates in +/-128KB RELRO windows");
     if (p0 &&
@@ -510,6 +521,8 @@ static int apply_site(uint32_t pid, uint64_t base, const struct patch_site *s,
     return -1;
 }
 
+static int g_xom_mode = 0;
+
 /* Update live RAM globals so both the FPS unlock and normal 1.0x game speed
  * (fwTimer min delta-time floor) take effect immediately, even mid-session. */
 static void update_live_globals(uint32_t pid, uint64_t base) {
@@ -519,18 +532,20 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
     uint8_t auto_lock = 0xffu;
     uint8_t buf[4];
     uint8_t floor_buf[4];
+    int (*wr)(uint32_t, uint64_t, const uint8_t *, uint32_t) =
+        g_xom_mode ? proc_write_rw : proc_write;
 
     /* Set fwTimer min/target frame floor to 1/3000s (0x39aec33e, native RAGE value) */
-    {
+    if (prof->g_min_frame_sec_rva && prof->g_target_frame_sec_rva) {
         uint8_t orig_min[4];
         int have_orig = (proc_read(pid, base + prof->g_min_frame_sec_rva, orig_min, 4) == 0);
         put32le(floor_buf, 0x39aec33eu);
-        if (!proc_write(pid, base + prof->g_min_frame_sec_rva, floor_buf, 4)) {
-            if (!proc_write(pid, base + prof->g_target_frame_sec_rva, floor_buf, 4)) {
+        if (!wr(pid, base + prof->g_min_frame_sec_rva, floor_buf, 4)) {
+            if (!wr(pid, base + prof->g_target_frame_sec_rva, floor_buf, 4)) {
                 logmsg("OK", "updated fwTimer min/target frame floor to 1/3000s (1.0x speed)");
             } else {
                 if (have_orig)
-                    proc_write(pid, base + prof->g_min_frame_sec_rva, orig_min, 4);
+                    wr(pid, base + prof->g_min_frame_sec_rva, orig_min, 4);
                 logmsg("WARN", "could not update fwTimer target floor; rolled back min floor");
             }
         } else {
@@ -538,13 +553,14 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
         }
     }
 
-    if (!g_cfg.motion_blur) {
+    if (!g_cfg.motion_blur && prof->g_motion_blur_rva) {
         uint8_t zero = 0;
-        if (!proc_write(pid, base + prof->g_motion_blur_rva, &zero, 1))
+        if (!wr(pid, base + prof->g_motion_blur_rva, &zero, 1))
             logmsg("OK", "disabled live MotionBlur global");
     }
 
-    if (vt_bridge_pause120_active())
+    if (vt_bridge_pause120_active() || !prof->g_target_frametime_us_rva ||
+        !prof->g_requested_framelock_rva)
         return;
 
     if (proc_read(pid, base + prof->g_target_frametime_us_rva, buf, 4))
@@ -558,11 +574,11 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
         uint8_t orig_us[4];
         memcpy(orig_us, buf, 4);
         put32le(buf, want_us);
-        if (!proc_write(pid, base + prof->g_target_frametime_us_rva, buf, 4)) {
-            if (!proc_write(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1)) {
+        if (!wr(pid, base + prof->g_target_frametime_us_rva, buf, 4)) {
+            if (!wr(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1)) {
                 logmsg("OK", "updated live g_TargetFrameTimeUs: %u -> %u us", cur_us, want_us);
             } else {
-                proc_write(pid, base + prof->g_target_frametime_us_rva, orig_us, 4);
+                wr(pid, base + prof->g_target_frametime_us_rva, orig_us, 4);
                 logmsg("WARN", "could not trigger framelock recalc; rolled back g_TargetFrameTimeUs");
             }
         } else {
@@ -574,6 +590,8 @@ static void update_live_globals(uint32_t pid, uint64_t base) {
 static void trigger_fliprate_recalc(uint32_t pid, uint64_t base) {
     const struct vt_build_profile *prof = vt_profile_get();
     uint8_t auto_lock = 0xffu;
+    if (!prof->g_requested_framelock_rva)
+        return;
     if (!proc_write(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1))
         logmsg("OK", "triggered SetFlipRate recalculation for 120 Hz");
 }
@@ -1177,7 +1195,6 @@ static void build_patches(struct patch_bundle *b) {
 
 static uint32_t g_active_pid = 0;
 static uint64_t g_active_base = 0;
-static int      g_xom_mode = 0;
 
 static void sync_from_vt_config(const struct vt_config *c) {
     g_cfg = *c;
@@ -1420,11 +1437,40 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
 #endif
         int xm = verify_gtavi_xom_vtables(pid, base);
         if (xm != 1) {
-            notify("%s .text is execute-only (retail XOM / no FSELF) and this build is not mapped yet (supported: 01.000-01.002 & 01.003.001).",
-                   titleid);
-            logmsg("WARN", "xom: .text prot=0x%x and vtable fingerprint did not match any supported profile (rc=%d)",
-                   text_prot, xm);
-            return EXIT_NO_TARGET;
+            uint32_t bss_lo = 0u, bss_hi = 0u;
+            if (!find_eboot_bss_vma(pid, base, &bss_lo, &bss_hi) || bss_hi <= bss_lo) {
+                notify("%s .text is execute-only (retail XOM) and RW .bss segment could not be located.",
+                       titleid);
+                logmsg("WARN", "xom: .text prot=0x%x, unmapped build, and no RW .bss VMA found (rc=%d)",
+                       text_prot, xm);
+                return EXIT_NO_TARGET;
+            }
+            vt_profile_set(vt_profile_generic_xom());
+            g_xom_mode = 1;
+#ifndef HOST_TEST
+            sync_from_vt_config(vt_bridge_config());
+            g_active_pid = pid;
+            g_active_base = base;
+            vt_bridge_attach_ex(pid, base, 1);
+            vt_bridge_set_xom_bss_bounds(bss_lo, bss_hi);
+            {
+                /* fwTimer & CSettingsManager* sit ~372 KB below bss_hi across all GTA VI builds;
+                 * keep the fallback scan window <= 1 MB and 64 KB clear of the end of .bss. */
+                uint32_t scan_hi = (bss_hi > bss_lo + 0x00010000u)
+                                       ? (bss_hi - 0x00010000u) : bss_hi;
+                uint32_t scan_lo = (bss_hi > bss_lo + 0x00100000u)
+                                       ? (bss_hi - 0x00100000u) : bss_lo;
+                vt_bridge_set_xom_fps_scan(scan_lo, scan_hi);
+                logmsg("OK", "xom: Universal Data-Only mode attached (%s pid %u, unmapped build, bss=[+0x%x..+0x%x], scan=[+0x%x..+0x%x]) in %lu ms",
+                       titleid, pid, bss_lo, bss_hi, scan_lo, scan_hi, elapsed_ms() - found_ms);
+            }
+            vt_bridge_set_compat(0, 0, titleid);
+            vt_bridge_set_drs_bounds(0u, 0u);
+#endif
+            notify("Universal XOM Mode (unmapped retail build): live FPS counter & post-load %u FPS/MB/LOD/Graphics active.",
+                   g_cfg.fps);
+            ps5_log_flush();
+            return EXIT_OK;
         }
         const struct vt_build_profile *prof = vt_profile_get();
         logmsg("OK", "GTAVI verified via XOM vtables: %s pid %u base 0x%llx (profile: %s)",
@@ -1807,6 +1853,8 @@ int main(void) {
         struct vt_bridge_io vio = {
             .read_mem      = proc_read,
             .write_mem     = proc_write,
+            .write_rw_mem  = proc_write_rw,
+            .is_rw_va      = proc_is_rw_va,
             .log_fn        = logmsg,
             .on_cfg_change = on_vt_cfg_change,
             .read_temps    = read_ps5_temps,
