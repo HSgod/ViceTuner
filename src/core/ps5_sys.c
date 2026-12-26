@@ -233,9 +233,28 @@ int proc_read(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t len) {
 
 int proc_write_rw(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
 #ifndef HOST_TEST
-    /* COW-safe write for verified PROT_READ|PROT_WRITE pages (XOM Data-Only mode):
-     * uses mdbg_copyin() directly and NEVER touches raw DMAP / ptwalk_write(). */
-    return mdbg_copyin((pid_t)pid, data, (intptr_t)addr, len) ? -1 : 0;
+    /* 1. Try mdbg_copyin() first (handles COW natively on FW < 8.40 / debug processes). */
+    if (mdbg_copyin((pid_t)pid, data, (intptr_t)addr, len) == 0)
+        return 0;
+    /* 2. On FW >= 8.40 retail without kstuff, mdbg_copyin() is refused even on prot=0x3
+     *    pages. Fall back to COW-safe ptwalk_write_rw_only(), which strictly requires
+     *    PTE_RW=1 & PTE_USER=1 at every page-table level (never touches XOM or zero-page). */
+    if ((kernel_get_fw_version() & 0xffff0000u) >= 0x08400000u) {
+        int rc = ptwalk_write_rw_only(pid, addr, data, len);
+        if (rc == PTWALK_OK)
+            return 0;
+        {
+            static uint64_t s_last_fail_va = 0ull;
+            static int      s_last_fail_rc = 0;
+            if (addr != s_last_fail_va || rc != s_last_fail_rc) {
+                s_last_fail_va = addr;
+                s_last_fail_rc = rc;
+                logmsg("WARN", "xom: rw_write failed at 0x%llx (rc=%d)",
+                       (unsigned long long)addr, rc);
+            }
+        }
+    }
+    return -1;
 #else
     (void)pid; (void)addr; (void)data; (void)len;
     return -1;

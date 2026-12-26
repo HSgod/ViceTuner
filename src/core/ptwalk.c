@@ -31,6 +31,8 @@
 #define PTW_VMSPACE_SCAN_END  0x400ULL
 
 #define PTW_PTE_PRESENT  0x1ULL
+#define PTW_PTE_RW       0x2ULL
+#define PTW_PTE_USER     0x4ULL
 #define PTW_PTE_PS       0x80ULL
 #define PTW_PHYS_MASK    0x000FFFFFFFFFF000ULL
 #define PTW_PHYS_BOUND   0x1000000000ULL
@@ -65,24 +67,28 @@ static uint64_t ptw_vtophys(uint64_t dmap, uint64_t cr3, uint64_t va) {
 }
 
 static int ptw_walk_leaf(uint64_t dmap, uint64_t cr3, uint64_t va,
-                         uint64_t *out_e, int *out_level) {
+                         uint64_t *out_e, int *out_level, int *out_rw_user) {
     uint64_t table = cr3 & PTW_PHYS_MASK;
+    int all_rw_user = 1;
     for (int level = 0; level < 4; level++) {
-        if (table >= PTW_PHYS_BOUND) { *out_e = 0; *out_level = level; return 1; }
+        if (table >= PTW_PHYS_BOUND) { *out_e = 0; *out_level = level; if (out_rw_user) *out_rw_user = 0; return 1; }
         int      shift = 39 - level * 9;
         uint64_t idx   = (va >> shift) & 0x1FF;
         uint64_t e     = 0;
         if (kernel_copyout((intptr_t)(dmap + table + idx * 8), &e, 8) != 0) {
-            *out_e = 0; *out_level = level; return 1;
+            *out_e = 0; *out_level = level; if (out_rw_user) *out_rw_user = 0; return 1;
         }
-        if (!(e & PTW_PTE_PRESENT)) { *out_e = e; *out_level = level; return 1; }
-        if (level == 3) { *out_e = e; *out_level = 3; return 0; }
+        if (!(e & PTW_PTE_PRESENT)) { *out_e = e; *out_level = level; if (out_rw_user) *out_rw_user = 0; return 1; }
+        if ((e & (PTW_PTE_RW | PTW_PTE_USER)) != (PTW_PTE_RW | PTW_PTE_USER))
+            all_rw_user = 0;
+        if (level == 3) { *out_e = e; *out_level = 3; if (out_rw_user) *out_rw_user = all_rw_user; return 0; }
         if ((level == 1 || level == 2) && (e & PTW_PTE_PS)) {
-            *out_e = e; *out_level = level; return 0;
+            *out_e = e; *out_level = level; if (out_rw_user) *out_rw_user = all_rw_user; return 0;
         }
         table = e & PTW_PHYS_MASK;
     }
     *out_e = 0; *out_level = -1;
+    if (out_rw_user) *out_rw_user = 0;
     return 1;
 }
 
@@ -166,7 +172,8 @@ static int ptw_verify_phys(uint64_t phys, const uint8_t *expected,
     return PTWALK_OK;
 }
 
-int ptwalk_write(uint32_t pid, uint64_t va, const void *src, uint64_t len) {
+static int ptwalk_write_impl(uint32_t pid, uint64_t va, const void *src,
+                             uint64_t len, int require_rw) {
     if ((int32_t)pid <= 0 || !src || len == 0 || va + len < va)
         return PTWALK_RESOLVE_FAILED;
     if (ptw_discover() != 1) return PTWALK_RESOLVE_FAILED;
@@ -194,10 +201,13 @@ int ptwalk_write(uint32_t pid, uint64_t va, const void *src, uint64_t len) {
     uint64_t       done = 0;
     while (done < len) {
         uint64_t cur_va = va + done;
-        uint64_t e   = 0;
-        int      lvl = -1;
-        if (ptw_walk_leaf(g_ptw_dmap, cr3, cur_va, &e, &lvl) != 0)
+        uint64_t e      = 0;
+        int      lvl    = -1;
+        int      rw_usr = 0;
+        if (ptw_walk_leaf(g_ptw_dmap, cr3, cur_va, &e, &lvl, &rw_usr) != 0)
             return PTWALK_RESOLVE_FAILED;
+        if (require_rw && !rw_usr)
+            return PTWALK_NOT_WRITABLE;
 
         uint64_t page_size;
         if      (lvl == 3) page_size = 0x1000ULL;
@@ -225,4 +235,12 @@ int ptwalk_write(uint32_t pid, uint64_t va, const void *src, uint64_t len) {
         done += n;
     }
     return PTWALK_OK;
+}
+
+int ptwalk_write(uint32_t pid, uint64_t va, const void *src, uint64_t len) {
+    return ptwalk_write_impl(pid, va, src, len, 0);
+}
+
+int ptwalk_write_rw_only(uint32_t pid, uint64_t va, const void *src, uint64_t len) {
+    return ptwalk_write_impl(pid, va, src, len, 1);
 }

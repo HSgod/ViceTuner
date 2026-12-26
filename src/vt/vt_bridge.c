@@ -78,6 +78,7 @@ static int                 g_xom_gfx_owned = 0;
 static int                 g_xom_gfx_live = 0;
 static int                 g_xom_res_live = 0;
 static int                 g_xom_gfx_reapply_check = 0;
+static int                 g_xom_gfx_fail_cnt = 0;
 static int                 g_xom_univ_boot_done = 0;
 static uint32_t            g_xom_dyn_ft_us_rva = 0u;
 static uint32_t            g_xom_ft_cands[16];
@@ -1271,6 +1272,7 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
 
         if (xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_REAPPLY, &one, 1u) == 0) {
             g_xom_gfx_dirty = 0;
+            g_xom_gfx_fail_cnt = 0;
             g_xom_gfx_owned = differs_from_stock ? 1 : 0;
             g_xom_gfx_reapply_check = 4;
             g_xom_univ_last_reapply_ms = now;
@@ -1282,9 +1284,14 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                             g_xom_gfx_live ? st->cfg.low_volumetric : 0u,
                             g_xom_gfx_live ? st->cfg.low_bvh : 0u,
                             (g_xom_gfx_live && st->is_pro) ? st->cfg.pro_rt_half : 0u);
-        } else if (g_io.log_fn) {
-            g_io.log_fn("WARN", "xom: failed writing ApplySettings trigger at 0x%llx",
-                        (unsigned long long)(cur_mgr + XOM_GFX_OFF_REAPPLY));
+        } else {
+            if (g_xom_gfx_fail_cnt == 0 && g_io.log_fn)
+                g_io.log_fn("WARN", "xom: failed writing ApplySettings trigger at 0x%llx",
+                            (unsigned long long)(cur_mgr + XOM_GFX_OFF_REAPPLY));
+            if (++g_xom_gfx_fail_cnt >= 4) {
+                g_xom_gfx_dirty = 0;
+                g_xom_gfx_fail_cnt = 0;
+            }
         }
     }
 }
@@ -1579,6 +1586,7 @@ static void on_config_save_cb(struct vt_state *st) {
             g_xom_last_gfx_cfg.motion_blur     = st->cfg.motion_blur;
             g_xom_last_gfx_cfg.lod_scale       = st->cfg.lod_scale;
             g_xom_gfx_dirty = 1;
+            g_xom_gfx_fail_cnt = 0;
         }
         xom_keepalive_tick(st);
         xom_gfx_tick(st, now_ms());
@@ -1749,6 +1757,7 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_gfx_live        = 0;
     g_xom_res_live        = 0;
     g_xom_gfx_reapply_check = 0;
+    g_xom_gfx_fail_cnt    = 0;
     g_xom_univ_boot_done  = 0;
     g_xom_dyn_ft_us_rva   = 0u;
     g_xom_ft_cand_n       = 0u;
@@ -1848,6 +1857,7 @@ void vt_bridge_detach(void) {
     g_xom_gfx_live        = 0;
     g_xom_res_live        = 0;
     g_xom_gfx_reapply_check = 0;
+    g_xom_gfx_fail_cnt    = 0;
     g_xom_univ_boot_done  = 0;
     g_xom_dyn_ft_us_rva   = 0u;
     g_xom_ft_cand_n       = 0u;
