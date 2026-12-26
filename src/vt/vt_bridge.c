@@ -70,6 +70,7 @@ struct xom_gfx_cfg_snap {
 };
 static uint32_t            g_xom_gfx_ptr_rva = 0u;
 static uint64_t            g_xom_gfx_mgr_va = 0ull;
+static uint32_t            g_xom_gfx_pending_delta = 0u;
 static struct xom_gfx_stock g_xom_gfx_stock;
 static struct xom_gfx_cfg_snap g_xom_last_gfx_cfg;
 static unsigned long       g_xom_gfx_scan_ms = 0;
@@ -785,6 +786,7 @@ static void xom_fps_tick(struct vt_state *st, unsigned long now) {
 #define XOM_GFX_OFF_OUT_W    0x0e10u
 #define XOM_GFX_OFF_OUT_H    0x0e14u
 #define XOM_GFX_OFF_FPS      0x0e1cu
+#define XOM_GFX_PENDING_DELTA 0x06a0u /* m_PendingSettings (+0xea8) - m_AppliedSettings (+0x808) */
 #define XOM_GFX_OFF_REAPPLY  0x22f0u
 #define XOM_GFX_OFF_BUSY     0x22f3u
 
@@ -802,13 +804,36 @@ static uint32_t rd_u32_off(const uint8_t *win, uint32_t field_off) {
     return v;
 }
 
+static uint32_t xom_probe_pending_delta(uint32_t pid, uint64_t mgr,
+                                        uint32_t out_w, uint32_t out_h) {
+    uint32_t probe_d = XOM_GFX_PENDING_DELTA;
+    uint32_t p_tail[4]; /* OutW (+0), OutH (+4), pad (+8), TargetFPS (+12) */
+    if (g_io.read_mem(pid, mgr + XOM_GFX_OFF_OUT_W + probe_d,
+                      (uint8_t *)p_tail, sizeof(p_tail)) == 0 &&
+        p_tail[0] == out_w && p_tail[1] == out_h &&
+        p_tail[3] >= 30u && p_tail[3] <= 120u)
+        return probe_d;
+    for (probe_d = 0x0600u; probe_d <= 0x0800u; probe_d += 8u) {
+        if (probe_d == XOM_GFX_PENDING_DELTA)
+            continue;
+        if (g_io.read_mem(pid, mgr + XOM_GFX_OFF_OUT_W + probe_d,
+                          (uint8_t *)p_tail, sizeof(p_tail)) == 0 &&
+            p_tail[0] == out_w && p_tail[1] == out_h &&
+            p_tail[3] >= 30u && p_tail[3] <= 120u)
+            return probe_d;
+    }
+    return 0u;
+}
+
 static int xom_validate_gfx_mgr(uint32_t pid, uint64_t base, uint64_t p1,
-                                uint64_t *out_mgr, struct xom_gfx_stock *out_stock) {
+                                uint64_t *out_mgr, uint32_t *out_pending_delta,
+                                struct xom_gfx_stock *out_stock) {
     const struct vt_build_profile *prof = vt_profile_get();
     uint64_t mgr = 0xa5a5a5a5a5a5a5a5ull;
     uint8_t win[XOM_GFX_WIN_SIZE];
     uint8_t flags[4];
     uint32_t out_w, out_h, fps, shad, fsr, gi, refl, bvh, soft, vol_l, vol_r;
+    uint32_t pending_delta = 0u;
     uint8_t mb, rt_lod, rt_shad;
     float lod = 0.0f;
 
@@ -859,7 +884,13 @@ static int xom_validate_gfx_mgr(uint32_t pid, uint64_t base, uint64_t p1,
     if (flags[0] > 1u || flags[3] > 1u)
         return 0;
 
+    /* Verify m_PendingSettings (+0xea8 -> delta +0x6a0 from m_AppliedSettings +0x808).
+     * ApplySettings(mgr, &mgr->m_PendingSettings, 0) copies m_PendingSettings over
+     * m_AppliedSettings before applying, so writes MUST target m_PendingSettings! */
+    pending_delta = xom_probe_pending_delta(pid, mgr, out_w, out_h);
+
     if (out_mgr) *out_mgr = mgr;
+    if (out_pending_delta) *out_pending_delta = pending_delta;
     if (out_stock) {
         out_stock->shad        = shad;
         out_stock->fsr         = fsr;
@@ -887,6 +918,7 @@ static uint32_t xom_pro_fsr_tier(uint32_t res_pct, uint32_t stock_fsr) {
 
 static int xom_scan_gfx_mgr_range(uint32_t pid, uint64_t base, uint32_t lo, uint32_t hi,
                                   uint32_t *out_rva, uint64_t *out_mgr,
+                                  uint32_t *out_pending_delta,
                                   struct xom_gfx_stock *out_stock) {
     uint64_t qbuf[512]; /* 4 KB page-aligned chunks */
     uint32_t cur = lo & ~7u;
@@ -909,7 +941,7 @@ static int xom_scan_gfx_mgr_range(uint32_t pid, uint64_t base, uint32_t lo, uint
                 if (g_io.is_rw_va && !g_io.is_rw_va(pid, cand, 16u))
                     continue;
                 probes++;
-                if (xom_validate_gfx_mgr(pid, base, cand, out_mgr, out_stock)) {
+                if (xom_validate_gfx_mgr(pid, base, cand, out_mgr, out_pending_delta, out_stock)) {
                     *out_rva = cur + i * 8u;
                     return 1;
                 }
@@ -931,7 +963,7 @@ static int xom_gfx_any_requested(const struct vt_state *st) {
 
 /* Universal XOM read-only snapshot of g_TargetFrameTimeUs candidates in verified
  * rw- .bss before CSettingsManager::ApplySettings runs. On both 01.002 & 01.003:
- *   fwTimer - g_TargetFrameTimeUs ≈ 0x3acab0 (within 176 bytes across builds)
+ *   CSettingsManager* - g_TargetFrameTimeUs ≈ 0x3b1348 (within 176 bytes across builds)
  *   g_applied_framelock - g_TargetFrameTimeUs == +0x10b4 (value 1..4) */
 static void xom_snapshot_ft_cands(uint32_t pid, uint64_t base,
                                   uint32_t cur_mgr_fps, uint32_t want_fps) {
@@ -940,7 +972,7 @@ static void xom_snapshot_ft_cands(uint32_t pid, uint64_t base,
 
     g_xom_ft_cand_n = 0u;
     g_xom_ft_want_us = 0u;
-    if (!g_xom_bss_bounds_set || g_xom_fwtimer_rva <= 0x003d0000u)
+    if (!g_xom_bss_bounds_set)
         return;
     if (cur_mgr_fps < 30u || cur_mgr_fps > 120u || cur_mgr_fps == want_fps)
         return;
@@ -949,7 +981,12 @@ static void xom_snapshot_ft_cands(uint32_t pid, uint64_t base,
     if (old_us == want_us)
         return;
 
-    center = g_xom_fwtimer_rva - 0x003acab0u;
+    if (g_xom_gfx_ptr_rva > 0x003d0000u)
+        center = g_xom_gfx_ptr_rva - 0x003b1348u;
+    else if (g_xom_fwtimer_rva > 0x003d0000u)
+        center = g_xom_fwtimer_rva - 0x003acab0u;
+    else
+        return;
     lo = (center > 0x00010000u) ? ((center - 0x00010000u) & ~0xfffu) : 0u;
     hi = (center + 0x00010000u) & ~0xfffu;
     if (lo < g_xom_bss_lo) lo = (g_xom_bss_lo + 3u) & ~3u;
@@ -1012,6 +1049,7 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
     if (g_xom_gfx_ptr_rva == 0u) {
         uint32_t hit_rva = 0u;
         uint64_t hit_mgr = 0ull;
+        uint32_t hit_pending_delta = XOM_GFX_PENDING_DELTA;
         struct xom_gfx_stock stock;
         if (g_xom_gfx_scan_ms != 0u && now - g_xom_gfx_scan_ms < 1000u)
             return;
@@ -1024,7 +1062,7 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
             if (in_bounds &&
                 g_io.read_mem(pid, base + prof->settings_mgr_ptr_rva,
                               (uint8_t *)&p1, 8u) == 0 &&
-                xom_validate_gfx_mgr(pid, base, p1, &hit_mgr, &stock)) {
+                xom_validate_gfx_mgr(pid, base, p1, &hit_mgr, &hit_pending_delta, &stock)) {
                 hit_rva = prof->settings_mgr_ptr_rva;
             }
         }
@@ -1040,7 +1078,7 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
             }
             if (in_bounds &&
                 g_io.read_mem(pid, base + near_rva, (uint8_t *)&p1, 8u) == 0 &&
-                xom_validate_gfx_mgr(pid, base, p1, &hit_mgr, &stock)) {
+                xom_validate_gfx_mgr(pid, base, p1, &hit_mgr, &hit_pending_delta, &stock)) {
                 hit_rva = near_rva;
             }
         }
@@ -1059,8 +1097,8 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                                    ? (prof->settings_mgr_hint_rva - 0x200u) : lo;
                     tight_hi = (prof->settings_mgr_hint_rva + 0x200u < hi)
                                    ? (prof->settings_mgr_hint_rva + 0x200u) : hi;
-                    if (!xom_scan_gfx_mgr_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_mgr, &stock))
-                        xom_scan_gfx_mgr_range(pid, base, lo, hi, &hit_rva, &hit_mgr, &stock);
+                    if (!xom_scan_gfx_mgr_range(pid, base, tight_lo, tight_hi, &hit_rva, &hit_mgr, &hit_pending_delta, &stock))
+                        xom_scan_gfx_mgr_range(pid, base, lo, hi, &hit_rva, &hit_mgr, &hit_pending_delta, &stock);
                 } else {
                     /* Universal XOM: search outward +/-32 KB around fwTimer+0x4890 (upper half
                      * first so slight shifts or an earlier fwTimer struct never miss CSettingsManager*). */
@@ -1069,8 +1107,8 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                     uint32_t up_hi = (anchor + 0x8000u < hi) ? (anchor + 0x8000u) : hi;
                     uint32_t dn_lo = (anchor > lo + 0x8000u) ? (anchor - 0x8000u) : lo;
                     uint32_t dn_hi = (anchor < hi) ? anchor : hi;
-                    if (!xom_scan_gfx_mgr_range(pid, base, up_lo, up_hi, &hit_rva, &hit_mgr, &stock))
-                        xom_scan_gfx_mgr_range(pid, base, dn_lo, dn_hi, &hit_rva, &hit_mgr, &stock);
+                    if (!xom_scan_gfx_mgr_range(pid, base, up_lo, up_hi, &hit_rva, &hit_mgr, &hit_pending_delta, &stock))
+                        xom_scan_gfx_mgr_range(pid, base, dn_lo, dn_hi, &hit_rva, &hit_mgr, &hit_pending_delta, &stock);
                 }
             }
         }
@@ -1087,13 +1125,14 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                         near_rva, (unsigned long long)p1, p1_rw, (unsigned long long)mgr, m_rw);
         }
         if (hit_rva != 0u) {
-            g_xom_gfx_ptr_rva = hit_rva;
-            g_xom_gfx_mgr_va  = hit_mgr;
-            g_xom_gfx_stock   = stock;
+            g_xom_gfx_ptr_rva       = hit_rva;
+            g_xom_gfx_mgr_va        = hit_mgr;
+            g_xom_gfx_pending_delta = hit_pending_delta;
+            g_xom_gfx_stock         = stock;
             if (g_io.log_fn) {
-                g_io.log_fn("OK", "xom: CSettingsManager locked @ 0x%x -> mgr 0x%llx "
-                            "(stock: fps=%u mb=%u lod=%.2f fsr=%u shad=%u soft=%u rt=%u/%u refl=%u vol=%u/%u bvh=%u gi=%u)",
-                            hit_rva, (unsigned long long)hit_mgr,
+                g_io.log_fn("OK", "xom: CSettingsManager locked @ 0x%x -> mgr 0x%llx (pending=+0x%x, "
+                            "stock: fps=%u mb=%u lod=%.2f fsr=%u shad=%u soft=%u rt=%u/%u refl=%u vol=%u/%u bvh=%u gi=%u)",
+                            hit_rva, (unsigned long long)hit_mgr, hit_pending_delta,
                             stock.fps, (unsigned)stock.mb, (double)stock.lod,
                             stock.fsr, stock.shad, stock.soft,
                             (unsigned)stock.rt_shad, (unsigned)stock.rt_lod_shad,
@@ -1114,9 +1153,12 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
         uint8_t flag_after = 0xffu;
         if (g_io.read_mem(pid, g_xom_gfx_mgr_va + XOM_GFX_OFF_REAPPLY, &flag_after, 1u) == 0) {
             if (flag_after == 0u) {
+                uint32_t applied_fps = 0u;
                 g_xom_gfx_reapply_check = 0;
+                g_io.read_mem(pid, g_xom_gfx_mgr_va + XOM_GFX_OFF_FPS, (uint8_t *)&applied_fps, 4u);
                 if (g_io.log_fn)
-                    g_io.log_fn("INFO", "xom: ApplySettings flag_after=0 (consumed by game)");
+                    g_io.log_fn("INFO", "xom: ApplySettings flag_after=0 (consumed by game, applied_fps=%u)",
+                                applied_fps);
                 if (univ_xom && g_xom_dyn_ft_us_rva == 0u && g_xom_ft_cand_n > 0u) {
                     uint32_t i, match_rva = 0u, matches = 0u;
                     for (i = 0u; i < g_xom_ft_cand_n; i++) {
@@ -1254,21 +1296,42 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
             xom_snapshot_ft_cands(pid, base, cur_mgr_fps, want_fps);
         }
 
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_SHAD,    (const uint8_t *)&want_shad, 4u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_SOFT,    (const uint8_t *)&want_soft, 4u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_RT_LOD,  &want_rt_lod, 1u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_RT_SHAD, &want_rt_shad, 1u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_REFL,    (const uint8_t *)&want_refl, 4u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_VOL_L,   (const uint8_t *)&want_vol_l, 4u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_VOL_R,   (const uint8_t *)&want_vol_r, 4u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_BVH,     (const uint8_t *)&want_bvh, 4u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_GI,      (const uint8_t *)&want_gi, 4u);
-        if (st->is_pro)
-            xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_FSR, (const uint8_t *)&want_fsr, 4u);
-        /* Keep FPS cap, Motion Blur, and LOD Scale aligned before ApplySettings runs */
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_FPS,     (const uint8_t *)&want_fps, 4u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_MB,      &want_mb, 1u);
-        xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_LOD,     (const uint8_t *)&want_lod, 4u);
+        /* Verify m_PendingSettings delta before writing (never write blindly if layout shifted) */
+        if (g_xom_gfx_pending_delta == 0u) {
+            uint32_t wh[2] = { 0u, 0u };
+            if (g_io.read_mem(pid, cur_mgr + XOM_GFX_OFF_OUT_W, (uint8_t *)wh, sizeof(wh)) == 0)
+                g_xom_gfx_pending_delta = xom_probe_pending_delta(pid, cur_mgr, wh[0], wh[1]);
+            if (g_xom_gfx_pending_delta == 0u) {
+                if (g_xom_gfx_fail_cnt == 0 && g_io.log_fn)
+                    g_io.log_fn("WARN", "xom: m_PendingSettings not verified; skipping ApplySettings for safety");
+                if (++g_xom_gfx_fail_cnt >= 4) {
+                    g_xom_gfx_dirty = 0;
+                    g_xom_gfx_fail_cnt = 0;
+                }
+                return;
+            }
+        }
+
+        /* Write to m_PendingSettings (cur_mgr + pending_delta, +0xea8 base) so ApplySettings
+         * diffs against m_AppliedSettings (+0x808), copies pending -> applied, and updates
+         * FPS cap, fwTimer 1.0x floor, Motion Blur, LOD, PSSR, and all graphics subsystems! */
+        {
+            uint64_t dst = cur_mgr + g_xom_gfx_pending_delta;
+            xom_write_mem(pid, dst + XOM_GFX_OFF_SHAD,    (const uint8_t *)&want_shad, 4u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_SOFT,    (const uint8_t *)&want_soft, 4u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_RT_LOD,  &want_rt_lod, 1u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_RT_SHAD, &want_rt_shad, 1u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_REFL,    (const uint8_t *)&want_refl, 4u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_VOL_L,   (const uint8_t *)&want_vol_l, 4u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_VOL_R,   (const uint8_t *)&want_vol_r, 4u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_BVH,     (const uint8_t *)&want_bvh, 4u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_GI,      (const uint8_t *)&want_gi, 4u);
+            if (st->is_pro)
+                xom_write_mem(pid, dst + XOM_GFX_OFF_FSR, (const uint8_t *)&want_fsr, 4u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_FPS,     (const uint8_t *)&want_fps, 4u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_MB,      &want_mb, 1u);
+            xom_write_mem(pid, dst + XOM_GFX_OFF_LOD,     (const uint8_t *)&want_lod, 4u);
+        }
 
         if (xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_REAPPLY, &one, 1u) == 0) {
             g_xom_gfx_dirty = 0;
@@ -1741,6 +1804,7 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_reject_n        = 0u;
     g_xom_gfx_ptr_rva     = 0u;
     g_xom_gfx_mgr_va      = 0ull;
+    g_xom_gfx_pending_delta = 0u;
     memset(&g_xom_gfx_stock, 0, sizeof(g_xom_gfx_stock));
     g_xom_last_gfx_cfg.low_shadows     = g_st.cfg.low_shadows;
     g_xom_last_gfx_cfg.low_reflections = g_st.cfg.low_reflections;
@@ -1849,6 +1913,7 @@ void vt_bridge_detach(void) {
     g_xom_reject_n        = 0u;
     g_xom_gfx_ptr_rva     = 0u;
     g_xom_gfx_mgr_va      = 0ull;
+    g_xom_gfx_pending_delta = 0u;
     memset(&g_xom_gfx_stock, 0, sizeof(g_xom_gfx_stock));
     memset(&g_xom_last_gfx_cfg, 0, sizeof(g_xom_last_gfx_cfg));
     g_xom_gfx_scan_ms     = 0;
