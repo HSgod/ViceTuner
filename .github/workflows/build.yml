@@ -62,6 +62,9 @@ jobs:
             -lm -o /tmp/test_hardening
           /tmp/test_hardening
 
+      - name: Run Web UI diagnostics tests
+        run: node --test src/tests/test_diagnostics.cjs
+
       - name: Build ELF payload
         env:
           LLVM_CONFIG: /usr/bin/llvm-config-18

@@ -545,9 +545,25 @@ function attachMessage(error){
     default:return error?'Could not attach to GTA VI. See the system log.':'';
   }
 }
-async function loadDiag(){
+let diagRequest=0, retryDiag=false;
+function sessionMode(attached,xom,error){
+  return attached?(xom?'xom':'full'):(error||'waiting');
+}
+async function loadDiag(manual=false){
+  const request=++diagRequest;
+  retryDiag=false;
   try{
-    const d=await fetch('/api/diagnostics?dry_run=1').then(r=>r.json());
+    // A terminal failure is fully described by status. No dry run is needed.
+    let d={attached:0,attach_error:state.attachError};
+    if(manual||!state.attachError){
+      const response=await fetch('/api/diagnostics?dry_run=1');
+      if(!response.ok)throw Error('Diagnostics unavailable');
+      d=await response.json();
+      if(request!==diagRequest)return;
+      if((d.attached!==0&&d.attached!==1)||
+         (state.session&&sessionMode(d.attached,d.xom_mode,d.attach_error)!==state.session))
+        throw Error('Inconsistent diagnostics');
+    }
     const h=d.hooks||{};
     const dryTxt=!d.attached?'Waiting':(d.xom_mode?(d.dry_ok===1?'Data-Only OK':'Read Err'):(d.dry_ok===1?'Pass':'Mismatch'));
     const dryCls=!d.attached?'':(d.dry_ok===1?'d-ok':'d-warn');
@@ -567,9 +583,15 @@ async function loadDiag(){
       ['Compat Flags',d.compat_flags?('0x'+d.compat_flags.toString(16)):'Clean',d.compat_flags?'d-warn':'d-ok']
     ];
     document.getElementById('diagGrid').innerHTML=items.map(x=>'<div class="d-item '+x[2]+'">'+x[0]+'<b>'+x[1]+'</b></div>').join('');
-  }catch(e){}
+    if(manual)toast('Diagnostics refreshed');
+  }catch(e){
+    if(request!==diagRequest)return;
+    retryDiag=true;
+    if(!state.attachError)document.getElementById('diagGrid').textContent='Diagnostics unavailable. Retrying…';
+    if(manual)toast('Diagnostics refresh failed');
+  }
 }
-document.getElementById('btnRefDiag').onclick=()=>loadDiag().then(()=>toast('Diagnostics refreshed'));
+document.getElementById('btnRefDiag').onclick=()=>loadDiag(true);
 document.getElementById('btnSaveCfg').onclick=()=>saveCfg('Saved to /data/vicetuner/config.txt');
 document.getElementById('btnResetCfg').onclick=async()=>{
   Object.assign(state.config,{fps:60,fg:0,fg_mode:1,fg_enhanced_hud:0,fg_sharpness:0,fg_depth_fx:0,fg_dof_focus:50,reflex:0,atw:1,lfc:0,shortcuts:1,skip_intro:0,drs:0,refresh_hz:0,res_pct:50,output_res:0,close_fix:0,weather_fix:0,auto_fps:0,low_shadows:0,low_reflections:0,low_volumetric:0,low_bvh:0,lod_scale:0,motion_blur:1,pro_highres:0,base_highres:0,pro_rt_half:0,pro_taa2u:0});
@@ -595,9 +617,18 @@ document.getElementById('btnImpCfg').onclick=async()=>{
   if(n>0){renderAllCfg();await saveCfg('Imported '+n+' setting(s)');}else toast('No valid config keys found');
 };
 
+let statusRequest=0, appliedStatus=0, fullPending=0;
 async function loadStatus(full=true){
+  const request=++statusRequest;
+  if(full)fullPending=request;
   try{
-    const j=await fetch('/api/status').then(r=>r.json());
+    const response=await fetch('/api/status');
+    if(!response.ok)return;
+    const j=await response.json();
+    if(request<=appliedStatus||(j.game_attached!==0&&j.game_attached!==1))return;
+    appliedStatus=request;
+    // Every status response carries the full config, even if a poll arrived first.
+    full=fullPending!==0&&request>=fullPending;
     document.getElementById('ver').textContent='v'+j.version;
     const badFormat=!!(j.game_attached && j.config && j.config.fg && (j.fg_reg_state & 128));
     const fgAct=j.game_attached&&j.config&&j.config.fg===1&&(j.fg_reg_state&8)&&!badFormat&&j.fg_flips>0;
@@ -632,13 +663,21 @@ async function loadStatus(full=true){
     const vrrOn=typeof j.vrr_on==='number'?j.vrr_on:-1;
     const xomN=xom?1:0;
     if(noFg!==state.no_fg||vrrOn!==state.vrr_on||xomN!==state.xom_mode){state.no_fg=noFg;state.vrr_on=vrrOn;state.xom_mode=xomN;if(!full)renderAllCfg();}
-    const session=j.game_attached?(xom?'xom':'full'):(j.attach_error||'waiting');
-    if(session!==state.session && state.tab===3)loadDiag();
-    state.session=session;
+    const session=sessionMode(j.game_attached,xom,j.attach_error);
+    if(session!==state.session||j.pid!==state.pid){
+      ++diagRequest; // Invalidate pending responses even when System is hidden.
+      state.session=session;
+      state.pid=j.pid;
+      state.attachError=j.game_attached?'':j.attach_error;
+      document.getElementById('diagGrid').textContent='Loading diagnostics…';
+      retryDiag=true;
+    }
+    if(retryDiag && state.tab===3)loadDiag();
     if(full){
       state.preset=j.preset;state.sliders=j.sliders;state.config=j.config;state.is_pro=j.is_pro?1:0;
       state.camera=j.camera||state.camera;state.lod_lock=j.lod_lock||0;state.sky_fix=j.sky_fix||0;state.quality_lock=j.quality_lock||0;state.vrr_on=vrrOn;state.xom_mode=xomN;
       renderAllCfg();renderVis();renderSliders();renderCam();
+      fullPending=0;
     }
   }catch(e){}
 }

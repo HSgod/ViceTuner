@@ -179,6 +179,8 @@ static int ctx_matches_site_fuzzy(const uint8_t cur[64], const struct patch_site
     return cur[CTX_OFF] == s->ctx[CTX_OFF] && cur[CTX_OFF + 1u] == s->ctx[CTX_OFF + 1u];
 }
 
+#define READ_SENTINEL 0x5au
+
 /* Checked memory read: pre-fills out with a sentinel and double-reads with a
  * second sentinel if untouched. Detects FW 14.xx XOM (execute-only) segments
  * where mdbg_copyout() returns 0 without copying any bytes (-2 = XOM untouched). */
@@ -187,13 +189,13 @@ static int proc_read_checked(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t
     int all_a = 1;
     if (!out || len == 0u)
         return -1;
-    memset(out, 0x5a, len);
+    memset(out, READ_SENTINEL, len);
     if (proc_read(pid, addr, out, len)) {
         memset(out, 0, len);
         return -1;
     }
     for (i = 0; i < len; i++) {
-        if (out[i] != 0x5au) {
+        if (out[i] != READ_SENTINEL) {
             all_a = 0;
             break;
         }
@@ -447,6 +449,12 @@ static void xom_log_vtable_diagnostics(uint32_t pid, uint64_t base) {
     }
 }
 
+/* Only for reporting a mismatch. The read API has no byte count, so even a
+ * legitimate sentinel byte is ambiguous. Do not change profile acceptance. */
+static int unambiguous_sample(uint64_t value) {
+    return value != 0 && !memchr(&value, READ_SENTINEL, sizeof(value));
+}
+
 /* Safe XOM profile verification: identifies the GTA VI build purely from
  * relocated upscaler vtable pointers in .data.rel.ro (r--), never reading .text.
  * Returns: 1 = matched, 0 = complete samples but no match, -1 = inconclusive.
@@ -454,7 +462,7 @@ static void xom_log_vtable_diagnostics(uint32_t pid, uint64_t base) {
  * zero slots alone cannot establish that the build is unsupported. */
 static int verify_gtavi_xom_vtables(uint32_t pid, uint64_t base) {
     unsigned tries, any_nonzero_mismatches = 0u;
-    int saw_complete_round = 0;
+    unsigned complete_streak = 0;
     size_t pi, nprof = vt_profile_count();
     for (tries = 1; tries <= RESOLVE_TRIES; tries++) {
         int any_nonzero = 0;
@@ -473,19 +481,19 @@ static int verify_gtavi_xom_vtables(uint32_t pid, uint64_t base) {
                 vt_profile_set(prof);
                 return 1;
             }
-            if (vt0 != 0ull && vt1 != 0ull)
+            if (unambiguous_sample(vt0) && unambiguous_sample(vt1))
                 complete++;
             if (vt0 != 0ull || vt1 != 0ull)
                 any_nonzero = 1;
         }
-        if (complete != 0 && complete == nprof)
-            saw_complete_round = 1;
+        /* A lone early observation cannot outweigh subsequent read failures. */
+        complete_streak = complete && complete == nprof ? complete_streak + 1u : 0u;
         if (any_nonzero && ++any_nonzero_mismatches >= 15u)
             break;
         usleep(RESOLVE_USEC);
     }
     xom_log_vtable_diagnostics(pid, base);
-    return saw_complete_round ? 0 : -1;
+    return complete_streak >= 2u ? 0 : -1;
 }
 
 static int apply_site(uint32_t pid, uint64_t base, const struct patch_site *s,

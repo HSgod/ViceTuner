@@ -21,9 +21,10 @@
 #include <assert.h>
 #include <math.h>
 
-enum sample { NO_MATCH, ZERO, READ_ERROR, PARTIAL, NO_COPY, BLOCKED_DATA };
+enum sample { NO_MATCH, ZERO, READ_ERROR, ZERO_SLOT, NO_COPY, BLOCKED_DATA,
+              SHORT_COPY, ONE_GOOD_ROUND, LATE_RECOVERY, AMBIGUOUS_BYTE };
 static enum sample sample_kind;
-static unsigned writes, samples;
+static unsigned writes, samples, copied;
 static const uint64_t fake_base = 0x10000000ull;
 
 int mock_base(uint32_t pid, uint64_t *base) {
@@ -41,9 +42,16 @@ int mock_read(uint32_t pid, uint64_t addr, uint8_t *out, uint32_t len) {
     samples++;
     if (sample_kind == READ_ERROR) return -1;
     if (sample_kind == NO_COPY) return 0;
+    if (sample_kind == SHORT_COPY) {
+        memset(out, 1, copied); /* success with only a prefix copied */
+        return 0;
+    }
+    if (sample_kind == ONE_GOOD_ROUND && samples > 2 * vt_profile_count()) return -1;
+    if (sample_kind == LATE_RECOVERY && samples <= 2 * vt_profile_count()) return -1;
     uint64_t value = 1;
     const struct vt_build_profile *p = vt_profile_by_index(0);
-    if (sample_kind == ZERO || (sample_kind == PARTIAL &&
+    if (sample_kind == AMBIGUOUS_BYTE) value = 0x5a01;
+    if (sample_kind == ZERO || (sample_kind == ZERO_SLOT &&
         addr == fake_base + p->pssr_exec_vtable_rva))
         value = 0;
     if (sample_kind == BLOCKED_DATA) {
@@ -73,8 +81,12 @@ static void test_rejected_sessions(void) {
         {NO_MATCH, VT_ATTACH_XOM_MISMATCH},
         {ZERO, VT_ATTACH_XOM_INCONCLUSIVE},
         {READ_ERROR, VT_ATTACH_XOM_INCONCLUSIVE},
-        {PARTIAL, VT_ATTACH_XOM_INCONCLUSIVE},
+        {ZERO_SLOT, VT_ATTACH_XOM_INCONCLUSIVE},
         {NO_COPY, VT_ATTACH_XOM_INCONCLUSIVE},
+        {SHORT_COPY, VT_ATTACH_XOM_INCONCLUSIVE},
+        {ONE_GOOD_ROUND, VT_ATTACH_XOM_INCONCLUSIVE},
+        {LATE_RECOVERY, VT_ATTACH_XOM_MISMATCH},
+        {AMBIGUOUS_BYTE, VT_ATTACH_XOM_INCONCLUSIVE},
         {BLOCKED_DATA, VT_ATTACH_XOM_DATA_UNSAFE}
     };
     const struct vt_build_profile *saved = vt_profile_get();
@@ -83,11 +95,14 @@ static void test_rejected_sessions(void) {
         int frozen = 0;
         enum vt_attach_error error = VT_ATTACH_NONE;
         sample_kind = cases[i].kind;
-        samples = writes = 0;
-        build_patches(&pb);
-        assert(patch_gtavi_session(42, "TEST", 0, &frozen, &pb, &error) == EXIT_NO_TARGET);
-        assert(error == cases[i].expected);
-        assert(samples > 0 && writes == 0 && g_xom_mode == 0);
+        unsigned lengths = sample_kind == SHORT_COPY ? sizeof(uint64_t) - 1u : 1u;
+        for (copied = 1; copied <= lengths; ++copied) {
+            samples = writes = 0;
+            build_patches(&pb);
+            assert(patch_gtavi_session(42, "TEST", 0, &frozen, &pb, &error) == EXIT_NO_TARGET);
+            assert(error == cases[i].expected);
+            assert(samples > 0 && writes == 0 && g_xom_mode == 0);
+        }
     }
     vt_profile_set(saved);
 }
