@@ -244,3 +244,36 @@ int ptwalk_write(uint32_t pid, uint64_t va, const void *src, uint64_t len) {
 int ptwalk_write_rw_only(uint32_t pid, uint64_t va, const void *src, uint64_t len) {
     return ptwalk_write_impl(pid, va, src, len, 1);
 }
+
+int ptwalk_read_pte(uint32_t pid, uint64_t va, uint64_t *out_pte) {
+    if ((int32_t)pid <= 0 || !out_pte)
+        return PTWALK_RESOLVE_FAILED;
+    *out_pte = 0;
+    if (ptw_discover() != 1) return PTWALK_RESOLVE_FAILED;
+
+    intptr_t kproc = kernel_get_proc((pid_t)pid);
+    if (!kproc) return PTWALK_RESOLVE_FAILED;
+
+    uint64_t vmspace = 0;
+    if (kernel_copyout((intptr_t)(kproc + KERNEL_OFFSET_PROC_P_VMSPACE),
+                       &vmspace, 8) != 0 || !vmspace)
+        return PTWALK_RESOLVE_FAILED;
+
+    uint64_t pair[2];
+    if (kernel_copyout((intptr_t)(vmspace + g_ptw_pmap_off), pair,
+                       sizeof(pair)) != 0)
+        return PTWALK_RESOLVE_FAILED;
+
+    uint64_t cr3 = pair[1];
+    if (cr3 == 0 || (cr3 & 0xFFF) || cr3 >= PTW_PHYS_BOUND)
+        return PTWALK_RESOLVE_FAILED;
+    if (pair[0] - cr3 != g_ptw_dmap)
+        return PTWALK_RESOLVE_FAILED;
+
+    uint64_t e = 0;
+    int lvl = -1, rw_usr = 0;
+    if (ptw_walk_leaf(g_ptw_dmap, cr3, va, &e, &lvl, &rw_usr) != 0)
+        return PTWALK_RESOLVE_FAILED;
+    *out_pte = e;
+    return PTWALK_OK;
+}

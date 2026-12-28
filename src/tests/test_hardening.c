@@ -22,9 +22,16 @@
 #include "vt_mediatile.h"
 #include "vt_timecycle.h"
 
-/* Pull in fg_host.c under HOST_TEST so its pure & proc_io-based helpers are
- * exercised directly under ASan/UBSan without altering CI link flags. */
+/* Pull in fg_host.c & fg_xom_probe.c under HOST_TEST so their pure & proc_io-based
+ * helpers are exercised directly under ASan/UBSan without altering CI link flags. */
 #include "fg_host.c"
+#include "fg_xom_probe.c"
+
+static int g_xom_fg_probe_calls = 0;
+static void vt_mock_xom_fg_probe(uint32_t pid, uint64_t base) {
+    (void)pid; (void)base;
+    g_xom_fg_probe_calls++;
+}
 
 extern int      vt_bridge_pause120_active(void);
 extern uint32_t vt_pack_fg_pp_flags(const struct vt_config *cfg);
@@ -1304,11 +1311,13 @@ static void test_xom_data_only_mode(void) {
     g_vgame.lod_scale = 1.0f;
 
     memset(&io, 0, sizeof(io));
-    io.read_mem     = vt_mock_read;
-    io.write_mem    = vt_mock_write;
-    io.write_rw_mem = vt_mock_write_rw;
-    io.is_rw_va     = vt_mock_is_rw_va;
-    io.on_cfg_change = vt_mock_on_cfg_change;
+    io.read_mem        = vt_mock_read;
+    io.write_mem       = vt_mock_write;
+    io.write_rw_mem    = vt_mock_write_rw;
+    io.is_rw_va        = vt_mock_is_rw_va;
+    io.on_cfg_change   = vt_mock_on_cfg_change;
+    io.xom_fg_probe_fn = vt_mock_xom_fg_probe;
+    g_xom_fg_probe_calls = 0;
     g_web_start_rc = 1;
     g_captured_vt_state = NULL;
     vt_bridge_init(&io, &cfg, NULL, 0);
@@ -1854,6 +1863,24 @@ static void test_xom_data_only_mode(void) {
         assert(g_vgame.text_accesses == 0);
         assert(g_vgame.dmap_write_calls == 0);
         assert(g_vgame.rw_write_calls > 0);
+
+        /* Retail XO FG probe gating: MUST NOT fire when fg==0; fires ONCE when fg==1 & fc>=300 */
+        assert(g_xom_fg_probe_calls == 0);
+        g_captured_vt_state->cfg.fg = 1u;
+        vt_bridge_poll(0);
+        assert(g_xom_fg_probe_calls == 1);
+        vt_bridge_poll(0);
+        assert(g_xom_fg_probe_calls == 1); /* strictly one-shot per attach */
+        g_captured_vt_state->cfg.fg = 0u;
+        {
+            uint8_t dummy[24];
+            uint64_t m = FG_XOM_PROBE_BASE_MAGIC, dst = 0x200044000ull, rb = 0;
+            memset(dummy, 0x90, sizeof(dummy));
+            memcpy(dummy + 6, &m, 8u);
+            assert(fg_xom_probe_patch_magic(dummy, sizeof(dummy), dst) == 1);
+            memcpy(&rb, dummy + 6, 8u);
+            assert(rb == dst);
+        }
     }
 
     /* Persistent camera FOV & Aspect Ratio config save/load/clamp check */

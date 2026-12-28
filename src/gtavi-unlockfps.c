@@ -44,6 +44,7 @@
 #include "ps5_sys.h"
 #include "force120_host.h"
 #include "fg_host.h"
+#include "fg_xom_probe.h"
 #include "heap_patch.h"
 #include "vt_config.h"
 
@@ -57,7 +58,7 @@ extern int vt_bridge_pause120_active(void);
 static inline int vt_bridge_pause120_active(void) { return 0; }
 #endif
 
-#define TOOL_VERSION "2.4.4"
+#define TOOL_VERSION "2.4.4-fgtest"
 
 /* Process name shown by payload managers (PLDMGR lists names ending in .elf;
  * kernel keeps at most 19 chars). */
@@ -1859,8 +1860,9 @@ int main(void) {
             .on_cfg_change = on_vt_cfg_change,
             .read_temps    = read_ps5_temps,
             .read_vrr      = read_ps5_vrr,
-            .notify_fn     = notify_raw,
-            .hook_pad_fn   = try_hook_pad_shortcut
+            .notify_fn       = notify_raw,
+            .hook_pad_fn     = try_hook_pad_shortcut,
+            .xom_fg_probe_fn = fg_xom_probe_run
         };
         struct vt_config vcfg;
         char vt_url[96] = "";

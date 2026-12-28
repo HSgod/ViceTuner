@@ -86,6 +86,7 @@ static uint32_t            g_xom_ft_cands[16];
 static uint32_t            g_xom_ft_cand_n = 0u;
 static uint32_t            g_xom_ft_want_us = 0u;
 static unsigned long       g_xom_univ_last_reapply_ms = 0;
+static int                 g_xom_fg_probe_done = 0;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
 static int                 g_sky_fix_owned = 0;
@@ -1827,6 +1828,7 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_ft_cand_n       = 0u;
     g_xom_ft_want_us      = 0u;
     g_xom_univ_last_reapply_ms = 0;
+    g_xom_fg_probe_done   = 0;
     g_last_fps_ms      = now_ms();
     /* Flush any pending debounced slider/toggle save before rebuilding SHM for the detected profile */
     if (g_cfg_save_dirty) {
@@ -1928,6 +1930,7 @@ void vt_bridge_detach(void) {
     g_xom_ft_cand_n       = 0u;
     g_xom_ft_want_us      = 0u;
     g_xom_univ_last_reapply_ms = 0;
+    g_xom_fg_probe_done   = 0;
 }
 
 void vt_bridge_poll(int timeout_ms) {
@@ -1981,6 +1984,11 @@ void vt_bridge_poll(int timeout_ms) {
             g_last_xom_ms = now;
             xom_keepalive_tick(&g_st);
             xom_gfx_tick(&g_st, now);
+        }
+        if (!g_xom_fg_probe_done && g_st.cfg.fg != 0u &&
+            g_st.shm.frame_count >= 300ull && g_io.xom_fg_probe_fn) {
+            g_xom_fg_probe_done = 1;
+            g_io.xom_fg_probe_fn((uint32_t)g_st.game_pid, g_st.game_base);
         }
         return;
     }

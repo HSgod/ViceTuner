@@ -18,3 +18,7 @@ int ptwalk_write(uint32_t pid, uint64_t va, const void *src, uint64_t len);
  * PTE_USER=1 across every page-table level (refuses XOM .text, .rodata, and
  * copy-on-write / shared zero pages with PTWALK_NOT_WRITABLE). */
 int ptwalk_write_rw_only(uint32_t pid, uint64_t va, const void *src, uint64_t len);
+
+/* Read-only leaf page-table entry lookup for diagnostics/safety gates
+ * (e.g. verifying Present=1, User=1, NX=0 before executing a newly mapped page). */
+int ptwalk_read_pte(uint32_t pid, uint64_t va, uint64_t *out_pte);
