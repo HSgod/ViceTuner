@@ -28,9 +28,15 @@
 #include "fg_xom_probe.c"
 
 static int g_xom_fg_probe_calls = 0;
+static int g_mock_proc_stopped = 0;
+static int g_mock_fail_rw_writes = 0;
 static void vt_mock_xom_fg_probe(uint32_t pid, uint64_t base) {
     (void)pid; (void)base;
     g_xom_fg_probe_calls++;
+}
+static int vt_mock_is_proc_stopped(uint32_t pid) {
+    (void)pid;
+    return g_mock_proc_stopped;
 }
 
 extern int      vt_bridge_pause120_active(void);
@@ -629,6 +635,8 @@ static int vt_mock_write_rw(uint32_t pid, uint64_t addr, const uint8_t *data, ui
     if (len > sizeof(tmp))
         return -1;
     g_vgame.rw_write_calls++;
+    if (g_mock_fail_rw_writes)
+        return -1;
     memcpy(tmp, data, len);
     return vt_mock_rw(addr, tmp, len, 1);
 }
@@ -1315,9 +1323,12 @@ static void test_xom_data_only_mode(void) {
     io.write_mem       = vt_mock_write;
     io.write_rw_mem    = vt_mock_write_rw;
     io.is_rw_va        = vt_mock_is_rw_va;
+    io.is_proc_stopped = vt_mock_is_proc_stopped;
     io.on_cfg_change   = vt_mock_on_cfg_change;
     io.xom_fg_probe_fn = vt_mock_xom_fg_probe;
     g_xom_fg_probe_calls = 0;
+    g_mock_proc_stopped = 0;
+    g_mock_fail_rw_writes = 0;
     g_web_start_rc = 1;
     g_captured_vt_state = NULL;
     vt_bridge_init(&io, &cfg, NULL, 0);
@@ -1880,6 +1891,55 @@ static void test_xom_data_only_mode(void) {
             assert(fg_xom_probe_patch_magic(dummy, sizeof(dummy), dst) == 1);
             memcpy(&rb, dummy + 6, 8u);
             assert(rb == dst);
+        }
+
+        /* Issue #146: Suspend-safety (S4/SSTOP) -> ZERO game memory reads or writes while stopped,
+         * and exponential write-failure backoff (2s) aborts tight retry loops during page-out. */
+        vt_bridge_detach();
+        vt_profile_set(vt_profile_by_index(1));
+        g_vgame.min_frame_sec = 0x3d088889u;
+        g_vgame.target_frame_sec = 0x3d088889u;
+        g_vgame.target_ft_us = 33333u;
+        g_captured_vt_state->cfg.fps = 60u;
+        vt_bridge_attach_ex(80u, MOCK_BASE, 1);
+
+        /* 1) Process enters SSTOP (Rest Mode S4): ZERO reads and ZERO writes */
+        g_mock_proc_stopped = 1;
+        g_vgame.target_ft_us = 33333u;
+        {
+            int r0 = g_vgame.read_calls, w0 = g_vgame.rw_write_calls;
+            vt_bridge_test_rewind_fps_clock(1000u);
+            vt_bridge_poll(0);
+            vt_bridge_test_rewind_fps_clock(1000u);
+            vt_bridge_poll(0);
+            assert(g_vgame.read_calls == r0);
+            assert(g_vgame.rw_write_calls == w0);
+        }
+        /* Process resumes -> resumes cleanly and restores 60 FPS */
+        g_mock_proc_stopped = 0;
+        vt_bridge_test_rewind_fps_clock(1000u);
+        vt_bridge_poll(0);
+        assert(g_vgame.target_ft_us == 16666u);
+
+        /* 2) Transient page-out write failure -> aborts tick immediately & backs off 2s */
+        g_mock_fail_rw_writes = 1;
+        g_vgame.min_frame_sec = 0x3d088889u;
+        g_vgame.target_frame_sec = 0x3d088889u;
+        g_vgame.target_ft_us = 33333u;
+        {
+            int w0 = g_vgame.rw_write_calls;
+            vt_bridge_test_rewind_fps_clock(500u);
+            vt_bridge_poll(0);
+            assert(g_vgame.rw_write_calls == w0 + 1); /* aborted after 1st failure, not 4! */
+            /* Next 250ms tick inside 2s backoff -> ZERO write attempts */
+            vt_bridge_test_rewind_fps_clock(500u);
+            vt_bridge_poll(0);
+            assert(g_vgame.rw_write_calls == w0 + 1);
+            /* Advance past 2s backoff and restore writes -> recovers cleanly */
+            g_mock_fail_rw_writes = 0;
+            vt_bridge_test_rewind_fps_clock(2500u);
+            vt_bridge_poll(0);
+            assert(g_vgame.target_ft_us == 16666u);
         }
     }
 

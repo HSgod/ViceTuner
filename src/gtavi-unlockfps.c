@@ -1854,9 +1854,10 @@ int main(void) {
         struct vt_bridge_io vio = {
             .read_mem      = proc_read,
             .write_mem     = proc_write,
-            .write_rw_mem  = proc_write_rw,
-            .is_rw_va      = proc_is_rw_va,
-            .log_fn        = logmsg,
+            .write_rw_mem    = proc_write_rw,
+            .is_rw_va        = proc_is_rw_va,
+            .is_proc_stopped = proc_is_stopped,
+            .log_fn          = logmsg,
             .on_cfg_change = on_vt_cfg_change,
             .read_temps    = read_ps5_temps,
             .read_vrr      = read_ps5_vrr,

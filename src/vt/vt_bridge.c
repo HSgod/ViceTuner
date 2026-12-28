@@ -87,6 +87,10 @@ static uint32_t            g_xom_ft_cand_n = 0u;
 static uint32_t            g_xom_ft_want_us = 0u;
 static unsigned long       g_xom_univ_last_reapply_ms = 0;
 static int                 g_xom_fg_probe_done = 0;
+static int                 g_proc_suspended = 0;
+static unsigned long       g_suspend_quiet_until_ms = 0;
+static unsigned long       g_xom_write_backoff_until_ms = 0;
+static uint32_t            g_xom_write_fail_streak = 0;
 static int                 g_cfg_save_dirty = 0;
 static unsigned long       g_cfg_save_due_ms = 0;
 static int                 g_sky_fix_owned = 0;
@@ -426,10 +430,27 @@ static void xom_apply_lod_now(struct vt_state *st) {
     }
 }
 
+/* Track consecutive XOM write failures and apply exponential backoff (2s -> 5s -> 10s)
+ * so suspend-to-disk (S4) page-outs never trigger a tight retry loop (#146). */
+static void xom_note_write_result(int rc, unsigned long now) {
+    if (rc == 0) {
+        g_xom_write_fail_streak = 0u;
+        g_xom_write_backoff_until_ms = 0ul;
+        return;
+    }
+    if (g_xom_write_fail_streak < 3u)
+        g_xom_write_fail_streak++;
+    {
+        unsigned long delay = (g_xom_write_fail_streak == 1u) ? 2000ul
+                            : ((g_xom_write_fail_streak == 2u) ? 5000ul : 10000ul);
+        g_xom_write_backoff_until_ms = now + delay;
+    }
+}
+
 /* Safe XOM Data-Only keepalive (FW 14.xx retail without kstuff):
  * Touches ONLY verified rw- data globals (never .text or executable caves).
- * Uses COW-safe mdbg_copyin() via write_rw_mem (never DMAP / ptwalk_write). */
-static void xom_keepalive_tick(struct vt_state *st) {
+ * Uses COW-safe mdbg_copyin() / ptwalk_write_rw_only() via write_rw_mem. */
+static void xom_keepalive_tick(struct vt_state *st, unsigned long now) {
     const struct vt_build_profile *prof = vt_profile_get();
     uint32_t pid, want_fps, want_us, cur_us = 0u, cur_f = 0u;
     uint32_t floor_bits = 0x39aec33eu; /* 1/3000s (1.0x speed) */
@@ -437,7 +458,9 @@ static void xom_keepalive_tick(struct vt_state *st) {
     uint64_t base;
 
     if (!st->game_attached || !st->xom_mode || !g_io.read_mem ||
-        !(g_io.write_rw_mem || g_io.write_mem))
+        !(g_io.write_rw_mem || g_io.write_mem) || g_proc_suspended)
+        return;
+    if (g_xom_write_backoff_until_ms != 0ul && now < g_xom_write_backoff_until_ms)
         return;
     pid = (uint32_t)st->game_pid;
     base = st->game_base;
@@ -445,19 +468,31 @@ static void xom_keepalive_tick(struct vt_state *st) {
     if (prof->g_min_frame_sec_rva != 0u &&
         g_io.read_mem(pid, base + prof->g_min_frame_sec_rva, (uint8_t *)&cur_f, 4u) == 0 &&
         cur_f != floor_bits) {
-        xom_write_mem(pid, base + prof->g_min_frame_sec_rva, (const uint8_t *)&floor_bits, 4u);
+        if (xom_write_mem(pid, base + prof->g_min_frame_sec_rva, (const uint8_t *)&floor_bits, 4u) != 0) {
+            xom_note_write_result(-1, now);
+            return;
+        }
+        xom_note_write_result(0, now);
     }
     if (prof->g_target_frame_sec_rva != 0u &&
         g_io.read_mem(pid, base + prof->g_target_frame_sec_rva, (uint8_t *)&cur_f, 4u) == 0 &&
         cur_f != floor_bits) {
-        xom_write_mem(pid, base + prof->g_target_frame_sec_rva, (const uint8_t *)&floor_bits, 4u);
+        if (xom_write_mem(pid, base + prof->g_target_frame_sec_rva, (const uint8_t *)&floor_bits, 4u) != 0) {
+            xom_note_write_result(-1, now);
+            return;
+        }
+        xom_note_write_result(0, now);
     }
 
     want_mb = st->cfg.motion_blur ? 1u : 0u;
     if (prof->g_motion_blur_rva != 0u &&
         g_io.read_mem(pid, base + prof->g_motion_blur_rva, &cur_mb, 1u) == 0 &&
         cur_mb != want_mb) {
-        xom_write_mem(pid, base + prof->g_motion_blur_rva, &want_mb, 1u);
+        if (xom_write_mem(pid, base + prof->g_motion_blur_rva, &want_mb, 1u) != 0) {
+            xom_note_write_result(-1, now);
+            return;
+        }
+        xom_note_write_result(0, now);
     }
 
     xom_apply_lod_now(st);
@@ -469,6 +504,7 @@ static void xom_keepalive_tick(struct vt_state *st) {
         cur_us != 0u && cur_us != want_us) {
         if (xom_write_mem(pid, base + prof->g_target_frametime_us_rva,
                           (const uint8_t *)&want_us, 4u) == 0) {
+            xom_note_write_result(0, now);
             if (prof->g_requested_framelock_rva != 0u)
                 xom_write_mem(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1u);
             if (g_io.log_fn && g_xom_last_logged_us != want_us) {
@@ -476,6 +512,9 @@ static void xom_keepalive_tick(struct vt_state *st) {
                 g_io.log_fn("OK", "xom: applied data-only FPS target %u (%u -> %u us)",
                             want_fps, cur_us, want_us);
             }
+        } else {
+            xom_note_write_result(-1, now);
+            return;
         }
     }
 
@@ -1232,7 +1271,9 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
     }
 
     /* 3. Apply changed safe fields & trigger manager+0x22f0 = 1 */
-    if (!g_xom_gfx_dirty)
+    if (!g_xom_gfx_dirty || g_proc_suspended)
+        return;
+    if (g_xom_write_backoff_until_ms != 0ul && now < g_xom_write_backoff_until_ms)
         return;
     {
         uint64_t p1 = 0ull, cur_mgr = 0ull;
@@ -1335,6 +1376,7 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
         }
 
         if (xom_write_mem(pid, cur_mgr + XOM_GFX_OFF_REAPPLY, &one, 1u) == 0) {
+            xom_note_write_result(0, now);
             g_xom_gfx_dirty = 0;
             g_xom_gfx_fail_cnt = 0;
             g_xom_gfx_owned = differs_from_stock ? 1 : 0;
@@ -1349,6 +1391,7 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                             g_xom_gfx_live ? st->cfg.low_bvh : 0u,
                             (g_xom_gfx_live && st->is_pro) ? st->cfg.pro_rt_half : 0u);
         } else {
+            xom_note_write_result(-1, now);
             if (g_xom_gfx_fail_cnt == 0 && g_io.log_fn)
                 g_io.log_fn("WARN", "xom: failed writing ApplySettings trigger at 0x%llx",
                             (unsigned long long)(cur_mgr + XOM_GFX_OFF_REAPPLY));
@@ -1365,7 +1408,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
     char warn[256];
     uint32_t compat = vt_check_compat(&g_st.cfg, g_st.is_pro, warn, sizeof(warn));
     int dry_ok = g_st.game_attached ? 1 : -1;
-    if (dry_run && g_st.game_attached && g_io.read_mem) {
+    if (dry_run && g_st.game_attached && g_io.read_mem && !g_proc_suspended) {
         uint32_t pid = (uint32_t)g_st.game_pid;
         uint64_t base = g_st.game_base;
         if (g_st.xom_mode) {
@@ -1508,6 +1551,14 @@ void vt_bridge_test_rewind_fps_clock(unsigned long ms) {
         g_xom_attach_ms -= ms;
     else
         g_xom_attach_ms = 0;
+    if (g_xom_write_backoff_until_ms >= ms)
+        g_xom_write_backoff_until_ms -= ms;
+    else
+        g_xom_write_backoff_until_ms = 0;
+    if (g_suspend_quiet_until_ms >= ms)
+        g_suspend_quiet_until_ms -= ms;
+    else
+        g_suspend_quiet_until_ms = 0;
 }
 #endif
 
@@ -1652,9 +1703,14 @@ static void on_config_save_cb(struct vt_state *st) {
             g_xom_gfx_dirty = 1;
             g_xom_gfx_fail_cnt = 0;
         }
-        xom_keepalive_tick(st);
-        xom_gfx_tick(st, now_ms());
-    } else {
+        if (!g_proc_suspended &&
+            (!g_io.is_proc_stopped || !st->game_attached || !g_io.is_proc_stopped((uint32_t)st->game_pid))) {
+            unsigned long now = now_ms();
+            xom_keepalive_tick(st, now);
+            xom_gfx_tick(st, now);
+        }
+    } else if (!g_proc_suspended &&
+               (!g_io.is_proc_stopped || !st->game_attached || !g_io.is_proc_stopped((uint32_t)st->game_pid))) {
         push_shm_to_game(st);
         push_camera_to_game(st);
         apply_antidowngrade_to_game(st);
@@ -1829,6 +1885,10 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_ft_want_us      = 0u;
     g_xom_univ_last_reapply_ms = 0;
     g_xom_fg_probe_done   = 0;
+    g_proc_suspended      = 0;
+    g_suspend_quiet_until_ms = 0;
+    g_xom_write_backoff_until_ms = 0;
+    g_xom_write_fail_streak = 0u;
     g_last_fps_ms      = now_ms();
     /* Flush any pending debounced slider/toggle save before rebuilding SHM for the detected profile */
     if (g_cfg_save_dirty) {
@@ -1840,7 +1900,7 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
         g_tc_hook_rc  = VT_HOOK_ALREADY;
         g_fov_hook_rc = VT_HOOK_ALREADY;
         g_asp_hook_rc = VT_HOOK_ALREADY;
-        xom_keepalive_tick(&g_st);
+        xom_keepalive_tick(&g_st, now_ms());
     } else {
         install_timecycle_hook(&g_st);
         push_camera_to_game(&g_st);
@@ -1931,17 +1991,25 @@ void vt_bridge_detach(void) {
     g_xom_ft_want_us      = 0u;
     g_xom_univ_last_reapply_ms = 0;
     g_xom_fg_probe_done   = 0;
+    g_proc_suspended      = 0;
+    g_suspend_quiet_until_ms = 0;
+    g_xom_write_backoff_until_ms = 0;
+    g_xom_write_fail_streak = 0u;
 }
 
 void vt_bridge_poll(int timeout_ms) {
     unsigned long pre_now = now_ms();
     if (g_last_poll_ms != 0 && pre_now > g_last_poll_ms && (pre_now - g_last_poll_ms) > 5000u) {
-        /* Woke from PS5 Rest Mode: kernel invalidates listening sockets across sleep */
+        /* Woke from PS5 Rest Mode: kernel invalidates listening sockets across sleep,
+         * and the game process needs a brief grace window to page back in cleanly (#146). */
         if (g_srv_fd >= 0) {
             vt_web_stop(g_srv_fd);
             g_srv_fd = -1;
         }
         g_rebind_due_ms = pre_now + 2500u;
+        g_suspend_quiet_until_ms = pre_now + 3000u;
+        g_xom_write_backoff_until_ms = 0ul;
+        g_xom_write_fail_streak = 0u;
     }
     g_last_poll_ms = pre_now;
 
@@ -1978,11 +2046,33 @@ void vt_bridge_poll(int timeout_ms) {
         g_io.read_vrr(&g_st.vrr_on, &g_st.vrr_min_hz, &g_st.vrr_max_hz);
     }
     if (!g_st.game_attached || !g_io.read_mem) return;
+    if (g_suspend_quiet_until_ms != 0ul && now < g_suspend_quiet_until_ms)
+        return;
+    if (g_io.is_proc_stopped) {
+        if (g_io.is_proc_stopped((uint32_t)g_st.game_pid)) {
+            if (!g_proc_suspended) {
+                g_proc_suspended = 1;
+                if (g_io.log_fn)
+                    g_io.log_fn("INFO", "suspend: game pid %d stopped/suspending; pausing memory I/O",
+                                g_st.game_pid);
+            }
+            return;
+        }
+        if (g_proc_suspended) {
+            g_proc_suspended = 0;
+            g_xom_write_backoff_until_ms = 0ul;
+            g_xom_write_fail_streak = 0u;
+            g_last_fps_ms = now;
+            if (g_io.log_fn)
+                g_io.log_fn("INFO", "suspend: game pid %d resumed; resuming memory I/O",
+                            g_st.game_pid);
+        }
+    }
     if (g_st.xom_mode) {
         xom_fps_tick(&g_st, now);
         if (g_last_xom_ms == 0 || now - g_last_xom_ms >= 250u) {
             g_last_xom_ms = now;
-            xom_keepalive_tick(&g_st);
+            xom_keepalive_tick(&g_st, now);
             xom_gfx_tick(&g_st, now);
         }
         if (!g_xom_fg_probe_done && g_st.cfg.fg != 0u &&
@@ -2196,7 +2286,7 @@ void vt_bridge_poll(int timeout_ms) {
         /* Hook DualSense shortcuts when FG is OFF (works on both 60 Hz and 120 Hz, any FPS) */
         if (!g_pad_shortcut_hooked && g_st.fg_reg_state == 0u && fc >= 60u && g_io.hook_pad_fn)
             g_pad_shortcut_hooked = g_io.hook_pad_fn((uint32_t)g_st.game_pid, g_st.game_base);
-        if (g_st.cfg.auto_fps == 40u || g_st.cfg.auto_fps == 60u) {
+        if ((g_st.cfg.auto_fps == 40u || g_st.cfg.auto_fps == 60u) && g_st.live_fps >= 10.0f) {
             float target = (float)g_st.cfg.auto_fps;
             if (g_st.live_fps < target - 3.0f) {
                 g_high_streak = 0;
@@ -2220,7 +2310,7 @@ void vt_bridge_poll(int timeout_ms) {
         /* Dynamic Resolution Scaling (DRS): smoothly scales down within boot VRAM ceiling.
          * Clamp DRS target to <= cfg.fps (#95) so e.g. drs=60 with fps=40 never forces
          * permanent downscaling below boot res_pct (which shifts planar mirror viewports). */
-        if (g_st.cfg.drs > 0u && !g_drs_manual_lock && g_st.drs_max_pct >= 47u) {
+        if (g_st.cfg.drs > 0u && !g_drs_manual_lock && g_st.drs_max_pct >= 47u && g_st.live_fps >= 10.0f) {
             uint32_t eff_drs = g_st.cfg.drs;
             if (g_st.cfg.fps > 0u && eff_drs > g_st.cfg.fps)
                 eff_drs = g_st.cfg.fps;

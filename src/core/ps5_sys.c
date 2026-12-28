@@ -24,6 +24,15 @@
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
 #include <ps5/mdbg.h>
+#ifndef SSTOP
+#define SSTOP 4
+#endif
+#ifndef SZOMB
+#define SZOMB 5
+#endif
+#ifndef P_STOPPED
+#define P_STOPPED 0xe0000L
+#endif
 #endif
 
 #define PID_PATH     "/system_tmp/gtavi-unlockfps.pid"
@@ -91,8 +100,15 @@ void logmsg(const char *lvl, const char *fmt, ...) {
         fprintf(g_log, "[%4lu.%03lu] %-4s %s\n", ms / 1000, ms % 1000, lvl, msg);
         fflush(g_log);
         if (lvl && (strcmp(lvl, "WARN") == 0 || strcmp(lvl, "ERROR") == 0 ||
-                    strcmp(lvl, "NOTE") == 0 || strncmp(msg, "xom:", 4) == 0))
-            fsync(fileno(g_log));
+                    strcmp(lvl, "NOTE") == 0 || strncmp(msg, "xom:", 4) == 0)) {
+            static unsigned long s_last_fsync_ms = 0;
+            /* Rate-limit WARN/xom fsync() so tight error loops never hammer disk I/O during S4 (#146) */
+            if (s_last_fsync_ms == 0 || ms - s_last_fsync_ms >= 250ul ||
+                strcmp(lvl, "ERROR") == 0 || strcmp(lvl, "NOTE") == 0) {
+                s_last_fsync_ms = ms;
+                fsync(fileno(g_log));
+            }
+        }
     }
 #ifndef HOST_TEST
     klog_printf("[vicetuner] %s %s\n", lvl, msg);
@@ -244,13 +260,21 @@ int proc_write_rw(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len
         if (rc == PTWALK_OK)
             return 0;
         {
-            static uint64_t s_last_fail_va = 0ull;
-            static int      s_last_fail_rc = 0;
-            if (addr != s_last_fail_va || rc != s_last_fail_rc) {
-                s_last_fail_va = addr;
-                s_last_fail_rc = rc;
-                logmsg("WARN", "xom: rw_write failed at 0x%llx (rc=%d)",
-                       (unsigned long long)addr, rc);
+            static unsigned long s_last_rw_warn_ms = 0ul;
+            static uint32_t      s_rw_suppressed   = 0u;
+            unsigned long now = elapsed_ms();
+            if (s_last_rw_warn_ms == 0ul || now - s_last_rw_warn_ms >= 10000ul) {
+                uint32_t sup = s_rw_suppressed;
+                s_last_rw_warn_ms = now;
+                s_rw_suppressed   = 0u;
+                if (sup > 0u)
+                    logmsg("WARN", "xom: rw_write failed at 0x%llx (rc=%d, suppressed %u)",
+                           (unsigned long long)addr, rc, sup);
+                else
+                    logmsg("WARN", "xom: rw_write failed at 0x%llx (rc=%d)",
+                           (unsigned long long)addr, rc);
+            } else {
+                s_rw_suppressed++;
             }
         }
     }
@@ -351,13 +375,47 @@ int proc_is_rw_va(uint32_t pid, uint64_t va, uint32_t len) {
 #endif
 }
 
+int proc_is_stopped(uint32_t pid) {
+#ifndef HOST_TEST
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+    struct kinfo_proc ki;
+    size_t sz = sizeof(ki);
+    if ((int32_t)pid <= 0)
+        return 0;
+    memset(&ki, 0, sizeof(ki));
+    if (sysctl(mib, 4, &ki, &sz, NULL, 0) != 0 || sz < sizeof(ki))
+        return 0;
+    if (ki.ki_stat == SSTOP || ki.ki_stat == SZOMB || (ki.ki_flag & P_STOPPED))
+        return 1;
+    return 0;
+#else
+    (void)pid;
+    return 0;
+#endif
+}
+
 int proc_write(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len) {
 #ifndef HOST_TEST
     if ((kernel_get_fw_version() & 0xffff0000u) >= 0x08400000u) {
         int rc = ptwalk_write(pid, addr, data, len);
         if (rc == PTWALK_OK)
             return 0;
-        logmsg("WARN", "DMAP write failed (rc %d), trying mdbg", rc);
+        {
+            static unsigned long s_last_dmap_warn_ms = 0ul;
+            static uint32_t      s_dmap_suppressed   = 0u;
+            unsigned long now = elapsed_ms();
+            if (s_last_dmap_warn_ms == 0ul || now - s_last_dmap_warn_ms >= 10000ul) {
+                uint32_t sup = s_dmap_suppressed;
+                s_last_dmap_warn_ms = now;
+                s_dmap_suppressed   = 0u;
+                if (sup > 0u)
+                    logmsg("WARN", "DMAP write failed (rc %d, suppressed %u), trying mdbg", rc, sup);
+                else
+                    logmsg("WARN", "DMAP write failed (rc %d), trying mdbg", rc);
+            } else {
+                s_dmap_suppressed++;
+            }
+        }
     }
     return mdbg_copyin((pid_t)pid, data, (intptr_t)addr, len) ? -1 : 0;
 #else
