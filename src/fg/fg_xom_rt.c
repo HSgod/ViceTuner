@@ -12,6 +12,7 @@
 #include "lfc_runtime.h"
 #include "patch_data.h"
 #include "proc_io.h"
+#include "ps5_sys.h"
 #include "ptwalk.h"
 #include "vt_bridge.h"
 
