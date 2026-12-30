@@ -357,12 +357,76 @@ static int pt_wait_bounded(pid_t pid, int *out_status) {
 }
 
 static int pt_copy_mem(pid_t pid, int op, uint64_t addr, void *buf, size_t len) {
-    struct ptrace_io_desc iod;
-    iod.piod_op   = op;
-    iod.piod_offs = (void *)(uintptr_t)addr;
-    iod.piod_addr = buf;
-    iod.piod_len  = len;
-    return pt_raw(PT_IO, pid, (caddr_t)&iod, 0);
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0u;
+    while (done < len) {
+        size_t chunk = len - done;
+        struct ptrace_io_desc iod;
+        if (chunk > 0x1000u)
+            chunk = 0x1000u;
+        iod.piod_op   = op;
+        iod.piod_offs = (void *)(uintptr_t)(addr + done);
+        iod.piod_addr = p + done;
+        iod.piod_len  = chunk;
+        if (pt_raw(PT_IO, pid, (caddr_t)&iod, 0) != 0 || iod.piod_len == 0u)
+            return -1;
+        done += iod.piod_len;
+    }
+    return 0;
+}
+
+static int pt_verify_mem(pid_t pid, uint64_t addr, const uint8_t *want, size_t len,
+                         const char *tag) {
+    uint8_t rb[0x1000];
+    size_t off = 0u;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > sizeof(rb))
+            chunk = sizeof(rb);
+        if (pt_copy_mem(pid, PIOD_READ_D, addr + off, rb, chunk) != 0) {
+            logmsg("WARN", "xom_rx: PT_IO readback failed (%s +0x%zx, errno=%d)", tag, off, errno);
+            return 0;
+        }
+        if (memcmp(rb, want + off, chunk) != 0) {
+            size_t i;
+            for (i = 0u; i < chunk; i++) {
+                if (rb[i] != want[off + i])
+                    break;
+            }
+            logmsg("WARN", "xom_rx: PT_IO readback mismatch (%s +0x%zx: got 0x%02x want 0x%02x)",
+                   tag, off + i, (unsigned)rb[i], (unsigned)want[off + i]);
+            return 0;
+        }
+        off += chunk;
+    }
+    return 1;
+}
+
+static int proc_verify_mem(uint32_t pid, uint64_t addr, const uint8_t *want, size_t len,
+                           const char *tag) {
+    uint8_t rb[0x1000];
+    size_t off = 0u;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > sizeof(rb))
+            chunk = sizeof(rb);
+        if (proc_read(pid, addr + off, rb, (uint32_t)chunk) != 0) {
+            logmsg("WARN", "xom_rx: post-detach readback failed (%s +0x%zx)", tag, off);
+            return 0;
+        }
+        if (memcmp(rb, want + off, chunk) != 0) {
+            size_t i;
+            for (i = 0u; i < chunk; i++) {
+                if (rb[i] != want[off + i])
+                    break;
+            }
+            logmsg("WARN", "xom_rx: post-detach readback mismatch (%s +0x%zx: got 0x%02x want 0x%02x)",
+                   tag, off + i, (unsigned)rb[i], (unsigned)want[off + i]);
+            return 0;
+        }
+        off += chunk;
+    }
+    return 1;
 }
 
 static uint64_t resolve_libkern_syscall(uint32_t pid, int *out_one_step) {
@@ -414,6 +478,8 @@ static int pt_remote_syscall(pid_t pid, pid_t step_pid, uint64_t sc_va, int one_
 
     if (pt_raw(PT_GETREGS, step_pid, (caddr_t)&bak, 0) != 0)
         return -1;
+    /* Never leave hardware Trap Flag (PSL_T) armed when restoring original regs. */
+    bak.r_rflags &= ~(int64_t)0x100;
 
     memcpy(&mod, &bak, sizeof(mod));
     mod.r_rip = (int64_t)sc_va;
@@ -431,7 +497,15 @@ static int pt_remote_syscall(pid_t pid, pid_t step_pid, uint64_t sc_va, int one_
     if (one_step) {
         if (pt_raw(PT_STEP, step_pid, (caddr_t)1, 0) != 0 ||
             pt_wait_bounded(pid, &st) != 1 ||
+            !WIFSTOPPED(st) || WSTOPSIG(st) != SIGTRAP ||
             pt_raw(PT_GETREGS, step_pid, (caddr_t)&mod, 0) != 0) {
+            logmsg("WARN", "xom_rx: PT_STEP(sys=%d) unexpected stop (st=0x%x)", sysno, st);
+            (void)pt_raw(PT_SETREGS, step_pid, (caddr_t)&bak, 0);
+            return -1;
+        }
+        if ((uint64_t)mod.r_rip != sc_va + 2ull) {
+            logmsg("WARN", "xom_rx: PT_STEP(sys=%d) rip mismatch (got 0x%llx exp 0x%llx)",
+                   sysno, (unsigned long long)mod.r_rip, (unsigned long long)(sc_va + 2ull));
             (void)pt_raw(PT_SETREGS, step_pid, (caddr_t)&bak, 0);
             return -1;
         }
@@ -440,6 +514,7 @@ static int pt_remote_syscall(pid_t pid, pid_t step_pid, uint64_t sc_va, int one_
         for (int s = 0; s < 6; s++) {
             if (pt_raw(PT_STEP, step_pid, (caddr_t)1, 0) != 0 ||
                 pt_wait_bounded(pid, &st) != 1 ||
+                !WIFSTOPPED(st) || WSTOPSIG(st) != SIGTRAP ||
                 pt_raw(PT_GETREGS, step_pid, (caddr_t)&mod, 0) != 0) {
                 (void)pt_raw(PT_SETREGS, step_pid, (caddr_t)&bak, 0);
                 return -1;
@@ -550,6 +625,20 @@ static int verify_rx_pages_pte(uint32_t pid, uint64_t rx_va, uint64_t *out_pte0)
         if (off == 0ull && out_pte0)
             *out_pte0 = pte;
         if (rc != PTWALK_OK || (pte & 0x8000000000000005ull) != 0x5ull)
+            return 0;
+    }
+    return 1;
+}
+
+/* Verify every 4KB page of [rw_va, rw_va + len) has P=1, RW=1, U=1. */
+static int verify_rw_pages_pte(uint32_t pid, uint64_t rw_va, size_t len, uint64_t *out_pte0) {
+    if (out_pte0) *out_pte0 = 0ull;
+    for (uint64_t off = 0ull; off < (uint64_t)len; off += 0x1000ull) {
+        uint64_t pte = 0ull;
+        int rc = ptwalk_read_pte(pid, rw_va + off, &pte);
+        if (off == 0ull && out_pte0)
+            *out_pte0 = pte;
+        if (rc != PTWALK_OK || (pte & 0x7ull) != 0x7ull)
             return 0;
     }
     return 1;
@@ -854,11 +943,11 @@ static int xom_detect_existing_arena(uint32_t pid, uint64_t base,
     return 1;
 }
 
-static void populate_arena_buffers(uint64_t arena_va, uint64_t eboot_base,
-                                   const struct vt_config *cfg, const struct xom_gots *g,
-                                   uint8_t rx_buf[XOM_ARENA_RX_SIZE],
-                                   uint8_t syms_page[0x4000],
-                                   uint8_t ctx_page[0x1000]) {
+static int populate_arena_buffers(uint64_t arena_va, uint64_t eboot_base,
+                                  const struct vt_config *cfg, const struct xom_gots *g,
+                                  uint8_t rx_buf[XOM_ARENA_RX_SIZE],
+                                  uint8_t syms_page[0x4000],
+                                  uint8_t ctx_page[0x1000]) {
     const struct vt_build_profile *prof = vt_profile_get();
     struct force120_syms f120;
     struct fg_rt_ctrl ctrl;
@@ -881,12 +970,18 @@ static void populate_arena_buffers(uint64_t arena_va, uint64_t eboot_base,
 
     /* 1. Relocate FG_RUNTIME_BLOB -> arena_va + XOM_ARENA_FG_SYMS_OFF */
     memcpy(fg_blob, FG_RUNTIME_BLOB, sizeof(fg_blob));
-    (void)patch_fg_blob_base(fg_blob, sizeof(fg_blob), arena_va + XOM_ARENA_FG_SYMS_OFF, NULL);
+    if (patch_fg_blob_base(fg_blob, sizeof(fg_blob), arena_va + XOM_ARENA_FG_SYMS_OFF, NULL) != 1) {
+        logmsg("WARN", "xom_rx: FG_RUNTIME_BLOB magic relocation failed");
+        return 0;
+    }
     memcpy(rx_buf + XOM_ARENA_FG_BLOB_OFF, fg_blob, sizeof(fg_blob));
 
     /* 2. Relocate LFC_RUNTIME_BLOB -> arena_va + XOM_ARENA_LFC_CTX_OFF */
     memcpy(lfc_blob, LFC_RUNTIME_BLOB, sizeof(lfc_blob));
-    (void)patch_fg_blob_base(lfc_blob, sizeof(lfc_blob), arena_va + XOM_ARENA_LFC_CTX_OFF, NULL);
+    if (patch_fg_blob_base(lfc_blob, sizeof(lfc_blob), arena_va + XOM_ARENA_LFC_CTX_OFF, NULL) != 1) {
+        logmsg("WARN", "xom_rx: LFC_RUNTIME_BLOB magic relocation failed");
+        return 0;
+    }
     memcpy(rx_buf + XOM_ARENA_LFC_OFF, lfc_blob, sizeof(lfc_blob));
 
     /* 3. Build FORCE120_CAVE using arena-relative offsets (exact RIP-rel disp32) */
@@ -973,6 +1068,7 @@ static void populate_arena_buffers(uint64_t arena_va, uint64_t eboot_base,
     lctx.held_rate         = LFC_NO_RATE;
     lctx.tsc_freq          = sceKernelGetTscFrequency();
     memcpy(ctx_page + (XOM_ARENA_LFC_CTX_OFF - 0x8000u), &lctx, sizeof(lctx));
+    return 1;
 }
 
 static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
@@ -980,7 +1076,9 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                                           const struct xom_gots *g) {
     struct pt_elev_ctx elev;
     uint8_t *rx_buf = NULL, *syms_page = NULL, *ctx_page = NULL;
-    uint64_t sc_va = 0, arena_va = 0, pte0 = 0;
+    int *susp_lwps = NULL;
+    unsigned susp_cnt = 0u;
+    uint64_t sc_va = 0, arena_va = 0, pte0 = 0, rw_pte0 = 0;
     int one_step = 0, attached = 0;
     pid_t step_pid = (pid_t)pid;
 
@@ -1013,26 +1111,60 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
     attached = 1;
 
     {
-        int st = 0;
+        int st = 0, nlwp = 0, lwp_tid = 0;
+        struct reg dbg_regs;
+        memset(&dbg_regs, 0, sizeof(dbg_regs));
         if (pt_wait_bounded((pid_t)pid, &st) != 1) {
             logmsg("WARN", "xom_rx: waitpid after PT_ATTACH failed");
             goto detach_out;
         }
-        int nlwp = pt_raw(PT_GETNUMLWPS, (pid_t)pid, 0, 0);
+#ifdef PT_LWPINFO
+        {
+            struct ptrace_lwpinfo pl;
+            memset(&pl, 0, sizeof(pl));
+            if (pt_raw(PT_LWPINFO, (pid_t)pid, (caddr_t)&pl, (int)sizeof(pl)) == 0 &&
+                pl.pl_lwpid > 0) {
+                lwp_tid = (int)pl.pl_lwpid;
+                step_pid = (pid_t)pl.pl_lwpid;
+            }
+        }
+#endif
+        nlwp = pt_raw(PT_GETNUMLWPS, (pid_t)pid, 0, 0);
         if (nlwp > 0) {
             int *lwps = (int *)malloc((size_t)nlwp * sizeof(int));
             if (lwps) {
-                if (pt_raw(PT_GETLWPLIST, (pid_t)pid, (caddr_t)lwps, nlwp) > 0 && lwps[0] > 0)
-                    step_pid = (pid_t)lwps[0];
+                int got = pt_raw(PT_GETLWPLIST, (pid_t)pid, (caddr_t)lwps, nlwp);
+                if (got > 0) {
+                    if (lwp_tid <= 0 && lwps[0] > 0)
+                        step_pid = (pid_t)lwps[0];
+#ifdef PT_SUSPEND
+                    if (got > 1) {
+                        susp_lwps = (int *)malloc((size_t)got * sizeof(int));
+                        if (susp_lwps) {
+                            for (int i = 0; i < got; i++) {
+                                if (lwps[i] <= 0 || lwps[i] == (int)step_pid)
+                                    continue;
+                                if (pt_raw(PT_SUSPEND, (pid_t)lwps[i], 0, 0) == 0)
+                                    susp_lwps[susp_cnt++] = lwps[i];
+                            }
+                        }
+                    }
+#endif
+                }
                 free(lwps);
             }
         }
+        (void)pt_raw(PT_GETREGS, step_pid, (caddr_t)&dbg_regs, 0);
+        logmsg("INFO", "xom_rx: attached (st=0x%x nlwp=%d lwp=%d step=%d rip=0x%llx rfl=0x%llx susp=%u sc=0x%llx/%d)",
+               st, nlwp, lwp_tid, (int)step_pid,
+               (unsigned long long)dbg_regs.r_rip, (unsigned long long)dbg_regs.r_rflags,
+               susp_cnt, (unsigned long long)sc_va, one_step);
     }
 
     /* Path A: MAP_PRIVATE | MAP_ANON (64 KB) */
     {
         uint64_t map_va = 0, rc_mp = 0, rc_ml = 0;
-        int cf_map = 1, cf_mp = 1, cf_ml = 1;
+        int cf_map = 1, cf_mp = 1, cf_ml = 1, wrc = -1;
 
         if (pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mmap,
                               0ull, (uint64_t)XOM_ARENA_SIZE,
@@ -1041,13 +1173,15 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                               &map_va, &cf_map) == 0 &&
             cf_map == 0 && map_va >= 0x100000ull && map_va < 0x0000800000000000ull) {
 
-            populate_arena_buffers(map_va, base, cfg, g, rx_buf, syms_page, ctx_page);
-
-            if (pt_copy_mem((pid_t)pid, PIOD_WRITE_D, map_va, rx_buf, XOM_ARENA_RX_SIZE) == 0 &&
+            if (populate_arena_buffers(map_va, base, cfg, g, rx_buf, syms_page, ctx_page) &&
+                pt_copy_mem((pid_t)pid, PIOD_WRITE_D, map_va, rx_buf, XOM_ARENA_RX_SIZE) == 0 &&
                 pt_copy_mem((pid_t)pid, PIOD_WRITE_D, map_va + 0x4000ull, syms_page, 0x4000u) == 0 &&
-                pt_copy_mem((pid_t)pid, PIOD_WRITE_D, map_va + 0x8000ull, ctx_page,  0x1000u) == 0) {
+                pt_copy_mem((pid_t)pid, PIOD_WRITE_D, map_va + 0x8000ull, ctx_page,  0x1000u) == 0 &&
+                pt_verify_mem((pid_t)pid, map_va, rx_buf, XOM_ARENA_RX_SIZE, "rx") &&
+                pt_verify_mem((pid_t)pid, map_va + 0x4000ull, syms_page, 0x4000u, "syms") &&
+                pt_verify_mem((pid_t)pid, map_va + 0x8000ull, ctx_page,  0x1000u, "ctx")) {
 
-                (void)widen_vm_max_prot(pid, map_va, XOM_ARENA_RX_SIZE,
+                wrc = widen_vm_max_prot(pid, map_va, XOM_ARENA_RX_SIZE,
                                         (uint16_t)(PROT_READ | PROT_EXEC));
                 (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mprotect,
                                         map_va, XOM_ARENA_RX_SIZE,
@@ -1068,11 +1202,18 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                                             map_va, XOM_ARENA_SIZE, 0, 0, 0, 0, &rc_ml, &cf_ml);
                 }
 
-                if (verify_rx_pages_pte(pid, map_va, &pte0)) {
+                int rx_ok = verify_rx_pages_pte(pid, map_va, &pte0);
+                int rw_ok = verify_rw_pages_pte(pid, map_va + 0x4000ull, 0x5000u, &rw_pte0);
+                logmsg("INFO", "xom_rx: MAP_ANON va=0x%llx widen=%d mprot=(rc=%llu,cf=%d) mlock=(rc=%llu,cf=%d) rx_ok=%d(0x%llx) rw_ok=%d(0x%llx)",
+                       (unsigned long long)map_va, wrc,
+                       (unsigned long long)rc_mp, cf_mp,
+                       (unsigned long long)rc_ml, cf_ml,
+                       rx_ok, (unsigned long long)pte0,
+                       rw_ok, (unsigned long long)rw_pte0);
+                if (rx_ok && rw_ok) {
                     arena_va = map_va;
                 } else {
-                    logmsg("INFO", "xom_rx: MAP_ANON RX PTE not executable (va=0x%llx pte=0x%llx); trying SHM_ANON",
-                           (unsigned long long)map_va, (unsigned long long)pte0);
+                    logmsg("INFO", "xom_rx: MAP_ANON PTE check failed (rx=%d rw=%d); trying SHM_ANON", rx_ok, rw_ok);
                 }
             }
         }
@@ -1093,10 +1234,13 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
             (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_close,
                                     fd, 0, 0, 0, 0, 0, &cl_rc, &cf_cl);
             if (cf_sm == 0 && shm_va >= 0x100000ull && shm_va < 0x0000800000000000ull) {
-                populate_arena_buffers(shm_va, base, cfg, g, rx_buf, syms_page, ctx_page);
-                if (pt_copy_mem((pid_t)pid, PIOD_WRITE_D, shm_va, rx_buf, XOM_ARENA_RX_SIZE) == 0 &&
+                if (populate_arena_buffers(shm_va, base, cfg, g, rx_buf, syms_page, ctx_page) &&
+                    pt_copy_mem((pid_t)pid, PIOD_WRITE_D, shm_va, rx_buf, XOM_ARENA_RX_SIZE) == 0 &&
                     pt_copy_mem((pid_t)pid, PIOD_WRITE_D, shm_va + 0x4000ull, syms_page, 0x4000u) == 0 &&
-                    pt_copy_mem((pid_t)pid, PIOD_WRITE_D, shm_va + 0x8000ull, ctx_page,  0x1000u) == 0) {
+                    pt_copy_mem((pid_t)pid, PIOD_WRITE_D, shm_va + 0x8000ull, ctx_page,  0x1000u) == 0 &&
+                    pt_verify_mem((pid_t)pid, shm_va, rx_buf, XOM_ARENA_RX_SIZE, "shm_rx") &&
+                    pt_verify_mem((pid_t)pid, shm_va + 0x4000ull, syms_page, 0x4000u, "shm_syms") &&
+                    pt_verify_mem((pid_t)pid, shm_va + 0x8000ull, ctx_page,  0x1000u, "shm_ctx")) {
                     (void)widen_vm_max_prot(pid, shm_va, XOM_ARENA_RX_SIZE,
                                             (uint16_t)(PROT_READ | PROT_EXEC));
                     (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mprotect,
@@ -1107,7 +1251,8 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                                           PROT_READ | PROT_EXEC);
                     (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mlock,
                                             shm_va, XOM_ARENA_SIZE, 0, 0, 0, 0, &rc_ml, &cf_ml);
-                    if (verify_rx_pages_pte(pid, shm_va, &pte0))
+                    if (verify_rx_pages_pte(pid, shm_va, &pte0) &&
+                        verify_rw_pages_pte(pid, shm_va + 0x4000ull, 0x5000u, &rw_pte0))
                         arena_va = shm_va;
                 }
             }
@@ -1115,30 +1260,50 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
     }
 
 detach_out:
+#ifdef PT_RESUME
+    for (unsigned i = 0u; i < susp_cnt; i++)
+        (void)pt_raw(PT_RESUME, (pid_t)susp_lwps[i], 0, 0);
+#endif
+    free(susp_lwps);
     if (attached) {
         if (pt_raw(PT_DETACH, (pid_t)pid, (caddr_t)1, 0) != 0)
             logmsg("WARN", "xom_rx: PT_DETACH failed (errno=%d)", errno);
     }
     pt_elev_leave(&elev);
-    free(rx_buf);
-    free(syms_page);
-    free(ctx_page);
 
     if (!arena_va) {
+        free(rx_buf);
+        free(syms_page);
+        free(ctx_page);
         logmsg("WARN", "xom_rx: remote RX allocation unavailable (no kstuff-ng/ElKerninoStuff or NX locked); staying in Data-Only mode");
         return 0ull;
     }
 
-    /* Post-detach final hardware PTE + VMA verification before touching any GOT. */
+    /* Post-detach final hardware PTE + VMA + full byte readback verification before touching any GOT. */
     {
-        uint32_t vma_prot = query_vma_prot(pid, arena_va);
-        if (!(vma_prot & KVME_PROT_EXEC) || !verify_rx_pages_pte(pid, arena_va, &pte0)) {
-            logmsg("WARN", "xom_rx: post-detach RX check failed (vma_prot=0x%x pte=0x%llx); staying in Data-Only mode",
-                   (unsigned)vma_prot, (unsigned long long)pte0);
+        uint32_t rx_prot   = query_vma_prot(pid, arena_va);
+        uint32_t syms_prot = query_vma_prot(pid, arena_va + 0x4000ull);
+        uint32_t ctx_prot  = query_vma_prot(pid, arena_va + 0x8000ull);
+        int ok = ((rx_prot & KVME_PROT_EXEC) != 0u) &&
+                 ((syms_prot & (KVME_PROT_READ | KVME_PROT_WRITE)) == (KVME_PROT_READ | KVME_PROT_WRITE)) &&
+                 ((ctx_prot  & (KVME_PROT_READ | KVME_PROT_WRITE)) == (KVME_PROT_READ | KVME_PROT_WRITE)) &&
+                 verify_rx_pages_pte(pid, arena_va, &pte0) &&
+                 verify_rw_pages_pte(pid, arena_va + 0x4000ull, 0x5000u, &rw_pte0) &&
+                 proc_verify_mem(pid, arena_va, rx_buf, XOM_ARENA_RX_SIZE, "rx") &&
+                 proc_verify_mem(pid, arena_va + 0x4000ull, syms_page, 0x4000u, "syms") &&
+                 proc_verify_mem(pid, arena_va + 0x8000ull, ctx_page,  0x1000u, "ctx");
+        free(rx_buf);
+        free(syms_page);
+        free(ctx_page);
+        if (!ok) {
+            logmsg("WARN", "xom_rx: post-detach verify failed (prot rx=0x%x syms=0x%x ctx=0x%x pte0=0x%llx rw_pte=0x%llx); staying in Data-Only mode",
+                   (unsigned)rx_prot, (unsigned)syms_prot, (unsigned)ctx_prot,
+                   (unsigned long long)pte0, (unsigned long long)rw_pte0);
             return 0ull;
         }
-        logmsg("OK", "xom_rx: allocated 64 KB RX arena @ 0x%llx (vma_prot=0x%x pte0=0x%llx, 4/4 RX pages NX=0)",
-               (unsigned long long)arena_va, (unsigned)vma_prot, (unsigned long long)pte0);
+        logmsg("OK", "xom_rx: allocated 64 KB RX arena @ 0x%llx (prot rx=0x%x rw=0x%x pte0=0x%llx rw_pte=0x%llx, 4/4 RX + 5/5 RW + 36KB readback OK)",
+               (unsigned long long)arena_va, (unsigned)rx_prot, (unsigned)syms_prot,
+               (unsigned long long)pte0, (unsigned long long)rw_pte0);
     }
     return arena_va;
 }
@@ -1151,7 +1316,6 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
     int want_f120 = (!already_open && cfg->refresh_hz != REFRESH_HZ_60);
     unsigned tries;
     uint64_t arena_va;
-    int stopped = 0;
 
     memset(out_st, 0, sizeof(*out_st));
     memset(&g, 0, sizeof(g));
@@ -1227,9 +1391,8 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
     out_st->fn_pad_rs        = g.fn_pad_rs;
     out_st->fn_pad_rd        = g.fn_pad_rd;
 
-    /* Pause GTA VI briefly while committing multi-slot GOT + vtable hooks atomically. */
-    if (kill((pid_t)pid, SIGSTOP) == 0)
-        stopped = 1;
+    /* Commit single-qword atomic GOT & vtable hooks directly (no second SIGSTOP right
+     * after PT_DETACH; order GetFlipStatus/SetFlipRate/SubmitFlip before RegisterBuffers2). */
 
     /* 1. HDMI 120 Hz GOT hook (sceVideoOutOpen) */
     if (want_f120 && g.got_open_n > 0u && g.fn_open && g.fn_is_supp && g.fn_configure) {
@@ -1257,20 +1420,22 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
         uint64_t h_fst  = arena_va + FG_ENTRY_GET_FLIP_STATUS;
         int sfr_ok = 0, vo_ok = 0;
 
-        if (xom_hook_slot(pid, base + g.got_reg_rva, g.fn_reg_bufs2, h_reg)) {
+        if (xom_hook_slot(pid, base + g.got_fst_rva, g.fn_get_flip_st, h_fst)) {
+            if (g.got_sfr_rva && g.fn_set_flip_rate)
+                sfr_ok = xom_hook_slot(pid, base + g.got_sfr_rva, g.fn_set_flip_rate, h_sfr);
             if (xom_hook_slot(pid, base + g.got_flip_rva, g.fn_submit_flip, h_flip)) {
-                if (g.got_sfr_rva && g.fn_set_flip_rate)
-                    sfr_ok = xom_hook_slot(pid, base + g.got_sfr_rva, g.fn_set_flip_rate, h_sfr);
-                if (xom_hook_slot(pid, base + g.got_fst_rva, g.fn_get_flip_st, h_fst)) {
+                if (xom_hook_slot(pid, base + g.got_reg_rva, g.fn_reg_bufs2, h_reg)) {
                     vo_ok = 1;
                 } else {
+                    (void)proc_write(pid, base + g.got_flip_rva, (const uint8_t *)&g.fn_submit_flip, 8u);
                     if (sfr_ok)
                         (void)proc_write(pid, base + g.got_sfr_rva, (const uint8_t *)&g.fn_set_flip_rate, 8u);
-                    (void)proc_write(pid, base + g.got_flip_rva, (const uint8_t *)&g.fn_submit_flip, 8u);
-                    (void)proc_write(pid, base + g.got_reg_rva,  (const uint8_t *)&g.fn_reg_bufs2,   8u);
+                    (void)proc_write(pid, base + g.got_fst_rva,  (const uint8_t *)&g.fn_get_flip_st, 8u);
                 }
             } else {
-                (void)proc_write(pid, base + g.got_reg_rva, (const uint8_t *)&g.fn_reg_bufs2, 8u);
+                if (sfr_ok)
+                    (void)proc_write(pid, base + g.got_sfr_rva, (const uint8_t *)&g.fn_set_flip_rate, 8u);
+                (void)proc_write(pid, base + g.got_fst_rva, (const uint8_t *)&g.fn_get_flip_st, 8u);
             }
         }
 
@@ -1335,9 +1500,6 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
         }
     }
 
-    if (stopped)
-        (void)kill((pid_t)pid, SIGCONT);
-
     return 1;
 }
 
@@ -1351,6 +1513,23 @@ uint32_t xom_wait_force120_result(uint32_t pid, const struct xom_rx_state *st) {
         if (proc_read(pid, st->f120_status_va, (uint8_t *)&v, 4u) == 0 && (v == 1u || v == 2u))
             return v;
         vt_bridge_poll((int)(FORCE120_WAIT_USEC / 1000u));
+    }
+    {
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+        struct kinfo_proc ki;
+        size_t sz = sizeof(ki);
+        uint32_t pad_btn = 0u;
+        struct fg_rt_ctx fctx;
+        memset(&ki, 0, sizeof(ki));
+        memset(&fctx, 0, sizeof(fctx));
+        (void)sysctl(mib, 4, &ki, &sz, NULL, 0);
+        if (st->pad_btn_va)
+            (void)proc_read(pid, st->pad_btn_va, (uint8_t *)&pad_btn, 4u);
+        if (st->fg_ctx_va)
+            (void)proc_read(pid, st->fg_ctx_va, (uint8_t *)&fctx, (uint32_t)sizeof(fctx));
+        logmsg("INFO", "xom_rx: wait120 diag ki_stat=%d ki_flag=0x%x reg=0x%x flips=%u execs=%u rate=%d pad=0x%x",
+               (int)ki.ki_stat, (unsigned)ki.ki_flag,
+               fctx.reg_state, fctx.flip_count, fctx.exec_count, fctx.game_flip_rate, pad_btn);
     }
     return 0u;
 }
