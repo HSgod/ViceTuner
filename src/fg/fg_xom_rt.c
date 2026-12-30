@@ -1155,9 +1155,10 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
             }
         }
         (void)pt_raw(PT_GETREGS, step_pid, (caddr_t)&dbg_regs, 0);
-        logmsg("INFO", "xom_rx: attached (st=0x%x nlwp=%d lwp=%d step=%d rip=0x%llx rfl=0x%llx susp=%u sc=0x%llx/%d)",
+        logmsg("INFO", "xom_rx: attached (st=0x%x nlwp=%d lwp=%d step=%d rip=0x%llx rax=0x%llx rfl=0x%llx susp=%u sc=0x%llx/%d)",
                st, nlwp, lwp_tid, (int)step_pid,
-               (unsigned long long)dbg_regs.r_rip, (unsigned long long)dbg_regs.r_rflags,
+               (unsigned long long)dbg_regs.r_rip, (unsigned long long)dbg_regs.r_rax,
+               (unsigned long long)dbg_regs.r_rflags,
                susp_cnt, (unsigned long long)sc_va, one_step);
     }
 
@@ -1261,8 +1262,15 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
 
 detach_out:
 #ifdef PT_RESUME
-    for (unsigned i = 0u; i < susp_cnt; i++)
-        (void)pt_raw(PT_RESUME, (pid_t)susp_lwps[i], 0, 0);
+    {
+        unsigned res_fail = 0u;
+        for (unsigned i = 0u; i < susp_cnt; i++) {
+            if (pt_raw(PT_RESUME, (pid_t)susp_lwps[i], 0, 0) != 0)
+                res_fail++;
+        }
+        if (res_fail > 0u)
+            logmsg("WARN", "xom_rx: PT_RESUME failed on %u/%u threads", res_fail, susp_cnt);
+    }
 #endif
     free(susp_lwps);
     if (attached) {
@@ -1321,7 +1329,7 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
     memset(&g, 0, sizeof(g));
 
     if (already_open && cfg->fg)
-        logmsg("INFO", "xom_rx: GTAVI already open; launch GTAVI after ViceTuner for FrameGen & 120 Hz");
+        logmsg("INFO", "xom_rx: post-boot RX stage (Shortcuts/Pause120/LFC; dmem_reserved=%d)", dmem_reserved);
     else if (!already_open && cfg->fg && !dmem_reserved)
         logmsg("WARN", "xom_rx: 64 MB Direct Memory not reserved; skipping FrameGen (120 Hz/LFC/Shortcuts still active)");
 

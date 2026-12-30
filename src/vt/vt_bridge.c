@@ -1553,6 +1553,10 @@ int vt_bridge_xom_active(void) {
     return g_st.xom_mode ? 1 : 0;
 }
 
+uint32_t vt_bridge_xom_fwtimer_rva(void) {
+    return g_xom_fwtimer_rva;
+}
+
 void vt_bridge_set_xom_fps_scan(uint32_t lo_rva, uint32_t hi_rva) {
     g_xom_scan_lo = lo_rva;
     g_xom_scan_hi = hi_rva;

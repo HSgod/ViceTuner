@@ -82,6 +82,7 @@ void vt_bridge_set_xom_fps_scan(uint32_t lo_rva, uint32_t hi_rva);
 void vt_bridge_set_xom_bss_bounds(uint32_t lo_rva, uint32_t hi_rva);
 void vt_bridge_set_xom_rx(const struct vt_xom_rx_addrs *rx);
 int  vt_bridge_xom_active(void);
+uint32_t vt_bridge_xom_fwtimer_rva(void);
 int  vt_bridge_pause120_active(void);
 uint32_t vt_pack_fg_pp_flags(const struct vt_config *cfg);
 void vt_bridge_detach(void);
