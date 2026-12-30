@@ -107,7 +107,12 @@ static inline int is_reg(const struct fg_rt_ctx *c) {
 static inline int is_fg_buf(int32_t cb) {
     return (uint32_t)(cb - FG_BUF_IDX_A) <= 1u;
 }
-static inline int is_60hz_mode(const struct fg_rt_ctx *c, uint32_t base_us) {
+static FG_NOINLINE int is_60hz_mode(const struct fg_rt_ctx *c, uint32_t base_us) {
+    /* If HDMI 120 Hz is active (force120_status == 1), never treat SetFlipRate(1)
+     * (emitted by unpatched retail XOM .text at 30 FPS) as a 60 Hz panel. */
+    if (__atomic_load_n((const volatile uint32_t *)((const char *)c - (FG_RT_CTX_RVA - FORCE120_STATUS_RVA)),
+                        __ATOMIC_RELAXED) == 1u)
+        return 0;
     /* True ONLY on real 60 Hz TVs (SetFlipRate(1) at 30 FPS). On 120 Hz HDMI
      * GTA VI requests rate==3 for 30 FPS; use full 120 Hz symmetric pacing there. */
     return __atomic_load_n(&c->game_flip_rate, __ATOMIC_RELAXED) == 1 && base_us > 28000u;
@@ -155,7 +160,12 @@ static FG_NOINLINE void drain_held_q(const struct fg_rt_syms *s, struct fg_rt_ct
     __atomic_store_n(&sched->held_flush, 0u, __ATOMIC_RELEASE);
 }
 static FG_NOINLINE uint32_t target_frame_us(const struct fg_rt_ctx *c) {
-    uint32_t g_us = *(const volatile uint32_t *)((const char *)c + (FG_TARGET_FT_US_RVA - FG_RT_CTX_RVA));
+    uint64_t ft_va = __atomic_load_n(
+        (const volatile uint64_t *)((const char *)c - FG_RT_TARGET_FT_PTR_OFF),
+        __ATOMIC_ACQUIRE);
+    uint32_t g_us = ft_va
+        ? *(const volatile uint32_t *)(uintptr_t)ft_va
+        : *(const volatile uint32_t *)((const char *)c + (FG_TARGET_FT_US_RVA - FG_RT_CTX_RVA));
     if (g_us > 0u) {
         if ((g_us - 32000u) <= 3000u)
             return 33367u; /* 30 -> 60 FPS on 59.94/119.88 Hz HDMI */

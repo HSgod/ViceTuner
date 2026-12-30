@@ -312,7 +312,7 @@ FG_HOST_TESTABLE int fg_hook_pad_got_slots(uint32_t pid, uint64_t base, uint64_t
     }
 }
 
-FG_HOST_TESTABLE void build_pad_btn_stub(uint8_t out[48], uint64_t orig_va, uint64_t btn_va) {
+void build_pad_btn_stub(uint8_t out[48], uint64_t orig_va, uint64_t btn_va) {
     memset(out, 0x90, 48);
     out[0]  = 0x56;                                     /* push rsi (save ScePadData*, 16B align) */
     out[1]  = 0x48; out[2]  = 0xb8;                     /* movabs rax, orig_scePadReadState */
@@ -330,7 +330,7 @@ FG_HOST_TESTABLE void build_pad_btn_stub(uint8_t out[48], uint64_t orig_va, uint
     out[37] = 0xc3;                                     /* ret */
 }
 
-FG_HOST_TESTABLE void build_exec_cnt_stub(uint8_t out[32], uint64_t cnt_va, uint64_t orig_va) {
+void build_exec_cnt_stub(uint8_t out[32], uint64_t cnt_va, uint64_t orig_va) {
     memset(out, 0x90, 32);
     out[0] = 0x48; out[1] = 0xb8;                       /* movabs rax, cnt_va */
     memcpy(out + 2, &cnt_va, 8);
@@ -344,7 +344,7 @@ FG_HOST_TESTABLE void build_exec_cnt_stub(uint8_t out[32], uint64_t cnt_va, uint
 /* Populate fg_rt_syms RELRO tables (pm4_init[50] + res_desc[3][14]) from the
  * shared fg_runtime.h initializers so fg_runtime.c emits compute CBs and
  * resolution descriptors with zero XOM .rodata and minimal .text footprint. */
-FG_HOST_TESTABLE void fg_fill_syms_tables(struct fg_rt_syms *syms) {
+void fg_fill_syms_tables(struct fg_rt_syms *syms) {
     static const uint32_t pm4_tpl[50] = FG_PM4_INIT_TABLE;
     static const uint32_t res_tpl[3][14] = FG_RES_DESC_TABLE;
     _Static_assert(sizeof(pm4_tpl) == sizeof(syms->pm4_init),
@@ -902,6 +902,11 @@ int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, u
         }
     }
     memset(&zero_ctx, 0, sizeof(zero_ctx));
+    {
+        uint64_t zero_ptr = 0ull;
+        (void)proc_write(pid, base + prof->fg_rt_ctx_rva - FG_RT_TARGET_FT_PTR_OFF,
+                         (const uint8_t *)&zero_ptr, sizeof(zero_ptr));
+    }
     if (proc_write(pid, base + prof->fg_rt_ctx_rva, (const uint8_t *)&zero_ctx, (uint32_t)sizeof(zero_ctx))) {
         logmsg("WARN", "fg_rt: ctx zero write failed at 0x%x", prof->fg_rt_ctx_rva);
         return 0;

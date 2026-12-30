@@ -29,4 +29,10 @@ int      patch_fg_blob_base(uint8_t *blob, size_t len, uint64_t eboot_base,
                             size_t *out_magic_off);
 uint64_t fg_runtime_cave_va(uint32_t pid, uint64_t base);
 
+/* Shared stub & table builders reused by Retail XO RX mode (fg_xom_rt.c). */
+struct fg_rt_syms;
+void build_pad_btn_stub(uint8_t out[48], uint64_t orig_va, uint64_t btn_va);
+void build_exec_cnt_stub(uint8_t out[32], uint64_t cnt_va, uint64_t orig_va);
+void fg_fill_syms_tables(struct fg_rt_syms *syms);
+
 #endif /* FG_HOST_H */

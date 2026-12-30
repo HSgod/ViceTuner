@@ -1,0 +1,1576 @@
+/* fg_xom_rt.c -- Retail XO (execute-only .text) RX Runtime Installer.
+ *
+ * Strictly zero eboot.bin .text reads or writes. Allocates a 64 KB MAP_ANON
+ * arena inside GTA VI via ptrace 1-step syscall, verifies hardware PTEs
+ * (P=1, U=1, NX=0) on all 4 RX pages via ptwalk_read_pte(), and hooks only
+ * readable .data.rel.ro GOT & vtable slots with readback verification and
+ * automatic rollback on any mismatch. */
+#include "fg_xom_rt.h"
+#include "build_profile.h"
+#include "fg_host.h"
+#include "fg_sched.h"
+#include "lfc_runtime.h"
+#include "patch_data.h"
+#include "proc_io.h"
+#include "ptwalk.h"
+#include "vt_bridge.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Compile-time verification that our 64 KB arena matches every fixed relative
+ * offset baked into FG_RUNTIME_BLOB (fg_runtime.c). */
+_Static_assert(XOM_ARENA_FG_SYMS_OFF - XOM_ARENA_F120_SYMS_OFF == (FG_RT_SYMS_RVA - FORCE120_SYM_RVA),
+               "arena f120_syms delta mismatch");
+_Static_assert(XOM_ARENA_FG_SYMS_OFF - XOM_ARENA_FG_CTRL_OFF == sizeof(struct fg_rt_ctrl),
+               "arena fg_rt_ctrl delta mismatch");
+_Static_assert(XOM_ARENA_FG_CTX_OFF - XOM_ARENA_PAD_BTN_OFF == (FG_RT_CTX_RVA - VT_PAD_BTN_RVA),
+               "arena pad_btn delta mismatch");
+_Static_assert(XOM_ARENA_FG_CTX_OFF - XOM_ARENA_F120_ST_OFF == (FG_RT_CTX_RVA - FORCE120_STATUS_RVA),
+               "arena force120_status delta mismatch");
+_Static_assert(XOM_ARENA_FG_CTX_OFF - XOM_ARENA_FT_PTR_OFF == FG_RT_TARGET_FT_PTR_OFF,
+               "arena ft_ptr delta mismatch");
+_Static_assert(XOM_ARENA_FG_CTX_OFF - XOM_ARENA_FT_FALLB_OFF == FG_RT_FALLBACK_FT_OFF,
+               "arena ft_fallback delta mismatch");
+_Static_assert(XOM_ARENA_FG_SYMS_OFF + sizeof(struct fg_rt_syms) <= 0x8000u,
+               "fg_rt_syms exceeds arena syms page");
+_Static_assert(XOM_ARENA_LFC_CTX_OFF + sizeof(struct lfc_rt_ctx) <= 0xc000u,
+               "lfc_rt_ctx exceeds arena ctx page");
+
+#define XOM_HEAP2_RESERVE_BYTES 0x04000000ull /* 64 MB */
+#define XOM_BASE_HEAP2_SHRUNK   (BASE_HEAP2_STOCK - XOM_HEAP2_RESERVE_BYTES)
+#define XOM_PRO_HEAP2_SHRUNK    (HEAP2_STOCK      - XOM_HEAP2_RESERVE_BYTES)
+
+int xom_find_heap2_in_buf(const uint8_t *buf, size_t len, size_t *out_off) {
+    size_t off;
+    if (!buf || len < 14u * 8u)
+        return 0;
+    for (off = 0u; off + 14u * 8u <= len; off += 8u) {
+        uint64_t q[14];
+        memcpy(q, buf + off, sizeof(q));
+        if ((q[0] == BASE_HEAP2_STOCK || q[0] == XOM_BASE_HEAP2_SHRUNK) &&
+            q[1] == 0ull &&
+            q[2] == 0x01db00000ull &&
+            q[3] == 0x041300000ull &&
+            (q[10] == HEAP2_STOCK || q[10] == XOM_PRO_HEAP2_SHRUNK) &&
+            q[11] == 0ull &&
+            q[12] == 0x03e600000ull &&
+            q[13] == 0x041300000ull) {
+            if (out_off)
+                *out_off = off;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int xom_find_upscaler_vtables_in_buf(const uint64_t *q, size_t nq,
+                                     uint64_t base, uint64_t text_hi,
+                                     size_t *out_pssr_idx) {
+    size_t i;
+    size_t fallback_idx = (size_t)-1;
+
+    if (!q || nq < 27u || text_hi <= base + 0x05000000ull)
+        return 0;
+
+    for (i = 6u; i + 20u < nq; i++) {
+        uint64_t v  = q[i];
+        uint64_t v2 = q[i + 20u];
+        uint64_t stub;
+        if (v < base + 0x05000000ull || v >= text_hi)
+            continue;
+        if (v2 <= v || v2 >= text_hi)
+            continue;
+        stub = q[i - 6u];
+        if (stub <= base || stub >= base + 0x20000ull)
+            continue;
+        if (q[i - 5u] != stub || q[i - 3u] != stub || q[i + 14u] != stub)
+            continue;
+        if ((v2 - v) == 0x4200ull) {
+            if (out_pssr_idx)
+                *out_pssr_idx = i;
+            return 1;
+        }
+        if (fallback_idx == (size_t)-1 &&
+            (v2 - v) >= 0x2000ull && (v2 - v) <= 0x8000ull &&
+            q[i - 1u] == v - 0x10ull &&
+            q[i + 17u] < v2 && (v2 - q[i + 17u]) <= 0x200ull) {
+            fallback_idx = i;
+        }
+    }
+    if (fallback_idx != (size_t)-1) {
+        if (out_pssr_idx)
+            *out_pssr_idx = fallback_idx;
+        return 1;
+    }
+    return 0;
+}
+
+int32_t xom_120hz_flip_rate_for_fps(uint32_t fps) {
+    if (fps >= 90u) return 0; /* 120 Hz */
+    if (fps >= 50u) return 1; /* 60 Hz  */
+    if (fps >= 35u) return 2; /* 40 Hz  */
+    return 1;                 /* 30 FPS: PS5 rejects rate=3; hold 60 Hz */
+}
+
+#ifndef HOST_TEST
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#include <sys/user.h>
+#include <sys/wait.h>
+#include <machine/reg.h>
+#include <unistd.h>
+
+#include <ps5/kernel.h>
+
+#include "fg_runtime_blob.h"
+#include "fg_shader_blob.h"
+#include "lfc_runtime_blob.h"
+
+_Static_assert(XOM_ARENA_FG_BLOB_OFF + sizeof(FG_RUNTIME_BLOB) <= XOM_ARENA_LFC_OFF,
+               "FG_RUNTIME_BLOB overlaps XOM_ARENA_LFC_OFF");
+_Static_assert(XOM_ARENA_LFC_OFF + sizeof(LFC_RUNTIME_BLOB) <= XOM_ARENA_FORCE120_OFF,
+               "LFC_RUNTIME_BLOB overlaps XOM_ARENA_FORCE120_OFF");
+_Static_assert(XOM_ARENA_FORCE120_OFF + sizeof(FORCE120_CAVE) <= XOM_ARENA_PAUSE120_OFF,
+               "FORCE120_CAVE overlaps XOM_ARENA_PAUSE120_OFF");
+_Static_assert(XOM_ARENA_PAUSE120_OFF + 64u <= XOM_ARENA_PAD_STUB_OFF,
+               "PAUSE120 stub overlaps XOM_ARENA_PAD_STUB_OFF");
+_Static_assert(XOM_ARENA_PAD_STUB_OFF + 48u <= XOM_ARENA_RX_SIZE,
+               "PAD_BTN stub exceeds 16 KB RX page");
+
+extern unsigned long KERNEL_OFFSET_VMSPACE_P_ROOT;
+uint64_t sceKernelGetTscFrequency(void);
+
+static int xom_hook_slot(uint32_t pid, uint64_t slot_va,
+                         uint64_t orig_fn, uint64_t hook_va) {
+    uint64_t rb = 0;
+    if (!proc_write(pid, slot_va, (const uint8_t *)&hook_va, 8u) &&
+        !proc_read(pid, slot_va, (uint8_t *)&rb, 8u) && rb == hook_va)
+        return 1;
+    (void)proc_write(pid, slot_va, (const uint8_t *)&orig_fn, 8u);
+    return 0;
+}
+
+static int xom_write_u64_verify(uint32_t pid, uint64_t va, uint64_t val) {
+    uint64_t rb = 0;
+    if (proc_write(pid, va, (const uint8_t *)&val, 8u) != 0)
+        return 0;
+    if (proc_read(pid, va, (uint8_t *)&rb, 8u) != 0)
+        return 0;
+    return rb == val;
+}
+
+/* Scan a [lo_va, hi_va) .rodata range in 4 KB chunks with 128-byte carry overlap. */
+static uint32_t xom_scan_rodata_heap2_range(uint32_t pid, uint64_t base,
+                                            uint64_t lo_va, uint64_t hi_va) {
+    uint8_t buf[0x1000u + 128u];
+    uint64_t cur = lo_va & ~7ull;
+    size_t carry = 0u;
+
+    while (cur < hi_va) {
+        uint64_t page_end = (cur & ~0xfffull) + 0x1000ull;
+        uint64_t chunk_end = (page_end < hi_va) ? page_end : hi_va;
+        uint32_t rd = (uint32_t)(chunk_end - cur);
+        if (rd == 0u)
+            break;
+        if (proc_read(pid, cur, buf + carry, rd) == 0) {
+            size_t total = carry + (size_t)rd;
+            size_t hit = 0u;
+            if (xom_find_heap2_in_buf(buf, total, &hit)) {
+                uint64_t win_va = cur - (uint64_t)carry;
+                return (uint32_t)((win_va + (uint64_t)hit) - base);
+            }
+            carry = (total >= 120u) ? 120u : total;
+            memmove(buf, buf + (total - carry), carry);
+        } else {
+            carry = 0u;
+        }
+        cur = chunk_end;
+    }
+    return 0u;
+}
+
+static uint32_t xom_locate_rodata_heap2_rva(uint32_t pid, uint64_t base) {
+    static const uint32_t KNOWN_RVAS[2] = { 0x09cc4648u, 0x09d65728u };
+    uint8_t probe[14u * 8u];
+    size_t hit = 0u;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+    size_t vm_sz = 0;
+    uint8_t *vm_buf, *ptr;
+    uint32_t found_rva = 0u;
+
+    /* Fast path: check known 01.003.001 and 01.000-01.002 RVAs first (< 0.1 ms). */
+    for (unsigned k = 0; k < 2u; k++) {
+        uint32_t rva = KNOWN_RVAS[k];
+        if (verify_ro_data_range(pid, base, rva, (uint32_t)sizeof(probe)) &&
+            proc_read(pid, base + rva, probe, (uint32_t)sizeof(probe)) == 0 &&
+            xom_find_heap2_in_buf(probe, sizeof(probe), &hit) && hit == 0u)
+            return rva;
+    }
+
+    /* Fallback: scan eboot.bin .rodata VMA (prot==KVME_PROT_READ, size>=8 MB). */
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return 0u;
+    vm_sz += vm_sz / 4u + 4096u;
+    vm_buf = (uint8_t *)malloc(vm_sz);
+    if (!vm_buf)
+        return 0u;
+    if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) == 0) {
+        for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+            struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+            if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+                break;
+            ptr += (size_t)kv->kve_structsize;
+            if (kv->kve_protection != KVME_PROT_READ || kv->kve_end <= kv->kve_start)
+                continue;
+            if (kv->kve_start < base + 0x08000000ull || kv->kve_end > base + 0x0c000000ull)
+                continue;
+            if (kv->kve_end - kv->kve_start < 0x00800000ull)
+                continue;
+            /* Table sits ~1.4 MB before end of .rodata across all GTA VI builds: scan tail 3 MB first. */
+            uint64_t tail_lo = (kv->kve_end - kv->kve_start > 0x00300000ull)
+                                   ? (kv->kve_end - 0x00300000ull) : kv->kve_start;
+            found_rva = xom_scan_rodata_heap2_range(pid, base, tail_lo, kv->kve_end);
+            if (!found_rva && tail_lo > kv->kve_start)
+                found_rva = xom_scan_rodata_heap2_range(pid, base, kv->kve_start, tail_lo + 128ull);
+            if (found_rva)
+                break;
+        }
+    }
+    free(vm_buf);
+    return found_rva;
+}
+
+int xom_reserve_rodata_heap2(uint32_t pid, uint64_t base, int want_fg) {
+    uint32_t base_rva = xom_locate_rodata_heap2_rva(pid, base);
+    uint32_t pro_rva;
+    uint64_t cur_base = 0, cur_pro = 0;
+    uint64_t tgt_base, tgt_pro;
+
+    if (!base_rva) {
+        if (want_fg)
+            logmsg("WARN", "xom_rx: .rodata Heap #2 table not found; cannot reserve 64 MB Direct Memory");
+        return 0;
+    }
+    pro_rva = base_rva + 0x50u;
+    if (proc_read(pid, base + base_rva, (uint8_t *)&cur_base, 8u) != 0 ||
+        proc_read(pid, base + pro_rva,  (uint8_t *)&cur_pro,  8u) != 0)
+        return 0;
+
+    tgt_base = want_fg ? XOM_BASE_HEAP2_SHRUNK : BASE_HEAP2_STOCK;
+    tgt_pro  = want_fg ? XOM_PRO_HEAP2_SHRUNK  : HEAP2_STOCK;
+
+    if (cur_base == tgt_base && cur_pro == tgt_pro) {
+        if (want_fg)
+            logmsg("OK", "xom_rx: .rodata Heap #2 @ 0x%x already reserved (-64 MB: Base %llu / Pro %llu MB)",
+                   base_rva, (unsigned long long)(cur_base >> 20), (unsigned long long)(cur_pro >> 20));
+        return 1;
+    }
+
+    if (!xom_write_u64_verify(pid, base + base_rva, tgt_base)) {
+        logmsg("WARN", "xom_rx: .rodata Base Heap #2 write failed at 0x%x", base_rva);
+        return 0;
+    }
+    if (!xom_write_u64_verify(pid, base + pro_rva, tgt_pro)) {
+        (void)xom_write_u64_verify(pid, base + base_rva, cur_base);
+        logmsg("WARN", "xom_rx: .rodata Pro Heap #2 write failed at 0x%x (rolled back Base)", pro_rva);
+        return 0;
+    }
+
+    if (want_fg) {
+        logmsg("OK", "xom_rx: reserved 64 MB Direct Memory via .rodata Heap #2 @ 0x%x "
+               "(Base %llu->%llu MB, Pro %llu->%llu MB)",
+               base_rva,
+               (unsigned long long)(cur_base >> 20), (unsigned long long)(tgt_base >> 20),
+               (unsigned long long)(cur_pro >> 20),  (unsigned long long)(tgt_pro >> 20));
+    } else {
+        logmsg("INFO", "xom_rx: restored stock .rodata Heap #2 @ 0x%x (Base %llu MB, Pro %llu MB)",
+               base_rva,
+               (unsigned long long)(tgt_base >> 20), (unsigned long long)(tgt_pro >> 20));
+    }
+    return 1;
+}
+
+/* --- ptrace remote syscall engine (verified on PS5 FW 14.40 retail XO) --- */
+
+struct pt_elev_ctx {
+    uint64_t saved_authid;
+    uint8_t  saved_caps[16];
+    int      active;
+};
+
+static int pt_elev_enter(struct pt_elev_ctx *ctx) {
+    pid_t me = getpid();
+    uint8_t all_ff[16];
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->saved_authid = kernel_get_ucred_authid(me);
+    if (!ctx->saved_authid)
+        return -1;
+    if (kernel_get_ucred_caps(me, ctx->saved_caps) != 0)
+        return -1;
+    if (kernel_set_ucred_authid(me, 0x4800000000010003ull) != 0)
+        return -1;
+    memset(all_ff, 0xff, sizeof(all_ff));
+    if (kernel_set_ucred_caps(me, all_ff) != 0) {
+        kernel_set_ucred_authid(me, ctx->saved_authid);
+        return -1;
+    }
+    ctx->active = 1;
+    return 0;
+}
+
+static void pt_elev_leave(struct pt_elev_ctx *ctx) {
+    if (!ctx || !ctx->active)
+        return;
+    pid_t me = getpid();
+    kernel_set_ucred_caps(me, ctx->saved_caps);
+    kernel_set_ucred_authid(me, ctx->saved_authid);
+    ctx->active = 0;
+}
+
+static int pt_raw(int req, pid_t pid, caddr_t addr, int data) {
+    return (int)syscall(SYS_ptrace, req, pid, addr, data);
+}
+
+static int pt_wait_bounded(pid_t pid, int *out_status) {
+    int status = 0;
+    for (unsigned i = 0; i < 8000u; i++) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r > 0) {
+            if (out_status) *out_status = status;
+            return 1;
+        }
+        if (r < 0 && errno != EINTR)
+            return -1;
+        usleep(250);
+    }
+    return 0;
+}
+
+static int pt_copy_mem(pid_t pid, int op, uint64_t addr, void *buf, size_t len) {
+    struct ptrace_io_desc iod;
+    iod.piod_op   = op;
+    iod.piod_offs = (void *)(uintptr_t)addr;
+    iod.piod_addr = buf;
+    iod.piod_len  = len;
+    return pt_raw(PT_IO, pid, (caddr_t)&iod, 0);
+}
+
+static uint64_t resolve_libkern_syscall(uint32_t pid, int *out_one_step) {
+    static const char *const NIDS[2] = { "HoLVWNanBBc", "W0xkN0+ZkCE" };
+    uint32_t lk_h = 0;
+    uint64_t nid_va = 0;
+    uint8_t code[32];
+
+    if (out_one_step) *out_one_step = 0;
+    (void)kernel_dynlib_handle((pid_t)pid, "libkernel.sprx", &lk_h);
+
+    for (unsigned ni = 0; ni < 2u && !nid_va; ni++) {
+        intptr_t a = 0;
+        if (lk_h) a = kernel_dynlib_resolve((pid_t)pid, lk_h, NIDS[ni]);
+        if (a <= 0) a = kernel_dynlib_resolve((pid_t)pid, 1u, NIDS[ni]);
+        if (a <= 0) a = kernel_dynlib_resolve((pid_t)pid, 0x2001u, NIDS[ni]);
+        if (a > 0) nid_va = (uint64_t)a;
+    }
+    if (!nid_va)
+        return 0;
+
+    memset(code, 0x5a, sizeof(code));
+    if (proc_read(pid, nid_va, code, (uint32_t)sizeof(code)) == 0) {
+        int all_5a = 1;
+        for (size_t i = 0; i < sizeof(code); i++) {
+            if (code[i] != 0x5au) { all_5a = 0; break; }
+        }
+        if (!all_5a) {
+            for (size_t i = 0; i + 1u < sizeof(code); i++) {
+                if (code[i] == 0x0fu && code[i + 1u] == 0x05u) {
+                    if (out_one_step) *out_one_step = 1;
+                    return nid_va + (uint64_t)i;
+                }
+            }
+        }
+    }
+    return nid_va + 0x0au;
+}
+
+static int pt_remote_syscall(pid_t pid, pid_t step_pid, uint64_t sc_va, int one_step,
+                             int sysno, uint64_t a1, uint64_t a2, uint64_t a3,
+                             uint64_t a4, uint64_t a5, uint64_t a6,
+                             uint64_t *out_rax, int *out_cf) {
+    struct reg bak, mod;
+    int st = 0;
+
+    if (out_rax) *out_rax = (uint64_t)-1;
+    if (out_cf)  *out_cf  = 1;
+
+    if (pt_raw(PT_GETREGS, step_pid, (caddr_t)&bak, 0) != 0)
+        return -1;
+
+    memcpy(&mod, &bak, sizeof(mod));
+    mod.r_rip = (int64_t)sc_va;
+    mod.r_rax = (int64_t)sysno;
+    mod.r_rdi = (int64_t)a1;
+    mod.r_rsi = (int64_t)a2;
+    mod.r_rdx = (int64_t)a3;
+    mod.r_r10 = (int64_t)a4;
+    mod.r_r8  = (int64_t)a5;
+    mod.r_r9  = (int64_t)a6;
+
+    if (pt_raw(PT_SETREGS, step_pid, (caddr_t)&mod, 0) != 0)
+        return -1;
+
+    if (one_step) {
+        if (pt_raw(PT_STEP, step_pid, (caddr_t)1, 0) != 0 ||
+            pt_wait_bounded(pid, &st) != 1 ||
+            pt_raw(PT_GETREGS, step_pid, (caddr_t)&mod, 0) != 0) {
+            (void)pt_raw(PT_SETREGS, step_pid, (caddr_t)&bak, 0);
+            return -1;
+        }
+    } else {
+        int ok = 0;
+        for (int s = 0; s < 6; s++) {
+            if (pt_raw(PT_STEP, step_pid, (caddr_t)1, 0) != 0 ||
+                pt_wait_bounded(pid, &st) != 1 ||
+                pt_raw(PT_GETREGS, step_pid, (caddr_t)&mod, 0) != 0) {
+                (void)pt_raw(PT_SETREGS, step_pid, (caddr_t)&bak, 0);
+                return -1;
+            }
+            if (mod.r_rsp > bak.r_rsp) {
+                ok = 1;
+                break;
+            }
+        }
+        if (!ok) {
+            (void)pt_raw(PT_SETREGS, step_pid, (caddr_t)&bak, 0);
+            return -1;
+        }
+    }
+
+    if (out_rax) *out_rax = (uint64_t)mod.r_rax;
+    if (out_cf)  *out_cf  = (int)(mod.r_rflags & 1);
+    if (pt_raw(PT_SETREGS, step_pid, (caddr_t)&bak, 0) != 0)
+        return -1;
+    return 0;
+}
+
+static int widen_vm_max_prot(uint32_t pid, uint64_t va, uint64_t len, uint16_t want_bits) {
+    intptr_t kproc = kernel_get_proc((pid_t)pid);
+    uint64_t vmspace = 0, cur = 0;
+    unsigned long root_off = KERNEL_OFFSET_VMSPACE_P_ROOT ? KERNEL_OFFSET_VMSPACE_P_ROOT : 0x1d0ul;
+
+    if (!kproc)
+        return -1;
+    if (kernel_copyout((intptr_t)(kproc + KERNEL_OFFSET_PROC_P_VMSPACE), &vmspace, 8) != 0 || !vmspace)
+        return -1;
+    if (kernel_copyout((intptr_t)(vmspace + root_off), &cur, 8) != 0 || !cur)
+        return -1;
+
+    for (int depth = 0; cur && depth < 256; depth++) {
+        uint64_t start = 0, end = 0;
+        if (kernel_copyout((intptr_t)(cur + 0x20), &start, 8) != 0 ||
+            kernel_copyout((intptr_t)(cur + 0x28), &end, 8) != 0)
+            return -1;
+        if (va < start) {
+            if (kernel_copyout((intptr_t)(cur + 0x10), &cur, 8) != 0)
+                return -1;
+        } else if (va >= end) {
+            if (kernel_copyout((intptr_t)(cur + 0x18), &cur, 8) != 0)
+                return -1;
+        } else {
+            break;
+        }
+    }
+    if (!cur)
+        return -1;
+
+    uint64_t limit = va + len;
+    for (int count = 0; cur && count < 64; count++) {
+        uint64_t start = 0;
+        uint16_t cur_max = 0;
+        if (kernel_copyout((intptr_t)(cur + 0x20), &start, 8) != 0)
+            return -1;
+        if (start >= limit)
+            break;
+        if (kernel_copyout((intptr_t)(cur + 0x66), &cur_max, 2) != 0)
+            return -1;
+        uint16_t new_max = (uint16_t)(cur_max | want_bits);
+        if (new_max != cur_max) {
+            if (kernel_copyin(&new_max, (intptr_t)(cur + 0x66), 2) != 0)
+                return -1;
+        }
+        if (kernel_copyout((intptr_t)(cur + 0x08), &cur, 8) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static uint32_t query_vma_prot(uint32_t pid, uint64_t va) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+    size_t vm_sz = 0;
+    uint8_t *vm_buf, *ptr;
+    uint32_t prot = 0;
+
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return 0;
+    vm_sz += vm_sz / 4u + 4096u;
+    vm_buf = (uint8_t *)malloc(vm_sz);
+    if (!vm_buf)
+        return 0;
+    if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) == 0) {
+        for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+            struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+            if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+                break;
+            ptr += (size_t)kv->kve_structsize;
+            if (va >= kv->kve_start && va < kv->kve_end) {
+                prot = (uint32_t)kv->kve_protection;
+                break;
+            }
+        }
+    }
+    free(vm_buf);
+    return prot;
+}
+
+/* Verify all 4 4KB pages of [rx_va, rx_va + 0x4000) have P=1, U=1, NX=0. */
+static int verify_rx_pages_pte(uint32_t pid, uint64_t rx_va, uint64_t *out_pte0) {
+    if (out_pte0) *out_pte0 = 0ull;
+    for (uint64_t off = 0ull; off < XOM_ARENA_RX_SIZE; off += 0x1000ull) {
+        uint64_t pte = 0ull;
+        int rc = ptwalk_read_pte(pid, rx_va + off, &pte);
+        if (off == 0ull && out_pte0)
+            *out_pte0 = pte;
+        if (rc != PTWALK_OK || (pte & 0x8000000000000005ull) != 0x5ull)
+            return 0;
+    }
+    return 1;
+}
+
+/* --- Build-agnostic .data.rel.ro GOT & vtable discovery --- */
+
+struct xom_gots {
+    /* Resolved dynamic library function VAs: */
+    uint64_t fn_open, fn_is_supp, fn_configure;
+    uint64_t fn_reg_bufs2, fn_submit_flip, fn_get_flip_st, fn_set_flip_rate, fn_unreg_bufs;
+    uint64_t fn_alloc_dmem, fn_map_dmem, fn_dmem_size, fn_proc_time_us, fn_pth_create, fn_usleep;
+    uint64_t fn_pad_rs, fn_pad_rd;
+    uint64_t fn_submit_dcb, fn_agc_compute, fn_dcb_set_flip;
+    /* Discovered .data.rel.ro GOT RVAs: */
+    uint32_t got_open_rva[4];
+    uint32_t got_open_n;
+    uint32_t got_reg_rva, got_flip_rva, got_fst_rva, got_sfr_rva;
+    uint32_t got_pad_rs_rva, got_pad_rd_rva;
+    uint32_t got_agc_dcb_rva, got_agc_comp_rva, got_dcb_sf_rva;
+    /* Discovered upscaler vtable RVAs & original .text target VAs: */
+    uint32_t vt_pssr_rva, vt_taa_rva;
+    uint64_t fn_pssr_exec, fn_taa2u_exec;
+};
+
+static void xom_resolve_dynlib_syms(uint32_t pid, struct xom_gots *g) {
+    uint32_t vo_h = 0, pad_h = 0, lk_h = 0, agcd_h = 0, agc_h = 0;
+
+    if (kernel_dynlib_handle((pid_t)pid, "libSceVideoOut.sprx", &vo_h) == 0 && vo_h) {
+        g->fn_open          = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutOpen");
+        g->fn_is_supp       = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutIsOutputSupported");
+        g->fn_configure     = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutConfigureOutput");
+        g->fn_reg_bufs2     = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutRegisterBuffers2");
+        g->fn_submit_flip   = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutSubmitFlip");
+        g->fn_get_flip_st   = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutGetFlipStatus");
+        g->fn_set_flip_rate = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutSetFlipRate");
+        g->fn_unreg_bufs    = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutUnregisterBuffers");
+    }
+    if (kernel_dynlib_handle((pid_t)pid, "libScePad.sprx", &pad_h) == 0 && pad_h) {
+        g->fn_pad_rs = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, pad_h, "scePadReadState");
+        g->fn_pad_rd = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, pad_h, "scePadRead");
+    }
+    if (kernel_dynlib_handle((pid_t)pid, "libkernel.sprx", &lk_h) == 0 && lk_h) {
+        g->fn_alloc_dmem   = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, lk_h, "sceKernelAllocateDirectMemory");
+        g->fn_map_dmem     = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, lk_h, "sceKernelMapDirectMemory");
+        g->fn_dmem_size    = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, lk_h, "sceKernelGetDirectMemorySize");
+        g->fn_proc_time_us = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, lk_h, "sceKernelGetProcessTime");
+        g->fn_pth_create   = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, lk_h, "scePthreadCreate");
+        g->fn_usleep       = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, lk_h, "sceKernelUsleep");
+    }
+    if ((kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.sprx", &agcd_h) == 0 && agcd_h) ||
+        (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.prx", &agcd_h) == 0 && agcd_h)) {
+        /* Verified exact PS5 NIDs from GTA VI DT_JMPREL:
+         *   UglJIZjGssM = sceAgcDriverSubmitDcb
+         *   gSRnr79F8tQ = libSceAgcDriver async compute submit */
+        intptr_t dcb  = kernel_dynlib_resolve((pid_t)pid, agcd_h, "UglJIZjGssM");
+        intptr_t comp = kernel_dynlib_resolve((pid_t)pid, agcd_h, "gSRnr79F8tQ");
+        if (dcb  > 0) g->fn_submit_dcb  = (uint64_t)dcb;
+        if (comp > 0) g->fn_agc_compute = (uint64_t)comp;
+    }
+    if (kernel_dynlib_handle((pid_t)pid, "libSceAgc.sprx", &agc_h) == 0 && agc_h) {
+        g->fn_dcb_set_flip = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, agc_h, "sceAgcDcbSetFlip");
+        if (!g->fn_dcb_set_flip)
+            g->fn_dcb_set_flip = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, agc_h, "sceAgcAcbSetFlip");
+        if (!g->fn_dcb_set_flip)
+            g->fn_dcb_set_flip = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, agc_h, "sceAgcSetFlip");
+    }
+}
+
+static void xom_discover_gots_and_vtables(uint32_t pid, uint64_t base, struct xom_gots *g) {
+    const struct vt_build_profile *prof = vt_profile_get();
+    uint32_t agcd_h = 0;
+    uint64_t agcd_base = 0, agcd_lo = 0, agcd_hi = 0;
+    uint64_t text_hi = base + 0x09000000ull;
+    uint32_t agc_pair_rva[2] = { 0u, 0u };
+    uint64_t agc_pair_fn[2]  = { 0ull, 0ull };
+    uint32_t agc_seen = 0u;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+    size_t vm_sz = 0;
+    uint8_t *vm_buf, *ptr;
+
+    memset(g, 0, sizeof(*g));
+    xom_resolve_dynlib_syms(pid, g);
+
+    if ((kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.sprx", &agcd_h) == 0 && agcd_h) ||
+        (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.prx", &agcd_h) == 0 && agcd_h)) {
+        intptr_t mb = kernel_dynlib_mapbase_addr((pid_t)pid, agcd_h);
+        if (mb > 0) agcd_base = (uint64_t)mb;
+    }
+
+    /* Fast-path seed for mapped profiles (still scan GOT for multi-slot open / pad / dcb_sf): */
+    if (prof->pssr_exec_vtable_rva && prof->taa2u_exec_vtable_rva) {
+        uint64_t vp = 0, vt = 0;
+        if (proc_read(pid, base + prof->pssr_exec_vtable_rva,  (uint8_t *)&vp, 8u) == 0 &&
+            proc_read(pid, base + prof->taa2u_exec_vtable_rva, (uint8_t *)&vt, 8u) == 0 &&
+            vp == base + prof->pssr_exec_rva && vt == base + prof->taa2u_exec_rva) {
+            g->vt_pssr_rva   = prof->pssr_exec_vtable_rva;
+            g->vt_taa_rva    = prof->taa2u_exec_vtable_rva;
+            g->fn_pssr_exec  = vp;
+            g->fn_taa2u_exec = vt;
+        }
+    }
+
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return;
+    vm_sz += vm_sz / 4u + 4096u;
+    vm_buf = (uint8_t *)malloc(vm_sz);
+    if (!vm_buf)
+        return;
+    if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) != 0) {
+        free(vm_buf);
+        return;
+    }
+
+    for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+        struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+        if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        if (kv->kve_start == base && (kv->kve_protection & KVME_PROT_EXEC))
+            text_hi = kv->kve_end;
+        if (agcd_base && (kv->kve_protection & KVME_PROT_EXEC) &&
+            kv->kve_start >= agcd_base && kv->kve_start - agcd_base <= 0x100000ull && !agcd_lo) {
+            agcd_lo = kv->kve_start;
+            agcd_hi = kv->kve_end;
+        }
+    }
+
+    /* Scan eboot.bin .data.rel.ro VMAs (prot==KVME_PROT_READ, strictly never .text)
+     * with a 64-qword overlap carry so vtables straddling a 4 KB page never miss. */
+    for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+        struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+        uint64_t q[512 + 64];
+        size_t carry = 0u;
+        if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        if (kv->kve_protection != KVME_PROT_READ || kv->kve_end <= kv->kve_start)
+            continue;
+        if (kv->kve_start < base + 0x08000000ull || kv->kve_end > base + 0x0c000000ull)
+            continue;
+        /* Skip large .rodata (> 8 MB) — GOT & vtables live in .data.rel.ro (~5 MB). */
+        if (kv->kve_end - kv->kve_start > 0x00800000ull)
+            continue;
+
+        for (uint64_t va = kv->kve_start; va < kv->kve_end; va += 0x1000ull) {
+            uint32_t chunk = (uint32_t)((kv->kve_end - va < 0x1000ull) ? (kv->kve_end - va) : 0x1000ull);
+            if (proc_read(pid, va, (uint8_t *)(q + carry), chunk) != 0) {
+                carry = 0u;
+                continue;
+            }
+            uint32_t nq = chunk / 8u;
+            /* Scan newly read qwords for GOT slots: */
+            for (uint32_t i = 0; i < nq; i++) {
+                uint64_t v = q[carry + i];
+                uint32_t rva = (uint32_t)((va - base) + (uint64_t)i * 8u);
+                if (g->fn_open && v == g->fn_open && g->got_open_n < 4u)
+                    g->got_open_rva[g->got_open_n++] = rva;
+                if (!g->got_reg_rva    && g->fn_reg_bufs2     && v == g->fn_reg_bufs2)     g->got_reg_rva    = rva;
+                if (!g->got_flip_rva   && g->fn_submit_flip   && v == g->fn_submit_flip)   g->got_flip_rva   = rva;
+                if (!g->got_fst_rva    && g->fn_get_flip_st   && v == g->fn_get_flip_st)   g->got_fst_rva    = rva;
+                if (!g->got_sfr_rva    && g->fn_set_flip_rate && v == g->fn_set_flip_rate) g->got_sfr_rva    = rva;
+                if (!g->got_pad_rs_rva && g->fn_pad_rs        && v == g->fn_pad_rs)        g->got_pad_rs_rva = rva;
+                if (!g->got_pad_rd_rva && g->fn_pad_rd        && v == g->fn_pad_rd)        g->got_pad_rd_rva = rva;
+                if (!g->got_agc_dcb_rva  && g->fn_submit_dcb  && v == g->fn_submit_dcb)    g->got_agc_dcb_rva  = rva;
+                if (!g->got_agc_comp_rva && g->fn_agc_compute && v == g->fn_agc_compute)   g->got_agc_comp_rva = rva;
+                if (!g->got_dcb_sf_rva   && g->fn_dcb_set_flip && v == g->fn_dcb_set_flip) g->got_dcb_sf_rva   = rva;
+                if (agcd_lo && v >= agcd_lo && v < agcd_hi) {
+                    if (agc_seen < 2u) {
+                        agc_pair_rva[agc_seen] = rva;
+                        agc_pair_fn[agc_seen]  = v;
+                    }
+                    agc_seen++;
+                }
+            }
+            /* Scan combined [carry + nq] window for PSSR/TAA2U vtables if not found yet: */
+            {
+                size_t total_q = carry + (size_t)nq;
+                if (!g->vt_pssr_rva) {
+                    size_t idx = 0u;
+                    if (xom_find_upscaler_vtables_in_buf(q, total_q, base, text_hi, &idx)) {
+                        uint64_t win_va = va - (uint64_t)carry * 8ull;
+                        g->vt_pssr_rva   = (uint32_t)((win_va + (uint64_t)idx * 8ull) - base);
+                        g->vt_taa_rva    = g->vt_pssr_rva + 0xa0u;
+                        g->fn_pssr_exec  = q[idx];
+                        g->fn_taa2u_exec = q[idx + 20u];
+                    }
+                }
+                carry = (total_q >= 64u) ? 64u : total_q;
+                if (carry > 0u)
+                    memmove(q, q + (total_q - carry), carry * sizeof(uint64_t));
+            }
+        }
+    }
+
+    /* Fallback for AGC GOTs if kernel_dynlib_resolve returned 0:
+     * 1) Mapped profile RVAs verified inside libSceAgcDriver exec range
+     * 2) Adjacent pair agc_pair_rva[0..1] (+0x0 / +0x8) inside libSceAgcDriver exec range */
+    if ((!g->got_agc_dcb_rva || !g->got_agc_comp_rva) && agcd_lo) {
+        if (prof->agc_submit_dcb_got_rva && prof->agc_compute_got_rva) {
+            uint64_t vd = 0, vc = 0;
+            if (proc_read(pid, base + prof->agc_submit_dcb_got_rva, (uint8_t *)&vd, 8u) == 0 &&
+                proc_read(pid, base + prof->agc_compute_got_rva,    (uint8_t *)&vc, 8u) == 0 &&
+                vd >= agcd_lo && vd < agcd_hi && vc >= agcd_lo && vc < agcd_hi && vd != vc) {
+                g->got_agc_dcb_rva  = prof->agc_submit_dcb_got_rva;
+                g->got_agc_comp_rva = prof->agc_compute_got_rva;
+                g->fn_submit_dcb    = vd;
+                g->fn_agc_compute   = vc;
+            }
+        }
+        if ((!g->got_agc_dcb_rva || !g->got_agc_comp_rva) &&
+            agc_seen >= 2u && agc_pair_rva[1] == agc_pair_rva[0] + 8u &&
+            agc_pair_fn[0] != agc_pair_fn[1]) {
+            g->got_agc_dcb_rva  = agc_pair_rva[0];
+            g->got_agc_comp_rva = agc_pair_rva[1];
+            g->fn_submit_dcb    = agc_pair_fn[0];
+            g->fn_agc_compute   = agc_pair_fn[1];
+        }
+    }
+
+    free(vm_buf);
+}
+
+/* Detect if a previous ViceTuner instance already installed our 64 KB XOM RX arena. */
+static int xom_detect_existing_arena(uint32_t pid, uint64_t base,
+                                     const struct xom_gots *g, struct xom_rx_state *st) {
+    const struct vt_build_profile *prof = vt_profile_get();
+    uint32_t reg_rva = prof->vo_reg_bufs2_got_rva;
+    uint32_t flip_rva = prof->vo_submit_flip_got_rva;
+    uint32_t fst_rva = prof->vo_get_flip_status_got_rva;
+    uint32_t sfr_rva = prof->vo_set_flip_rate_got_rva;
+    uint64_t cur_reg = 0, cur_flip = 0, cur_fst = 0, cur_sfr = 0;
+
+    if (!reg_rva || !flip_rva || !fst_rva || !sfr_rva)
+        return 0;
+    if (proc_read(pid, base + reg_rva,  (uint8_t *)&cur_reg,  8u) != 0 ||
+        proc_read(pid, base + flip_rva, (uint8_t *)&cur_flip, 8u) != 0 ||
+        proc_read(pid, base + fst_rva,  (uint8_t *)&cur_fst,  8u) != 0 ||
+        proc_read(pid, base + sfr_rva,  (uint8_t *)&cur_sfr,  8u) != 0)
+        return 0;
+
+    uint64_t arena = 0ull;
+    int is_fg = 0, is_lfc = 0;
+    if (cur_reg != 0ull && cur_reg != g->fn_reg_bufs2 && (cur_reg & 0xfffu) == FG_ENTRY_REG_BUFS2 &&
+        cur_flip == cur_reg - FG_ENTRY_REG_BUFS2 + FG_ENTRY_SUBMIT_FLIP) {
+        arena = cur_reg - FG_ENTRY_REG_BUFS2;
+        uint32_t magic = 0u;
+        uint64_t ctx_ptr = 0ull;
+        if (proc_read(pid, arena + XOM_ARENA_FG_SYMS_OFF, (uint8_t *)&magic, 4u) == 0 &&
+            proc_read(pid, arena + XOM_ARENA_FG_SYMS_OFF + 8u, (uint8_t *)&ctx_ptr, 8u) == 0 &&
+            magic == FG_CTX_MAGIC && ctx_ptr == arena + XOM_ARENA_FG_CTX_OFF) {
+            is_fg = 1;
+        } else {
+            arena = 0ull;
+        }
+    } else if (cur_fst != 0ull && cur_fst != g->fn_get_flip_st &&
+               cur_sfr == cur_fst - LFC_ENTRY_GET_FLIP_STATUS + LFC_ENTRY_SET_FLIP_RATE &&
+               cur_fst > XOM_ARENA_LFC_OFF) {
+        arena = cur_fst - XOM_ARENA_LFC_OFF - LFC_ENTRY_GET_FLIP_STATUS;
+        if ((arena & 0xfffu) == 0ull) {
+            uint64_t fn_fst = 0ull;
+            if (proc_read(pid, arena + XOM_ARENA_LFC_CTX_OFF + offsetof(struct lfc_rt_ctx, fn_get_flip_st),
+                          (uint8_t *)&fn_fst, 8u) == 0 && fn_fst == g->fn_get_flip_st) {
+                is_lfc = 1;
+            } else {
+                arena = 0ull;
+            }
+        } else {
+            arena = 0ull;
+        }
+    }
+
+    if (!arena)
+        return 0;
+
+    memset(st, 0, sizeof(*st));
+    st->rx_active      = 1;
+    st->fg_active      = is_fg;
+    st->lfc_ready      = !is_fg;
+    st->lfc_hooked     = is_lfc;
+    st->reattached     = 1;
+    st->arena_va       = arena;
+    st->fg_ctrl_va     = arena + XOM_ARENA_FG_CTRL_OFF;
+    st->fg_syms_va     = arena + XOM_ARENA_FG_SYMS_OFF;
+    st->fg_ctx_va      = arena + XOM_ARENA_FG_CTX_OFF;
+    st->lfc_ctx_va     = arena + XOM_ARENA_LFC_CTX_OFF;
+    st->pad_btn_va     = arena + XOM_ARENA_PAD_BTN_OFF;
+    st->f120_status_va = arena + XOM_ARENA_F120_ST_OFF;
+    st->ft_ptr_va      = arena + XOM_ARENA_FT_PTR_OFF;
+    st->ft_fallback_va = arena + XOM_ARENA_FT_FALLB_OFF;
+    st->got_fst_rva    = fst_rva;
+    st->got_sfr_rva    = sfr_rva;
+    st->fn_get_flip_st   = g->fn_get_flip_st;
+    st->fn_set_flip_rate = g->fn_set_flip_rate;
+    {
+        uint32_t f120 = 0u;
+        if (proc_read(pid, st->f120_status_va, (uint8_t *)&f120, 4u) == 0 && f120 == 1u)
+            st->hz120_active = 1;
+    }
+    logmsg("OK", "xom_rx: re-attached to live Retail XO RX arena @ 0x%llx (fg=%d lfc=%d hz120=%d)",
+           (unsigned long long)arena, is_fg, is_lfc, st->hz120_active);
+    return 1;
+}
+
+static void populate_arena_buffers(uint64_t arena_va, uint64_t eboot_base,
+                                   const struct vt_config *cfg, const struct xom_gots *g,
+                                   uint8_t rx_buf[XOM_ARENA_RX_SIZE],
+                                   uint8_t syms_page[0x4000],
+                                   uint8_t ctx_page[0x1000]) {
+    const struct vt_build_profile *prof = vt_profile_get();
+    struct force120_syms f120;
+    struct fg_rt_ctrl ctrl;
+    struct fg_rt_syms syms;
+    struct lfc_rt_ctx lctx;
+    uint8_t fg_blob[sizeof(FG_RUNTIME_BLOB)];
+    uint8_t lfc_blob[sizeof(LFC_RUNTIME_BLOB)];
+    uint8_t f120_cave[sizeof(FORCE120_CAVE)];
+    uint8_t p120_stub[64];
+    uint8_t pad_stub[48];
+    uint32_t want_fps = cfg->fps ? cfg->fps : 60u;
+    uint32_t fallback_us = 1000000u / want_fps;
+    uint64_t ft_ptr = prof->g_target_frametime_us_rva
+                          ? (eboot_base + prof->g_target_frametime_us_rva)
+                          : (arena_va + XOM_ARENA_FT_FALLB_OFF);
+
+    memset(rx_buf, 0xcc, XOM_ARENA_RX_SIZE);
+    memset(syms_page, 0, 0x4000u);
+    memset(ctx_page, 0, 0x1000u);
+
+    /* 1. Relocate FG_RUNTIME_BLOB -> arena_va + XOM_ARENA_FG_SYMS_OFF */
+    memcpy(fg_blob, FG_RUNTIME_BLOB, sizeof(fg_blob));
+    (void)patch_fg_blob_base(fg_blob, sizeof(fg_blob), arena_va + XOM_ARENA_FG_SYMS_OFF, NULL);
+    memcpy(rx_buf + XOM_ARENA_FG_BLOB_OFF, fg_blob, sizeof(fg_blob));
+
+    /* 2. Relocate LFC_RUNTIME_BLOB -> arena_va + XOM_ARENA_LFC_CTX_OFF */
+    memcpy(lfc_blob, LFC_RUNTIME_BLOB, sizeof(lfc_blob));
+    (void)patch_fg_blob_base(lfc_blob, sizeof(lfc_blob), arena_va + XOM_ARENA_LFC_CTX_OFF, NULL);
+    memcpy(rx_buf + XOM_ARENA_LFC_OFF, lfc_blob, sizeof(lfc_blob));
+
+    /* 3. Build FORCE120_CAVE using arena-relative offsets (exact RIP-rel disp32) */
+    build_force120_cave_ex(f120_cave, XOM_ARENA_FORCE120_OFF,
+                           XOM_ARENA_F120_SYMS_OFF, XOM_ARENA_F120_ST_OFF);
+    memcpy(rx_buf + XOM_ARENA_FORCE120_OFF, f120_cave, sizeof(f120_cave));
+
+    /* 4. Build PAUSE120 exec counter stubs (TAA2U at +0, PSSR at +32) */
+    if (g->fn_taa2u_exec && g->fn_pssr_exec) {
+        uint64_t cnt_va = arena_va + XOM_ARENA_FG_CTX_OFF + offsetof(struct fg_rt_ctx, exec_count);
+        build_exec_cnt_stub(p120_stub,      cnt_va, g->fn_taa2u_exec);
+        build_exec_cnt_stub(p120_stub + 32, cnt_va, g->fn_pssr_exec);
+        memcpy(rx_buf + XOM_ARENA_PAUSE120_OFF, p120_stub, sizeof(p120_stub));
+    }
+
+    /* 5. Build PAD_BTN shortcut stub (used when FG is OFF) */
+    if (g->fn_pad_rs) {
+        build_pad_btn_stub(pad_stub, g->fn_pad_rs, arena_va + XOM_ARENA_PAD_BTN_OFF);
+        memcpy(rx_buf + XOM_ARENA_PAD_STUB_OFF, pad_stub, sizeof(pad_stub));
+    }
+
+    /* 6. Populate force120_syms (leave zero when refresh_hz == 60 so fallback 120 Hz stays off) */
+    memset(&f120, 0, sizeof(f120));
+    if (cfg->refresh_hz != REFRESH_HZ_60) {
+        f120.fn_open         = g->fn_open;
+        f120.fn_is_supported = g->fn_is_supp;
+        f120.fn_configure    = g->fn_configure;
+    }
+    memcpy(syms_page + (XOM_ARENA_F120_SYMS_OFF - 0x4000u), &f120, sizeof(f120));
+
+    /* 7. Populate live fg_rt_ctrl */
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.fg_paused    = cfg->fg ? 0u : 1u;
+    ctrl.atw_disabled = cfg->atw ? 0u : 1u;
+    ctrl.fg_mode      = (cfg->fg_mode <= 3u) ? cfg->fg_mode : 1u;
+    ctrl.pp_flags     = vt_pack_fg_pp_flags(cfg);
+    memcpy(syms_page + (XOM_ARENA_FG_CTRL_OFF - 0x4000u), &ctrl, sizeof(ctrl));
+
+    /* 8. Populate fg_rt_syms */
+    memset(&syms, 0, sizeof(syms));
+    syms.magic             = FG_CTX_MAGIC;
+    syms.flags             = 15u;
+    syms.base              = arena_va + XOM_ARENA_FG_CTX_OFF;
+    syms.fn_reg_bufs2      = g->fn_reg_bufs2;
+    syms.fn_submit_flip    = g->fn_submit_flip;
+    syms.fn_taa2u_exec     = g->fn_taa2u_exec;
+    syms.fn_pssr_exec      = g->fn_pssr_exec;
+    syms.fn_alloc_dmem     = g->fn_alloc_dmem;
+    syms.fn_map_dmem       = g->fn_map_dmem;
+    syms.fn_dmem_size      = g->fn_dmem_size;
+    syms.fn_proc_time_us   = g->fn_proc_time_us;
+    syms.fn_get_flip_st    = g->fn_get_flip_st;
+    syms.fn_set_flip_rate  = g->fn_set_flip_rate;
+    syms.fn_agc_compute    = g->fn_agc_compute;
+    syms.fn_pth_create     = g->fn_pth_create;
+    syms.fn_usleep         = g->fn_usleep;
+    memcpy(syms.thr_name, "fg_pace", 8);
+    syms.out_w             = 3840u;
+    syms.out_h             = 2160u;
+    syms.inv_out_w_bits    = float_bits(1.0f / 3840.0f);
+    syms.inv_out_h_bits    = float_bits(1.0f / 2160.0f);
+    syms.half_out_w_bits   = float_bits(0.5f * 3840.0f);
+    syms.half_out_h_bits   = float_bits(0.5f * 2160.0f);
+    syms.tsc_khz           = (uint32_t)(sceKernelGetTscFrequency() / 1000ull);
+    syms.shader_size       = (uint32_t)sizeof(FG_SHADER_BLOB);
+    memcpy(syms.shader_code, FG_SHADER_BLOB, sizeof(FG_SHADER_BLOB));
+    fg_fill_syms_tables(&syms);
+    syms.fn_pad_read_state = g->got_pad_rs_rva ? g->fn_pad_rs : g->fn_pad_rd;
+    syms.fn_unreg_bufs     = g->fn_unreg_bufs;
+    syms.fn_submit_dcb     = g->fn_submit_dcb;
+    syms.fn_dcb_set_flip   = g->fn_dcb_set_flip;
+    memcpy(syms_page + (XOM_ARENA_FG_SYMS_OFF - 0x4000u), &syms, sizeof(syms));
+
+    /* 9. Populate ctx page: fallback target_ft_us + pointer + initial lfc_rt_ctx */
+    memcpy(ctx_page + (XOM_ARENA_FT_FALLB_OFF - 0x8000u), &fallback_us, sizeof(fallback_us));
+    memcpy(ctx_page + (XOM_ARENA_FT_PTR_OFF   - 0x8000u), &ft_ptr, sizeof(ft_ptr));
+
+    memset(&lctx, 0, sizeof(lctx));
+    lctx.off               = 1u; /* armed OFF until xom_lfc_apply enables it */
+    lctx.fn_get_flip_st    = g->fn_get_flip_st;
+    lctx.fn_set_flip_rate  = g->fn_set_flip_rate;
+    lctx.fn_next_flip_rate = g->fn_set_flip_rate;
+    lctx.game_flip_rate    = xom_120hz_flip_rate_for_fps(want_fps);
+    lctx.held_rate         = LFC_NO_RATE;
+    lctx.tsc_freq          = sceKernelGetTscFrequency();
+    memcpy(ctx_page + (XOM_ARENA_LFC_CTX_OFF - 0x8000u), &lctx, sizeof(lctx));
+}
+
+static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
+                                          const struct vt_config *cfg,
+                                          const struct xom_gots *g) {
+    struct pt_elev_ctx elev;
+    uint8_t *rx_buf = NULL, *syms_page = NULL, *ctx_page = NULL;
+    uint64_t sc_va = 0, arena_va = 0, pte0 = 0;
+    int one_step = 0, attached = 0;
+    pid_t step_pid = (pid_t)pid;
+
+    sc_va = resolve_libkern_syscall(pid, &one_step);
+    if (!sc_va) {
+        logmsg("WARN", "xom_rx: could not resolve libkernel syscall gadget; staying in Data-Only mode");
+        return 0ull;
+    }
+
+    rx_buf    = (uint8_t *)malloc(XOM_ARENA_RX_SIZE);
+    syms_page = (uint8_t *)malloc(0x4000u);
+    ctx_page  = (uint8_t *)malloc(0x1000u);
+    if (!rx_buf || !syms_page || !ctx_page) {
+        free(rx_buf); free(syms_page); free(ctx_page);
+        return 0ull;
+    }
+
+    if (pt_elev_enter(&elev) != 0) {
+        logmsg("WARN", "xom_rx: ucred elevate failed; staying in Data-Only mode");
+        free(rx_buf); free(syms_page); free(ctx_page);
+        return 0ull;
+    }
+
+    if (pt_raw(PT_ATTACH, (pid_t)pid, 0, 0) != 0) {
+        logmsg("WARN", "xom_rx: PT_ATTACH failed (errno=%d); staying in Data-Only mode", errno);
+        pt_elev_leave(&elev);
+        free(rx_buf); free(syms_page); free(ctx_page);
+        return 0ull;
+    }
+    attached = 1;
+
+    {
+        int st = 0;
+        if (pt_wait_bounded((pid_t)pid, &st) != 1) {
+            logmsg("WARN", "xom_rx: waitpid after PT_ATTACH failed");
+            goto detach_out;
+        }
+        int nlwp = pt_raw(PT_GETNUMLWPS, (pid_t)pid, 0, 0);
+        if (nlwp > 0) {
+            int *lwps = (int *)malloc((size_t)nlwp * sizeof(int));
+            if (lwps) {
+                if (pt_raw(PT_GETLWPLIST, (pid_t)pid, (caddr_t)lwps, nlwp) > 0 && lwps[0] > 0)
+                    step_pid = (pid_t)lwps[0];
+                free(lwps);
+            }
+        }
+    }
+
+    /* Path A: MAP_PRIVATE | MAP_ANON (64 KB) */
+    {
+        uint64_t map_va = 0, rc_mp = 0, rc_ml = 0;
+        int cf_map = 1, cf_mp = 1, cf_ml = 1;
+
+        if (pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mmap,
+                              0ull, (uint64_t)XOM_ARENA_SIZE,
+                              (uint64_t)(PROT_READ | PROT_WRITE),
+                              (uint64_t)(MAP_PRIVATE | MAP_ANON), (uint64_t)-1, 0ull,
+                              &map_va, &cf_map) == 0 &&
+            cf_map == 0 && map_va >= 0x100000ull && map_va < 0x0000800000000000ull) {
+
+            populate_arena_buffers(map_va, base, cfg, g, rx_buf, syms_page, ctx_page);
+
+            if (pt_copy_mem((pid_t)pid, PIOD_WRITE_D, map_va, rx_buf, XOM_ARENA_RX_SIZE) == 0 &&
+                pt_copy_mem((pid_t)pid, PIOD_WRITE_D, map_va + 0x4000ull, syms_page, 0x4000u) == 0 &&
+                pt_copy_mem((pid_t)pid, PIOD_WRITE_D, map_va + 0x8000ull, ctx_page,  0x1000u) == 0) {
+
+                (void)widen_vm_max_prot(pid, map_va, XOM_ARENA_RX_SIZE,
+                                        (uint16_t)(PROT_READ | PROT_EXEC));
+                (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mprotect,
+                                        map_va, XOM_ARENA_RX_SIZE,
+                                        (uint64_t)(PROT_READ | PROT_EXEC),
+                                        0, 0, 0, &rc_mp, &cf_mp);
+                (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mlock,
+                                        map_va, XOM_ARENA_SIZE, 0, 0, 0, 0, &rc_ml, &cf_ml);
+
+                if (!verify_rx_pages_pte(pid, map_va, &pte0)) {
+                    uint64_t rc_ms = 0;
+                    int cf_ms = 1;
+                    (void)kernel_mprotect((pid_t)pid, (intptr_t)map_va, XOM_ARENA_RX_SIZE,
+                                          PROT_READ | PROT_EXEC);
+                    (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_msync,
+                                            map_va, XOM_ARENA_RX_SIZE, (uint64_t)MS_SYNC,
+                                            0, 0, 0, &rc_ms, &cf_ms);
+                    (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mlock,
+                                            map_va, XOM_ARENA_SIZE, 0, 0, 0, 0, &rc_ml, &cf_ml);
+                }
+
+                if (verify_rx_pages_pte(pid, map_va, &pte0)) {
+                    arena_va = map_va;
+                } else {
+                    logmsg("INFO", "xom_rx: MAP_ANON RX PTE not executable (va=0x%llx pte=0x%llx); trying SHM_ANON",
+                           (unsigned long long)map_va, (unsigned long long)pte0);
+                }
+            }
+        }
+    }
+
+    /* Path B fallback: SHM_ANON + MAP_SHARED */
+    if (!arena_va) {
+        uint64_t fd = 0, ft_rc = 0, shm_va = 0, cl_rc = 0, rc_mp = 0, rc_ml = 0;
+        int cf_fd = 1, cf_ft = 1, cf_sm = 1, cf_cl = 1, cf_mp = 1, cf_ml = 1;
+        if (pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_shm_open,
+                              (uint64_t)(uintptr_t)SHM_ANON, (uint64_t)O_RDWR, 0,
+                              0, 0, 0, &fd, &cf_fd) == 0 && cf_fd == 0 && (int64_t)fd >= 0) {
+            (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_ftruncate,
+                                    fd, XOM_ARENA_SIZE, 0, 0, 0, 0, &ft_rc, &cf_ft);
+            (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mmap,
+                                    0ull, XOM_ARENA_SIZE, (uint64_t)(PROT_READ | PROT_WRITE),
+                                    (uint64_t)MAP_SHARED, fd, 0ull, &shm_va, &cf_sm);
+            (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_close,
+                                    fd, 0, 0, 0, 0, 0, &cl_rc, &cf_cl);
+            if (cf_sm == 0 && shm_va >= 0x100000ull && shm_va < 0x0000800000000000ull) {
+                populate_arena_buffers(shm_va, base, cfg, g, rx_buf, syms_page, ctx_page);
+                if (pt_copy_mem((pid_t)pid, PIOD_WRITE_D, shm_va, rx_buf, XOM_ARENA_RX_SIZE) == 0 &&
+                    pt_copy_mem((pid_t)pid, PIOD_WRITE_D, shm_va + 0x4000ull, syms_page, 0x4000u) == 0 &&
+                    pt_copy_mem((pid_t)pid, PIOD_WRITE_D, shm_va + 0x8000ull, ctx_page,  0x1000u) == 0) {
+                    (void)widen_vm_max_prot(pid, shm_va, XOM_ARENA_RX_SIZE,
+                                            (uint16_t)(PROT_READ | PROT_EXEC));
+                    (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mprotect,
+                                            shm_va, XOM_ARENA_RX_SIZE,
+                                            (uint64_t)(PROT_READ | PROT_EXEC),
+                                            0, 0, 0, &rc_mp, &cf_mp);
+                    (void)kernel_mprotect((pid_t)pid, (intptr_t)shm_va, XOM_ARENA_RX_SIZE,
+                                          PROT_READ | PROT_EXEC);
+                    (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mlock,
+                                            shm_va, XOM_ARENA_SIZE, 0, 0, 0, 0, &rc_ml, &cf_ml);
+                    if (verify_rx_pages_pte(pid, shm_va, &pte0))
+                        arena_va = shm_va;
+                }
+            }
+        }
+    }
+
+detach_out:
+    if (attached) {
+        if (pt_raw(PT_DETACH, (pid_t)pid, (caddr_t)1, 0) != 0)
+            logmsg("WARN", "xom_rx: PT_DETACH failed (errno=%d)", errno);
+    }
+    pt_elev_leave(&elev);
+    free(rx_buf);
+    free(syms_page);
+    free(ctx_page);
+
+    if (!arena_va) {
+        logmsg("WARN", "xom_rx: remote RX allocation unavailable (no kstuff-ng/ElKerninoStuff or NX locked); staying in Data-Only mode");
+        return 0ull;
+    }
+
+    /* Post-detach final hardware PTE + VMA verification before touching any GOT. */
+    {
+        uint32_t vma_prot = query_vma_prot(pid, arena_va);
+        if (!(vma_prot & KVME_PROT_EXEC) || !verify_rx_pages_pte(pid, arena_va, &pte0)) {
+            logmsg("WARN", "xom_rx: post-detach RX check failed (vma_prot=0x%x pte=0x%llx); staying in Data-Only mode",
+                   (unsigned)vma_prot, (unsigned long long)pte0);
+            return 0ull;
+        }
+        logmsg("OK", "xom_rx: allocated 64 KB RX arena @ 0x%llx (vma_prot=0x%x pte0=0x%llx, 4/4 RX pages NX=0)",
+               (unsigned long long)arena_va, (unsigned)vma_prot, (unsigned long long)pte0);
+    }
+    return arena_va;
+}
+
+int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *cfg,
+                           int already_open, int dmem_reserved,
+                           struct xom_rx_state *out_st) {
+    struct xom_gots g;
+    int want_fg = (!already_open && cfg->fg && dmem_reserved);
+    int want_f120 = (!already_open && cfg->refresh_hz != REFRESH_HZ_60);
+    unsigned tries;
+    uint64_t arena_va;
+    int stopped = 0;
+
+    memset(out_st, 0, sizeof(*out_st));
+    memset(&g, 0, sizeof(g));
+
+    if (already_open && cfg->fg)
+        logmsg("INFO", "xom_rx: GTAVI already open; launch GTAVI after ViceTuner for FrameGen & 120 Hz");
+    else if (!already_open && cfg->fg && !dmem_reserved)
+        logmsg("WARN", "xom_rx: 64 MB Direct Memory not reserved; skipping FrameGen (120 Hz/LFC/Shortcuts still active)");
+
+    /* Poll until ld-elf finishes loading libSceVideoOut (+ libSceAgcDriver) and relocating GOTs. */
+    for (tries = 0; tries < FORCE120_SYM_TRIES; tries++) {
+        if (kill((pid_t)pid, 0) != 0)
+            return 0;
+
+        /* Check if a previous ViceTuner instance already hooked this process: */
+        xom_resolve_dynlib_syms(pid, &g);
+        if (g.fn_reg_bufs2 && g.fn_get_flip_st && xom_detect_existing_arena(pid, base, &g, out_st))
+            return 1;
+
+        {
+            uint32_t agcd_h = 0u;
+            int has_agcd = !want_fg ||
+                (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.sprx", &agcd_h) == 0 && agcd_h != 0) ||
+                (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.prx", &agcd_h) == 0 && agcd_h != 0);
+            if (g.fn_reg_bufs2 && g.fn_submit_flip && g.fn_get_flip_st && has_agcd) {
+                /* Throttle full .data.rel.ro scans to every 10th try (50 ms) */
+                if ((tries % 10u) == 0u || tries < 3u) {
+                    xom_discover_gots_and_vtables(pid, base, &g);
+                    if (g.got_reg_rva && g.got_flip_rva && g.got_fst_rva && g.got_sfr_rva &&
+                        (!want_fg || (g.got_agc_dcb_rva && g.got_agc_comp_rva && g.vt_pssr_rva && g.vt_taa_rva)))
+                        break;
+                }
+            }
+        }
+        usleep(FORCE120_SYM_USEC);
+    }
+
+    if (!g.got_reg_rva || !g.got_fst_rva || !g.got_sfr_rva) {
+        logmsg("WARN", "xom_rx: VideoOut GOTs not ready after %u ms; staying in Data-Only mode",
+               tries * (FORCE120_SYM_USEC / 1000u));
+        return 0;
+    }
+
+    logmsg("INFO", "xom_rx: discovered GOTs in %u ms: open=%u(0x%x) reg=0x%x flip=0x%x fst=0x%x sfr=0x%x "
+           "agc=(0x%x,0x%x) dcb_sf=0x%x pad=0x%x vt=(0x%x,0x%x)",
+           tries * (FORCE120_SYM_USEC / 1000u),
+           g.got_open_n, g.got_open_rva[0], g.got_reg_rva, g.got_flip_rva,
+           g.got_fst_rva, g.got_sfr_rva,
+           g.got_agc_dcb_rva, g.got_agc_comp_rva, g.got_dcb_sf_rva,
+           g.got_pad_rs_rva ? g.got_pad_rs_rva : g.got_pad_rd_rva,
+           g.vt_pssr_rva, g.vt_taa_rva);
+
+    arena_va = xom_alloc_and_stage_arena(pid, base, cfg, &g);
+    if (!arena_va)
+        return 0;
+
+    out_st->rx_active      = 1;
+    out_st->arena_va       = arena_va;
+    out_st->fg_ctrl_va     = arena_va + XOM_ARENA_FG_CTRL_OFF;
+    out_st->fg_syms_va     = arena_va + XOM_ARENA_FG_SYMS_OFF;
+    out_st->fg_ctx_va      = arena_va + XOM_ARENA_FG_CTX_OFF;
+    out_st->lfc_ctx_va     = arena_va + XOM_ARENA_LFC_CTX_OFF;
+    out_st->pad_btn_va     = arena_va + XOM_ARENA_PAD_BTN_OFF;
+    out_st->f120_status_va = arena_va + XOM_ARENA_F120_ST_OFF;
+    out_st->ft_ptr_va      = arena_va + XOM_ARENA_FT_PTR_OFF;
+    out_st->ft_fallback_va = arena_va + XOM_ARENA_FT_FALLB_OFF;
+    out_st->got_fst_rva    = g.got_fst_rva;
+    out_st->got_sfr_rva    = g.got_sfr_rva;
+    out_st->got_pad_rs_rva = g.got_pad_rs_rva;
+    out_st->got_pad_rd_rva = g.got_pad_rd_rva;
+    out_st->fn_get_flip_st   = g.fn_get_flip_st;
+    out_st->fn_set_flip_rate = g.fn_set_flip_rate;
+    out_st->fn_pad_rs        = g.fn_pad_rs;
+    out_st->fn_pad_rd        = g.fn_pad_rd;
+
+    /* Pause GTA VI briefly while committing multi-slot GOT + vtable hooks atomically. */
+    if (kill((pid_t)pid, SIGSTOP) == 0)
+        stopped = 1;
+
+    /* 1. HDMI 120 Hz GOT hook (sceVideoOutOpen) */
+    if (want_f120 && g.got_open_n > 0u && g.fn_open && g.fn_is_supp && g.fn_configure) {
+        uint64_t f120_hook = arena_va + XOM_ARENA_FORCE120_OFF;
+        unsigned hooked = 0u;
+        for (unsigned i = 0; i < g.got_open_n; i++) {
+            if (xom_hook_slot(pid, base + g.got_open_rva[i], g.fn_open, f120_hook))
+                hooked++;
+        }
+        if (hooked > 0u) {
+            out_st->f120_hooked = 1;
+            logmsg("OK", "xom_rx: hooked %u sceVideoOutOpen GOT slot(s) -> 0x%llx (HDMI 120 Hz)",
+                   hooked, (unsigned long long)f120_hook);
+        }
+    }
+
+    /* 2. Frame Generation (transactional VideoOut + AGC + Pad + PSSR/TAA2U vtable hooks) */
+    if (want_fg && g.got_reg_rva && g.got_flip_rva && g.got_fst_rva &&
+        g.got_agc_dcb_rva && g.got_agc_comp_rva && g.vt_pssr_rva && g.vt_taa_rva &&
+        g.fn_alloc_dmem && g.fn_map_dmem && g.fn_dmem_size && g.fn_proc_time_us &&
+        g.fn_pth_create && g.fn_usleep) {
+        uint64_t h_reg  = arena_va + FG_ENTRY_REG_BUFS2;
+        uint64_t h_flip = arena_va + FG_ENTRY_SUBMIT_FLIP;
+        uint64_t h_sfr  = arena_va + FG_ENTRY_SET_FLIP_RATE;
+        uint64_t h_fst  = arena_va + FG_ENTRY_GET_FLIP_STATUS;
+        int sfr_ok = 0, vo_ok = 0;
+
+        if (xom_hook_slot(pid, base + g.got_reg_rva, g.fn_reg_bufs2, h_reg)) {
+            if (xom_hook_slot(pid, base + g.got_flip_rva, g.fn_submit_flip, h_flip)) {
+                if (g.got_sfr_rva && g.fn_set_flip_rate)
+                    sfr_ok = xom_hook_slot(pid, base + g.got_sfr_rva, g.fn_set_flip_rate, h_sfr);
+                if (xom_hook_slot(pid, base + g.got_fst_rva, g.fn_get_flip_st, h_fst)) {
+                    vo_ok = 1;
+                } else {
+                    if (sfr_ok)
+                        (void)proc_write(pid, base + g.got_sfr_rva, (const uint8_t *)&g.fn_set_flip_rate, 8u);
+                    (void)proc_write(pid, base + g.got_flip_rva, (const uint8_t *)&g.fn_submit_flip, 8u);
+                    (void)proc_write(pid, base + g.got_reg_rva,  (const uint8_t *)&g.fn_reg_bufs2,   8u);
+                }
+            } else {
+                (void)proc_write(pid, base + g.got_reg_rva, (const uint8_t *)&g.fn_reg_bufs2, 8u);
+            }
+        }
+
+        if (vo_ok) {
+            out_st->fg_active = 1;
+            logmsg("OK", "xom_rx: hooked VideoOut GOTs (RegBufs2/SubmitFlip/GetFlipStatus%s) -> FG @ 0x%llx",
+                   sfr_ok ? "/SetFlipRate" : "", (unsigned long long)arena_va);
+
+            if (xom_hook_slot(pid, base + g.got_agc_dcb_rva, g.fn_submit_dcb,
+                              arena_va + FG_ENTRY_SUBMIT_DCB))
+                logmsg("OK", "xom_rx: hooked SubmitDcb GOT 0x%x -> 0x%llx",
+                       g.got_agc_dcb_rva, (unsigned long long)(arena_va + FG_ENTRY_SUBMIT_DCB));
+
+            if (g.got_dcb_sf_rva && g.fn_dcb_set_flip &&
+                xom_hook_slot(pid, base + g.got_dcb_sf_rva, g.fn_dcb_set_flip,
+                              arena_va + FG_ENTRY_DCB_SET_FLIP)) {
+                out_st->dcb_sf_hooked = 1;
+                logmsg("OK", "xom_rx: hooked sceAgcDcbSetFlip GOT 0x%x -> 0x%llx",
+                       g.got_dcb_sf_rva, (unsigned long long)(arena_va + FG_ENTRY_DCB_SET_FLIP));
+            }
+
+            if (g.got_pad_rs_rva && g.fn_pad_rs &&
+                xom_hook_slot(pid, base + g.got_pad_rs_rva, g.fn_pad_rs,
+                              arena_va + FG_ENTRY_PAD_READ_STATE)) {
+                out_st->pad_hooked = 1;
+                logmsg("OK", "xom_rx: hooked scePadReadState GOT 0x%x (ATW + Shortcuts)", g.got_pad_rs_rva);
+            } else if (g.got_pad_rd_rva && g.fn_pad_rd &&
+                       xom_hook_slot(pid, base + g.got_pad_rd_rva, g.fn_pad_rd,
+                                     arena_va + FG_ENTRY_PAD_READ)) {
+                out_st->pad_hooked = 1;
+                logmsg("OK", "xom_rx: hooked scePadRead GOT 0x%x (ATW + Shortcuts)", g.got_pad_rd_rva);
+            }
+
+            if (xom_hook_slot(pid, base + g.vt_taa_rva, g.fn_taa2u_exec, arena_va + FG_ENTRY_TAA2U_EXEC))
+                logmsg("OK", "xom_rx: hooked TAA2U::Execute vtable 0x%x -> 0x%llx",
+                       g.vt_taa_rva, (unsigned long long)(arena_va + FG_ENTRY_TAA2U_EXEC));
+            if (xom_hook_slot(pid, base + g.vt_pssr_rva, g.fn_pssr_exec, arena_va + FG_ENTRY_PSSR_EXEC))
+                logmsg("OK", "xom_rx: hooked PSSR::Execute vtable 0x%x -> 0x%llx",
+                       g.vt_pssr_rva, (unsigned long long)(arena_va + FG_ENTRY_PSSR_EXEC));
+        } else {
+            logmsg("WARN", "xom_rx: VideoOut GOT commit failed (rolled back cleanly)");
+        }
+    }
+
+    /* 3. Non-FG session: hook Pause/Map 120 FPS counter stubs + DualSense Pad shortcut stub,
+     *    and mark pre-staged LFC_RUNTIME_BLOB ready for xom_lfc_apply(). */
+    if (!out_st->fg_active) {
+        out_st->lfc_ready = (g.got_fst_rva && g.got_sfr_rva && g.fn_get_flip_st && g.fn_set_flip_rate) ? 1 : 0;
+        if (g.vt_taa_rva && g.vt_pssr_rva && g.fn_taa2u_exec && g.fn_pssr_exec) {
+            if (xom_hook_slot(pid, base + g.vt_taa_rva, g.fn_taa2u_exec,
+                              arena_va + XOM_ARENA_PAUSE120_OFF))
+                logmsg("OK", "xom_rx: pause120 hooked TAA2U::Execute vtable 0x%x", g.vt_taa_rva);
+            if (xom_hook_slot(pid, base + g.vt_pssr_rva, g.fn_pssr_exec,
+                              arena_va + XOM_ARENA_PAUSE120_OFF + 32ull))
+                logmsg("OK", "xom_rx: pause120 hooked PSSR::Execute vtable 0x%x", g.vt_pssr_rva);
+        }
+        if (g.got_pad_rs_rva && g.fn_pad_rs &&
+            xom_hook_slot(pid, base + g.got_pad_rs_rva, g.fn_pad_rs,
+                          arena_va + XOM_ARENA_PAD_STUB_OFF)) {
+            out_st->pad_hooked = 1;
+            logmsg("OK", "xom_rx: shortcuts hooked scePadReadState GOT 0x%x", g.got_pad_rs_rva);
+        }
+    }
+
+    if (stopped)
+        (void)kill((pid_t)pid, SIGCONT);
+
+    return 1;
+}
+
+uint32_t xom_wait_force120_result(uint32_t pid, const struct xom_rx_state *st) {
+    if (!st || !st->rx_active || !st->f120_status_va)
+        return 0u;
+    for (unsigned t = 0; t < FORCE120_WAIT_TRIES; t++) {
+        uint32_t v = 0u;
+        if (kill((pid_t)pid, 0) != 0)
+            return 0u;
+        if (proc_read(pid, st->f120_status_va, (uint8_t *)&v, 4u) == 0 && (v == 1u || v == 2u))
+            return v;
+        vt_bridge_poll((int)(FORCE120_WAIT_USEC / 1000u));
+    }
+    return 0u;
+}
+
+int xom_lfc_apply(uint32_t pid, uint64_t base, struct xom_rx_state *st,
+                  int want_lfc, uint32_t want_fps, int hz120_active) {
+    if (!st || !st->rx_active || st->fg_active || !st->lfc_ready)
+        return 0;
+
+    if (!want_lfc || !hz120_active) {
+        if (st->lfc_hooked) {
+            uint32_t off = 1u;
+            (void)proc_write_rw(pid, st->lfc_ctx_va + offsetof(struct lfc_rt_ctx, off),
+                                (const uint8_t *)&off, 4u);
+        }
+        return 0;
+    }
+
+    int32_t game_rate = xom_120hz_flip_rate_for_fps(want_fps ? want_fps : 60u);
+
+    if (st->lfc_hooked) {
+        uint32_t off = 0u;
+        (void)proc_write_rw(pid, st->lfc_ctx_va + offsetof(struct lfc_rt_ctx, game_flip_rate),
+                            (const uint8_t *)&game_rate, 4u);
+        (void)proc_write_rw(pid, st->lfc_ctx_va + offsetof(struct lfc_rt_ctx, off),
+                            (const uint8_t *)&off, 4u);
+        return 1;
+    }
+
+    /* First-time hook onto pre-staged LFC_RUNTIME_BLOB (zero ptrace needed!). */
+    {
+        struct lfc_rt_ctx ctx;
+        uint64_t lfc_base = st->arena_va + XOM_ARENA_LFC_OFF;
+        uint64_t cur_fst = 0, cur_sfr = 0;
+
+        if (proc_read(pid, base + st->got_fst_rva, (uint8_t *)&cur_fst, 8u) != 0 ||
+            proc_read(pid, base + st->got_sfr_rva, (uint8_t *)&cur_sfr, 8u) != 0)
+            return 0;
+        if (cur_fst != st->fn_get_flip_st || cur_sfr != st->fn_set_flip_rate) {
+            logmsg("WARN", "xom_rx: lfc skipped (VideoOut GOTs changed: 0x%llx, 0x%llx)",
+                   (unsigned long long)cur_fst, (unsigned long long)cur_sfr);
+            return 0;
+        }
+
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.off               = 0u;
+        ctx.fn_get_flip_st    = st->fn_get_flip_st;
+        ctx.fn_set_flip_rate  = st->fn_set_flip_rate;
+        ctx.fn_next_flip_rate = st->fn_set_flip_rate;
+        ctx.game_flip_rate    = game_rate;
+        ctx.held_rate         = LFC_NO_RATE;
+        ctx.tsc_freq          = sceKernelGetTscFrequency();
+
+        if (proc_write_rw(pid, st->lfc_ctx_va, (const uint8_t *)&ctx, (uint32_t)sizeof(ctx)) != 0)
+            return 0;
+        if (!xom_hook_slot(pid, base + st->got_sfr_rva, st->fn_set_flip_rate,
+                           lfc_base + LFC_ENTRY_SET_FLIP_RATE))
+            return 0;
+        if (!xom_hook_slot(pid, base + st->got_fst_rva, st->fn_get_flip_st,
+                           lfc_base + LFC_ENTRY_GET_FLIP_STATUS)) {
+            (void)proc_write(pid, base + st->got_sfr_rva, (const uint8_t *)&st->fn_set_flip_rate, 8u);
+            return 0;
+        }
+
+        st->lfc_hooked = 1;
+        logmsg("OK", "xom_rx: VRR LFC active @ 0x%llx (game_flip_rate=%d)",
+               (unsigned long long)lfc_base, game_rate);
+        return 1;
+    }
+}
+
+/* Late hookup for sceAgcDcbSetFlip if libSceAgc.sprx loaded after initial install. */
+static int xom_try_late_dcb_set_flip(uint32_t pid, uint64_t base,
+                                     struct xom_rx_state *st, uint64_t fg_buf_va) {
+    static const char *const names[3] = {
+        "sceAgcDcbSetFlip", "sceAgcAcbSetFlip", "sceAgcSetFlip"
+    };
+    uint32_t agc_h = 0;
+    uint64_t fn = 0, hook_sf;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+    size_t vm_sz = 0;
+    uint8_t *vm_buf, *ptr;
+    int hooked = 0;
+
+    if (!fg_buf_va)
+        return 0;
+    if (kernel_dynlib_handle((pid_t)pid, "libSceAgc.sprx", &agc_h) != 0 || !agc_h)
+        return 0;
+    for (unsigned ni = 0; ni < 3u && !fn; ni++)
+        fn = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, agc_h, names[ni]);
+    if (!fn)
+        return 1;
+
+    if (proc_write_rw(pid, fg_buf_va + FG_SCRATCH_OFF + FG_SCHED_OFF +
+                      offsetof(struct fg_pace_ctl, fn_dcb_set_flip),
+                      (const uint8_t *)&fn, 8u) != 0)
+        return 0;
+
+    hook_sf = st->arena_va + FG_ENTRY_DCB_SET_FLIP;
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return 0;
+    vm_sz += vm_sz / 4u + 4096u;
+    vm_buf = (uint8_t *)malloc(vm_sz);
+    if (!vm_buf)
+        return 0;
+    if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) == 0) {
+        for (ptr = vm_buf; !hooked && ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+            struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+            if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+                break;
+            ptr += (size_t)kv->kve_structsize;
+            if (kv->kve_protection != KVME_PROT_READ || kv->kve_end <= kv->kve_start)
+                continue;
+            if (kv->kve_start < base + 0x08000000ull || kv->kve_end > base + 0x0c000000ull)
+                continue;
+            if (kv->kve_end - kv->kve_start > 0x00800000ull)
+                continue;
+            for (uint64_t va = kv->kve_start; !hooked && va < kv->kve_end; va += 0x1000ull) {
+                uint64_t q[512];
+                uint32_t chunk = (uint32_t)((kv->kve_end - va < 0x1000ull) ? (kv->kve_end - va) : 0x1000ull);
+                if (proc_read(pid, va, (uint8_t *)q, chunk) != 0)
+                    continue;
+                for (uint32_t i = 0; i < chunk / 8u; i++) {
+                    if (q[i] == hook_sf) {
+                        hooked = 1;
+                        break;
+                    }
+                    if (q[i] == fn) {
+                        uint64_t slot_va = va + (uint64_t)i * 8u;
+                        if (xom_hook_slot(pid, slot_va, fn, hook_sf)) {
+                            logmsg("OK", "xom_rx: hooked sceAgcDcbSetFlip GOT 0x%x -> 0x%llx (late)",
+                                   (unsigned)(slot_va - base), (unsigned long long)hook_sf);
+                            hooked = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(vm_buf);
+    if (hooked)
+        st->dcb_sf_hooked = 1;
+    return hooked;
+}
+
+void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st) {
+    struct fg_rt_ctx ctx;
+    unsigned t, sf_tries = 0u;
+    int exited = 0;
+
+    if (!st || !st->fg_active || !st->fg_ctx_va)
+        return;
+
+    memset(&ctx, 0, sizeof(ctx));
+    for (t = 0; t < FG_RT_WAIT_TRIES * 2u; t++) {
+        if (kill((pid_t)pid, 0) != 0) {
+            exited = 1;
+            break;
+        }
+        if (proc_read(pid, st->fg_ctx_va, (uint8_t *)&ctx, (uint32_t)sizeof(ctx)) == 0) {
+            if (!st->dcb_sf_hooked && ctx.exec_count >= 10u && ctx.fg_buf_va != 0ull && (t % 25u) == 0u) {
+                if (!xom_try_late_dcb_set_flip(pid, base, st, ctx.fg_buf_va) && ++sf_tries >= 10u) {
+                    logmsg("INFO", "xom_rx: sceAgcDcbSetFlip GOT not found after 10 late tries");
+                    st->dcb_sf_hooked = 1;
+                }
+            }
+            if (ctx.exec_count >= 920u)
+                break;
+        }
+        vt_bridge_poll((int)(FG_RT_WAIT_USEC / 1000u));
+    }
+
+    if (exited)
+        logmsg("WARN", "xom_rx: game exited during FG warmup");
+
+    logmsg("OK", "xom_rx: FG arena=0x%llx flips=%u execs=%u mode=%u (%s) dt=%u us avg=%u us reg=0x%x",
+           (unsigned long long)st->arena_va, ctx.flip_count, ctx.exec_count, ctx.exec_mode,
+           ctx.exec_mode == 6u ? "TAA2U" : (ctx.exec_mode == 5u ? "PSSR" : "?"),
+           ctx.last_dt_us, ctx.avg_dt_us, ctx.reg_state);
+    logmsg("OK", "xom_rx: FG buf[2..3] alloc_rc=0x%x map_rc=0x%x reg_rc=0x%x va=0x%llx phys=0x%llx",
+           (unsigned)ctx.fg_alloc_rc, (unsigned)ctx.fg_map_rc, (unsigned)ctx.fg_buf_rc,
+           (unsigned long long)ctx.fg_buf_va, (unsigned long long)ctx.fg_buf_phys);
+    logmsg("OK", "xom_rx: FG rate=%d flip_rc=0x%x saw_buf2=%u pace thr_rc=0x%x gpu_rc=0x%x fg_flips=%u skips=%u seq=%u/%u",
+           ctx.game_flip_rate, (unsigned)ctx.test_flip_rc, ctx.saw_buf2,
+           (unsigned)ctx.pace_thr_rc, (unsigned)ctx.gpu_rc1,
+           ctx.fg_flip_cnt, ctx.fg_skip_cnt, ctx.gpu_done_seq, ctx.pending_seq);
+    if (ctx.fg_buf_va) {
+        struct fg_pace_ctl sched;
+        memset(&sched, 0, sizeof(sched));
+        if (proc_read(pid, ctx.fg_buf_va + FG_SCRATCH_OFF + FG_SCHED_OFF,
+                      (uint8_t *)&sched, (uint32_t)sizeof(sched)) == 0) {
+            logmsg("OK", "xom_rx: hw_sched real_flips=%u paced_us=%u skip_why=(fence=%u gap=%u late=%u pend=%u rc=%u) sf=%u dcb=%u pad=%u",
+                   sched.real_flips, sched.paced_frame_us,
+                   sched.skip_fence, sched.skip_gap, sched.skip_late,
+                   sched.skip_pend, sched.skip_rc,
+                   sched.sf_calls, sched.dcb_calls, sched.pad_calls);
+        }
+    }
+}
+
+#else
+int xom_reserve_rodata_heap2(uint32_t pid, uint64_t base, int want_fg) {
+    (void)pid; (void)base; (void)want_fg; return 0;
+}
+int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *cfg,
+                           int already_open, int dmem_reserved,
+                           struct xom_rx_state *out_st) {
+    (void)pid; (void)base; (void)cfg; (void)already_open; (void)dmem_reserved;
+    if (out_st) memset(out_st, 0, sizeof(*out_st));
+    return 0;
+}
+uint32_t xom_wait_force120_result(uint32_t pid, const struct xom_rx_state *st) {
+    (void)pid; (void)st; return 0u;
+}
+int xom_lfc_apply(uint32_t pid, uint64_t base, struct xom_rx_state *st,
+                  int want_lfc, uint32_t want_fps, int hz120_active) {
+    (void)pid; (void)base; (void)st; (void)want_lfc; (void)want_fps; (void)hz120_active;
+    return 0;
+}
+void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st) {
+    (void)pid; (void)base; (void)st;
+}
+#endif

@@ -18,7 +18,6 @@ typedef void (*vt_notify_fn)(const char *fmt, ...);
 typedef int  (*vt_hook_pad_fn)(uint32_t pid, uint64_t base);
 typedef int  (*vt_is_rw_va_fn)(uint32_t pid, uint64_t va, uint32_t len);
 typedef int  (*vt_is_proc_stopped_fn)(uint32_t pid);
-typedef void (*vt_xom_fg_probe_fn)(uint32_t pid, uint64_t base);
 
 struct vt_bridge_io {
     vt_mem_read_fn        read_mem;
@@ -32,7 +31,21 @@ struct vt_bridge_io {
     vt_vrr_read_fn        read_vrr;
     vt_notify_fn          notify_fn;
     vt_hook_pad_fn        hook_pad_fn;
-    vt_xom_fg_probe_fn    xom_fg_probe_fn;
+};
+
+/* Dynamic MAP_ANON arena addresses supplied by fg_xom_rt.c when Retail XO RX mode is active. */
+struct vt_xom_rx_addrs {
+    int      rx_active;
+    int      fg_active;
+    int      lfc_ready;
+    uint64_t fg_ctrl_va;
+    uint64_t fg_syms_va;
+    uint64_t fg_ctx_va;
+    uint64_t lfc_ctx_va;
+    uint64_t pad_btn_va;
+    uint64_t f120_status_va;
+    uint64_t ft_ptr_va;
+    uint64_t ft_fallback_va;
 };
 
 enum vt_hook_rc {
@@ -67,7 +80,10 @@ void vt_bridge_attach(uint32_t pid, uint64_t base);
 void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode);
 void vt_bridge_set_xom_fps_scan(uint32_t lo_rva, uint32_t hi_rva);
 void vt_bridge_set_xom_bss_bounds(uint32_t lo_rva, uint32_t hi_rva);
+void vt_bridge_set_xom_rx(const struct vt_xom_rx_addrs *rx);
 int  vt_bridge_xom_active(void);
+int  vt_bridge_pause120_active(void);
+uint32_t vt_pack_fg_pp_flags(const struct vt_config *cfg);
 void vt_bridge_detach(void);
 void vt_bridge_poll(int timeout_ms);
 void vt_bridge_shutdown(void);

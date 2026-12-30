@@ -58,6 +58,13 @@ struct fg_rt_ctrl {
 _Static_assert(sizeof(struct fg_rt_ctrl) == 16, "fg_rt_ctrl must be 16 bytes");
 
 #define FG_CTX_MAGIC           0x47465647u /* 'GVFG' */
+/* Optional host-populated slots immediately before fg_rt_ctx (unused zero .bss in Full Mode;
+ * populated inside the 64 KB MAP_ANON arena in Retail XO RX mode so one blob works across
+ * all builds with zero hardcoded eboot .bss delta):
+ *   ctx - 8  : uint64_t VA of uint32_t target_frametime_us (0 -> legacy fixed eboot delta)
+ *   ctx - 16 : uint32_t arena-local fallback target_frametime_us (used on unmapped builds) */
+#define FG_RT_TARGET_FT_PTR_OFF 8u
+#define FG_RT_FALLBACK_FT_OFF   16u
 #define FG_BUF_IDX_A           14      /* high VideoOut slot for FG mid frame (t=0.5 / 0.333) */
 #define FG_BUF_IDX_B           15      /* high VideoOut slot for FG 3x frame (t=0.667) */
 #define FG_BUF_SET_IDX         3       /* dedicated VideoOut buffer set (clear of game's 0..1) */

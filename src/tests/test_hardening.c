@@ -22,18 +22,13 @@
 #include "vt_mediatile.h"
 #include "vt_timecycle.h"
 
-/* Pull in fg_host.c & fg_xom_probe.c under HOST_TEST so their pure & proc_io-based
+/* Pull in fg_host.c & fg_xom_rt.c under HOST_TEST so their pure & proc_io-based
  * helpers are exercised directly under ASan/UBSan without altering CI link flags. */
 #include "fg_host.c"
-#include "fg_xom_probe.c"
+#include "fg_xom_rt.c"
 
-static int g_xom_fg_probe_calls = 0;
 static int g_mock_proc_stopped = 0;
 static int g_mock_fail_rw_writes = 0;
-static void vt_mock_xom_fg_probe(uint32_t pid, uint64_t base) {
-    (void)pid; (void)base;
-    g_xom_fg_probe_calls++;
-}
 static int vt_mock_is_proc_stopped(uint32_t pid) {
     (void)pid;
     return g_mock_proc_stopped;
@@ -434,6 +429,8 @@ struct vt_mock_game {
     uint64_t             gfx_p1_va;
     uint64_t             gfx_mgr_va;
     uint8_t              gfx_mgr_mem[0x2400];
+    uint64_t             xom_arena_va;
+    uint8_t              xom_arena_mem[XOM_ARENA_SIZE];
     uint32_t             decoy_fwtimer_rva;
     uint8_t              decoy_fwtimer_blk[28];
     uint32_t             bss_lo_rva;
@@ -475,6 +472,17 @@ static int vt_mock_rw(uint64_t addr, uint8_t *buf, uint32_t len, int is_write) {
             memcpy(g_vgame.gfx_mgr_mem + off, buf, len);
         } else {
             memcpy(buf, g_vgame.gfx_mgr_mem + off, len);
+        }
+        return 0;
+    }
+    if (g_vgame.xom_arena_va != 0ull && addr >= g_vgame.xom_arena_va &&
+        addr + len <= g_vgame.xom_arena_va + sizeof(g_vgame.xom_arena_mem)) {
+        size_t off = (size_t)(addr - g_vgame.xom_arena_va);
+        if (is_write) {
+            g_vgame.write_calls++;
+            memcpy(g_vgame.xom_arena_mem + off, buf, len);
+        } else {
+            memcpy(buf, g_vgame.xom_arena_mem + off, len);
         }
         return 0;
     }
@@ -1325,8 +1333,6 @@ static void test_xom_data_only_mode(void) {
     io.is_rw_va        = vt_mock_is_rw_va;
     io.is_proc_stopped = vt_mock_is_proc_stopped;
     io.on_cfg_change   = vt_mock_on_cfg_change;
-    io.xom_fg_probe_fn = vt_mock_xom_fg_probe;
-    g_xom_fg_probe_calls = 0;
     g_mock_proc_stopped = 0;
     g_mock_fail_rw_writes = 0;
     g_web_start_rc = 1;
@@ -1875,22 +1881,186 @@ static void test_xom_data_only_mode(void) {
         assert(g_vgame.dmap_write_calls == 0);
         assert(g_vgame.rw_write_calls > 0);
 
-        /* Retail XO FG probe gating: MUST NOT fire when fg==0; fires ONCE when fg==1 & fc>=300 */
-        assert(g_xom_fg_probe_calls == 0);
-        g_captured_vt_state->cfg.fg = 1u;
-        vt_bridge_poll(0);
-        assert(g_xom_fg_probe_calls == 1);
-        vt_bridge_poll(0);
-        assert(g_xom_fg_probe_calls == 1); /* strictly one-shot per attach */
-        g_captured_vt_state->cfg.fg = 0u;
+        /* Retail XO RX pure pattern finders: .rodata Heap #2 table & upscaler vtables */
         {
-            uint8_t dummy[24];
-            uint64_t m = FG_XOM_PROBE_BASE_MAGIC, dst = 0x200044000ull, rb = 0;
-            memset(dummy, 0x90, sizeof(dummy));
-            memcpy(dummy + 6, &m, 8u);
-            assert(fg_xom_probe_patch_magic(dummy, sizeof(dummy), dst) == 1);
-            memcpy(&rb, dummy + 6, 8u);
-            assert(rb == dst);
+            uint64_t tbl[20];
+            size_t hit = 0u;
+            memset(tbl, 0, sizeof(tbl));
+            tbl[2]  = BASE_HEAP2_STOCK;
+            tbl[3]  = 0ull;
+            tbl[4]  = 0x01db00000ull;
+            tbl[5]  = 0x041300000ull;
+            tbl[12] = HEAP2_STOCK;
+            tbl[13] = 0ull;
+            tbl[14] = 0x03e600000ull;
+            tbl[15] = 0x041300000ull;
+            assert(xom_find_heap2_in_buf((const uint8_t *)tbl, sizeof(tbl), &hit) == 1);
+            assert(hit == 16u);
+            /* Also matches already-shrunk (-64 MB) table for idempotent re-check / restore */
+            tbl[2]  = BASE_HEAP2_STOCK - 0x04000000ull;
+            tbl[12] = HEAP2_STOCK      - 0x04000000ull;
+            hit = 0u;
+            assert(xom_find_heap2_in_buf((const uint8_t *)tbl, sizeof(tbl), &hit) == 1);
+            assert(hit == 16u);
+            tbl[4] = 0xdeadbeefull;
+            assert(xom_find_heap2_in_buf((const uint8_t *)tbl, sizeof(tbl), &hit) == 0);
+        }
+        {
+            uint64_t vt[40];
+            size_t idx = 0u;
+            uint64_t b = 0x400000ull, hi = b + 0x08ec8000ull;
+            memset(vt, 0, sizeof(vt));
+            vt[2]  = b + 0x12d0ull; /* i-6 */
+            vt[3]  = b + 0x12d0ull; /* i-5 */
+            vt[5]  = b + 0x12d0ull; /* i-3 */
+            vt[7]  = b + 0x61f5770ull; /* i-1 */
+            vt[8]  = b + 0x61f5780ull; /* i = PSSR::Execute */
+            vt[22] = b + 0x12d0ull; /* i+14 */
+            vt[25] = b + 0x61f98e0ull; /* i+17 = TAA2U::Update */
+            vt[28] = b + 0x61f9980ull; /* i+20 = TAA2U::Execute (+0x4200) */
+            assert(xom_find_upscaler_vtables_in_buf(vt, 40u, b, hi, &idx) == 1 && idx == 8u);
+            /* Structural fallback if future build changes PSSR->TAA2U distance */
+            vt[25] = b + 0x61f9ce0ull;
+            vt[28] = b + 0x61f9d80ull; /* +0x4600 */
+            idx = 0u;
+            assert(xom_find_upscaler_vtables_in_buf(vt, 40u, b, hi, &idx) == 1 && idx == 8u);
+            assert(xom_120hz_flip_rate_for_fps(120u) == 0);
+            assert(xom_120hz_flip_rate_for_fps(60u)  == 1);
+            assert(xom_120hz_flip_rate_for_fps(40u)  == 2);
+            assert(xom_120hz_flip_rate_for_fps(30u)  == 1);
+        }
+
+        /* Retail XO RX Mode end-to-end bridge test: FG ctrl, telemetry, shortcuts,
+         * Pause/Map 120 FPS, LFC telemetry — strictly ZERO .text accesses! */
+        {
+            const uint64_t ARENA_VA = MOCK_BASE + 0x20000000ull;
+            struct vt_xom_rx_addrs rxa;
+            struct fg_rt_ctx fctx;
+            struct fg_rt_ctrl ctrl_rb;
+            uint32_t pad_val = 0u, fb_us = 0u;
+
+            vt_bridge_detach();
+            vt_profile_set(vt_profile_by_index(1));
+            g_vgame.text_accesses = 0;
+            g_vgame.dmap_write_calls = 0;
+            g_vgame.xom_arena_va = ARENA_VA;
+            memset(g_vgame.xom_arena_mem, 0, sizeof(g_vgame.xom_arena_mem));
+            g_vgame.target_ft_us = 25000u; /* 40 FPS */
+            g_vgame.req_framelock = 0xffu;
+            g_captured_vt_state->cfg.fps = 40u;
+            g_captured_vt_state->cfg.fg = 1u;
+            g_captured_vt_state->cfg.fg_mode = 1u;
+            g_captured_vt_state->cfg.shortcuts = 1u;
+
+            vt_bridge_attach_ex(81u, MOCK_BASE, 1);
+            memset(&rxa, 0, sizeof(rxa));
+            rxa.rx_active      = 1;
+            rxa.fg_active      = 1;
+            rxa.lfc_ready      = 0;
+            rxa.fg_ctrl_va     = ARENA_VA + XOM_ARENA_FG_CTRL_OFF;
+            rxa.fg_syms_va     = ARENA_VA + XOM_ARENA_FG_SYMS_OFF;
+            rxa.fg_ctx_va      = ARENA_VA + XOM_ARENA_FG_CTX_OFF;
+            rxa.lfc_ctx_va     = ARENA_VA + XOM_ARENA_LFC_CTX_OFF;
+            rxa.pad_btn_va     = ARENA_VA + XOM_ARENA_PAD_BTN_OFF;
+            rxa.f120_status_va = ARENA_VA + XOM_ARENA_F120_ST_OFF;
+            rxa.ft_ptr_va      = ARENA_VA + XOM_ARENA_FT_PTR_OFF;
+            rxa.ft_fallback_va = ARENA_VA + XOM_ARENA_FT_FALLB_OFF;
+            vt_bridge_set_xom_rx(&rxa);
+            vt_bridge_set_compat(1, 0, "PPSA01547");
+
+            /* Initial ctrl push & fallback ft_us written into arena RW page */
+            memcpy(&ctrl_rb, g_vgame.xom_arena_mem + XOM_ARENA_FG_CTRL_OFF, sizeof(ctrl_rb));
+            assert(ctrl_rb.fg_paused == 0u && ctrl_rb.fg_mode == 1u);
+            memcpy(&fb_us, g_vgame.xom_arena_mem + XOM_ARENA_FT_FALLB_OFF, 4u);
+            assert(fb_us == 25000u);
+
+            /* Simulate live FG telemetry in arena fg_rt_ctx */
+            memset(&fctx, 0, sizeof(fctx));
+            fctx.reg_state   = FG_BUFFER_REGISTERED;
+            fctx.fg_flip_cnt = 123u;
+            fctx.fg_skip_cnt = 4u;
+            fctx.avg_dt_us   = 25000u;
+            fctx.exec_count  = 100u;
+            fctx.exec_mode   = 5u; /* PSSR */
+            memcpy(g_vgame.xom_arena_mem + XOM_ARENA_FG_CTX_OFF, &fctx, sizeof(fctx));
+            vt_bridge_test_rewind_fps_clock(600u);
+            vt_bridge_poll(0);
+            assert(g_captured_vt_state->xom_rx == 1);
+            assert(g_captured_vt_state->fg_flips == 123u);
+            assert(g_captured_vt_state->fg_skips == 4u);
+            assert(g_captured_vt_state->fg_reg_state == FG_BUFFER_REGISTERED);
+
+            /* Diagnostics reports xom_rx:1 & live FG flips */
+            vt_bridge_diagnostics_json(diag, sizeof(diag), 1);
+            assert(strstr(diag, "\"xom_mode\":1") != NULL);
+            assert(strstr(diag, "\"xom_rx\":1") != NULL);
+            assert(strstr(diag, "\"flips\":123") != NULL);
+
+            /* DualSense L1+R1+Up cycles FG mode live (Smooth 2x -> MOTION 2x) */
+            pad_val = 0x00000c10u; /* L1+R1+Up */
+            memcpy(g_vgame.xom_arena_mem + XOM_ARENA_PAD_BTN_OFF, &pad_val, 4u);
+            vt_bridge_test_rewind_fps_clock(1000u);
+            vt_bridge_poll(0);
+            assert(g_captured_vt_state->cfg.fg_mode == 3u);
+            memcpy(&ctrl_rb, g_vgame.xom_arena_mem + XOM_ARENA_FG_CTRL_OFF, sizeof(ctrl_rb));
+            assert(ctrl_rb.fg_mode == 3u);
+
+            /* Release & press L1+R1+Down -> Minigame 30 FPS */
+            pad_val = 0u;
+            memcpy(g_vgame.xom_arena_mem + XOM_ARENA_PAD_BTN_OFF, &pad_val, 4u);
+            vt_bridge_poll(0);
+            pad_val = 0x00000c40u; /* L1+R1+Down */
+            memcpy(g_vgame.xom_arena_mem + XOM_ARENA_PAD_BTN_OFF, &pad_val, 4u);
+            vt_bridge_test_rewind_fps_clock(1000u);
+            vt_bridge_poll(0);
+            assert(g_vgame.target_ft_us == 33333u);
+            memcpy(&fb_us, g_vgame.xom_arena_mem + XOM_ARENA_FT_FALLB_OFF, 4u);
+            assert(fb_us == 33333u);
+
+            /* Pause/Map 120 FPS: live_fps >= 15 while exec_count stalls -> pauses FG & boosts 120 FPS */
+            g_captured_vt_state->live_fps = 40.0f;
+            fctx.exec_count = 100u; /* stalled: exec_dt == 0 */
+            memcpy(g_vgame.xom_arena_mem + XOM_ARENA_FG_CTX_OFF, &fctx, sizeof(fctx));
+            vt_bridge_test_rewind_fps_clock(600u);
+            vt_bridge_poll(0);
+            assert(vt_bridge_pause120_active() == 1);
+            assert(g_vgame.target_ft_us == 8333u);
+            memcpy(&ctrl_rb, g_vgame.xom_arena_mem + XOM_ARENA_FG_CTRL_OFF, sizeof(ctrl_rb));
+            assert(ctrl_rb.fg_paused == 1u);
+
+            /* Resume gameplay (exec_dt >= 5) -> unpauses FG & restores 30 FPS (minigame active) */
+            fctx.exec_count = 115u;
+            memcpy(g_vgame.xom_arena_mem + XOM_ARENA_FG_CTX_OFF, &fctx, sizeof(fctx));
+            vt_bridge_test_rewind_fps_clock(600u);
+            vt_bridge_poll(0);
+            assert(vt_bridge_pause120_active() == 0);
+            assert(g_vgame.target_ft_us == 33333u);
+            memcpy(&ctrl_rb, g_vgame.xom_arena_mem + XOM_ARENA_FG_CTRL_OFF, sizeof(ctrl_rb));
+            assert(ctrl_rb.fg_paused == 0u);
+
+            /* LFC telemetry in XOM RX non-FG session */
+            rxa.fg_active = 0;
+            rxa.lfc_ready = 1;
+            vt_bridge_set_xom_rx(&rxa);
+            {
+                struct lfc_rt_ctx lctx;
+                memset(&lctx, 0, sizeof(lctx));
+                lctx.off = 0u;
+                lctx.flips = 50u;
+                lctx.game_flip_rate = 1;
+                lctx.held_rate = 2;
+                lctx.rate_changes = 7u;
+                memcpy(g_vgame.xom_arena_mem + XOM_ARENA_LFC_CTX_OFF, &lctx, sizeof(lctx));
+                vt_bridge_test_rewind_fps_clock(600u);
+                vt_bridge_poll(0);
+                assert(g_captured_vt_state->lfc_rate == 2);
+                assert(g_captured_vt_state->lfc_changes == 7u);
+            }
+
+            assert(g_vgame.text_accesses == 0);
+            assert(g_vgame.dmap_write_calls == 0);
+            g_captured_vt_state->cfg.fg = 0u;
+            g_vgame.xom_arena_va = 0ull;
         }
 
         /* Issue #146: Suspend-safety (S4/SSTOP) -> ZERO game memory reads or writes while stopped,

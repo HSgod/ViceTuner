@@ -86,7 +86,9 @@ static uint32_t            g_xom_ft_cands[16];
 static uint32_t            g_xom_ft_cand_n = 0u;
 static uint32_t            g_xom_ft_want_us = 0u;
 static unsigned long       g_xom_univ_last_reapply_ms = 0;
-static int                 g_xom_fg_probe_done = 0;
+static struct vt_xom_rx_addrs g_xom_rx;
+static unsigned long       g_last_xom_rx_ms = 0;
+static int                 g_xom_ft_ptr_synced = 0;
 static int                 g_proc_suspended = 0;
 static unsigned long       g_suspend_quiet_until_ms = 0;
 static unsigned long       g_xom_write_backoff_until_ms = 0;
@@ -447,6 +449,35 @@ static void xom_note_write_result(int rc, unsigned long now) {
     }
 }
 
+/* Keep arena-local fallback target_ft_us & dynamic g_TargetFrameTimeUs pointer
+ * in sync for FG_RUNTIME_BLOB running inside the Retail XO MAP_ANON arena. */
+static void xom_sync_arena_ft(struct vt_state *st, uint32_t want_fps) {
+    uint32_t pid;
+    if (!st->game_attached || !st->xom_mode || !g_xom_rx.rx_active)
+        return;
+    pid = (uint32_t)st->game_pid;
+    if (g_xom_rx.ft_fallback_va != 0ull) {
+        uint32_t us = 1000000u / (want_fps ? want_fps : 60u);
+        (void)xom_write_mem(pid, g_xom_rx.ft_fallback_va, (const uint8_t *)&us, 4u);
+    }
+    if (g_xom_rx.ft_ptr_va != 0ull && !g_xom_ft_ptr_synced && g_xom_dyn_ft_us_rva != 0u) {
+        uint64_t va = st->game_base + (uint64_t)g_xom_dyn_ft_us_rva;
+        if (xom_write_mem(pid, g_xom_rx.ft_ptr_va, (const uint8_t *)&va, 8u) == 0) {
+            g_xom_ft_ptr_synced = 1;
+            if (g_io.log_fn)
+                g_io.log_fn("OK", "xom_rx: linked dynamic g_TargetFrameTimeUs @ 0x%x to FG runtime",
+                            g_xom_dyn_ft_us_rva);
+        }
+    }
+}
+
+static uint8_t xom_120hz_requested_lock(uint32_t fps) {
+    if (fps >= 90u) return 1u; /* SetFlipRate(0) = 120 Hz */
+    if (fps >= 50u) return 2u; /* SetFlipRate(1) = 60 Hz  */
+    if (fps >= 35u) return 3u; /* SetFlipRate(2) = 40 Hz  */
+    return 2u;                 /* 30 FPS: PS5 rejects rate=3; hold 60 Hz */
+}
+
 /* Safe XOM Data-Only keepalive (FW 14.xx retail without kstuff):
  * Touches ONLY verified rw- data globals (never .text or executable caves).
  * Uses COW-safe mdbg_copyin() / ptwalk_write_rw_only() via write_rw_mem. */
@@ -454,7 +485,8 @@ static void xom_keepalive_tick(struct vt_state *st, unsigned long now) {
     const struct vt_build_profile *prof = vt_profile_get();
     uint32_t pid, want_fps, want_us, cur_us = 0u, cur_f = 0u;
     uint32_t floor_bits = 0x39aec33eu; /* 1/3000s (1.0x speed) */
-    uint8_t cur_mb = 1u, want_mb, applied = 0u, auto_lock = 0xffu;
+    uint8_t cur_mb = 1u, want_mb, applied = 0u;
+    uint8_t want_lock = 0xffu;
     uint64_t base;
 
     if (!st->game_attached || !st->xom_mode || !g_io.read_mem ||
@@ -497,24 +529,34 @@ static void xom_keepalive_tick(struct vt_state *st, unsigned long now) {
 
     xom_apply_lod_now(st);
 
-    want_fps = st->cfg.fps ? st->cfg.fps : 60u;
-    want_us = 1000000u / want_fps;
-    if (prof->g_target_frametime_us_rva != 0u &&
-        g_io.read_mem(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&cur_us, 4u) == 0 &&
-        cur_us != 0u && cur_us != want_us) {
-        if (xom_write_mem(pid, base + prof->g_target_frametime_us_rva,
-                          (const uint8_t *)&want_us, 4u) == 0) {
-            xom_note_write_result(0, now);
-            if (prof->g_requested_framelock_rva != 0u)
-                xom_write_mem(pid, base + prof->g_requested_framelock_rva, &auto_lock, 1u);
-            if (g_io.log_fn && g_xom_last_logged_us != want_us) {
-                g_xom_last_logged_us = want_us;
-                g_io.log_fn("OK", "xom: applied data-only FPS target %u (%u -> %u us)",
-                            want_fps, cur_us, want_us);
+    if (!g_pause_120_active) {
+        want_fps = g_minigame_30_active ? 30u : (st->cfg.fps ? st->cfg.fps : 60u);
+        want_us = 1000000u / want_fps;
+        if (st->hz120_active && !g_xom_rx.fg_active)
+            want_lock = xom_120hz_requested_lock(want_fps);
+        if (prof->g_target_frametime_us_rva != 0u &&
+            g_io.read_mem(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&cur_us, 4u) == 0 &&
+            cur_us != 0u && cur_us != want_us) {
+            if (xom_write_mem(pid, base + prof->g_target_frametime_us_rva,
+                              (const uint8_t *)&want_us, 4u) == 0) {
+                xom_note_write_result(0, now);
+                if (prof->g_requested_framelock_rva != 0u)
+                    xom_write_mem(pid, base + prof->g_requested_framelock_rva, &want_lock, 1u);
+                if (g_io.log_fn && g_xom_last_logged_us != want_us) {
+                    g_xom_last_logged_us = want_us;
+                    g_io.log_fn("OK", "xom: applied data-only FPS target %u (%u -> %u us)",
+                                want_fps, cur_us, want_us);
+                }
+            } else {
+                xom_note_write_result(-1, now);
+                return;
             }
-        } else {
-            xom_note_write_result(-1, now);
-            return;
+        } else if (st->hz120_active && !g_xom_rx.fg_active && prof->g_requested_framelock_rva != 0u) {
+            uint8_t cur_lock = 0xffu;
+            if (g_io.read_mem(pid, base + prof->g_requested_framelock_rva, &cur_lock, 1u) == 0 &&
+                cur_lock != want_lock) {
+                (void)xom_write_mem(pid, base + prof->g_requested_framelock_rva, &want_lock, 1u);
+            }
         }
     }
 
@@ -524,7 +566,7 @@ static void xom_keepalive_tick(struct vt_state *st, unsigned long now) {
         if (g_io.log_fn && applied != g_xom_last_logged_lock && g_xom_last_logged_us != 0u) {
             g_xom_last_logged_lock = applied;
             g_io.log_fn("INFO", "xom: game g_applied_framelock=%u (target %u FPS)",
-                        (unsigned)applied, want_fps);
+                        (unsigned)applied, st->cfg.fps ? st->cfg.fps : 60u);
         }
     }
 }
@@ -1215,6 +1257,7 @@ static void xom_gfx_tick(struct vt_state *st, unsigned long now) {
                         if (g_io.log_fn)
                             g_io.log_fn("OK", "xom: dynamic g_TargetFrameTimeUs locked @ 0x%x (read-only keepalive)",
                                         g_xom_dyn_ft_us_rva);
+                        xom_sync_arena_ft(st, st->cfg.fps ? st->cfg.fps : 60u);
                     }
                 }
             } else if (--g_xom_gfx_reapply_check == 0) {
@@ -1432,9 +1475,11 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
     }
     uint32_t skip_why[5] = { 0u, 0u, 0u, 0u, 0u };
     uint32_t paced_us = 0u, q_head = 0u, q_tail = 0u;
-    if (g_st.game_attached && !g_st.xom_mode && g_io.read_mem) {
+    if (g_st.game_attached && g_io.read_mem &&
+        (!g_st.xom_mode || (g_xom_rx.rx_active && g_xom_rx.fg_active && g_xom_rx.fg_ctx_va != 0ull))) {
+        uint64_t fctx_va = g_st.xom_mode ? g_xom_rx.fg_ctx_va : (g_st.game_base + prof->fg_rt_ctx_rva);
         struct fg_rt_ctx fctx;
-        if (g_io.read_mem((uint32_t)g_st.game_pid, g_st.game_base + prof->fg_rt_ctx_rva,
+        if (g_io.read_mem((uint32_t)g_st.game_pid, fctx_va,
                           (uint8_t *)&fctx, sizeof(fctx)) == 0 &&
             fctx.fg_buf_va != 0ull) {
             struct fg_pace_ctl sched;
@@ -1453,7 +1498,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         }
     }
     return snprintf(buf, cap,
-        "{\"version\":\"%s\",\"profile\":\"%s\",\"attached\":%d,\"is_pro\":%d,\"xom_mode\":%d,\"xom_fps_rva\":%u,\"xom_gfx_rva\":%u,\"xom_ft_rva\":%u,\"dry_run\":%d,\"dry_ok\":%d,"
+        "{\"version\":\"%s\",\"profile\":\"%s\",\"attached\":%d,\"is_pro\":%d,\"xom_mode\":%d,\"xom_rx\":%d,\"xom_fps_rva\":%u,\"xom_gfx_rva\":%u,\"xom_ft_rva\":%u,\"dry_run\":%d,\"dry_ok\":%d,"
         "\"hooks\":{\"timecycle\":%d,\"cam_fov\":%d,\"cam_aspect\":%d,"
         "\"sky_fix\":%d,\"lod_lock\":%d,\"quality_lock\":%d},"
         "\"fg\":{\"enabled\":%u,\"mode\":%u,\"reg_state\":%u,\"flips\":%u,\"skips\":%u,"
@@ -1461,7 +1506,7 @@ int vt_bridge_diagnostics_json(char *buf, size_t cap, int dry_run) {
         "\"lfc\":{\"enabled\":%u,\"rate\":%d,\"changes\":%u},"
         "\"drs\":{\"target\":%u,\"pct\":%u,\"max_pct\":%u},"
         "\"compat_flags\":%u,\"compat_warn\":\"%s\"}",
-        VT_VERSION, prof->name ? prof->name : "", g_st.game_attached, g_st.is_pro, g_st.xom_mode ? 1 : 0, g_xom_fwtimer_rva, g_xom_gfx_ptr_rva, g_xom_dyn_ft_us_rva, dry_run ? 1 : 0, dry_ok,
+        VT_VERSION, prof->name ? prof->name : "", g_st.game_attached, g_st.is_pro, g_st.xom_mode ? 1 : 0, g_st.xom_rx ? 1 : 0, g_xom_fwtimer_rva, g_xom_gfx_ptr_rva, g_xom_dyn_ft_us_rva, dry_run ? 1 : 0, dry_ok,
         (int)g_tc_hook_rc, (int)g_fov_hook_rc, (int)g_asp_hook_rc,
         g_sky_fix_owned, g_lod_lock_owned, g_quality_lock_owned,
         g_st.cfg.fg, g_st.cfg.fg_mode, g_st.fg_reg_state, g_st.fg_flips, g_st.fg_skips,
@@ -1520,6 +1565,23 @@ void vt_bridge_set_xom_bss_bounds(uint32_t lo_rva, uint32_t hi_rva) {
     g_xom_bss_bounds_set = (hi_rva > lo_rva) ? 1 : 0;
 }
 
+static void push_fg_ctrl_to_game(struct vt_state *st);
+
+void vt_bridge_set_xom_rx(const struct vt_xom_rx_addrs *rx) {
+    if (rx)
+        g_xom_rx = *rx;
+    else
+        memset(&g_xom_rx, 0, sizeof(g_xom_rx));
+    g_st.xom_rx = g_xom_rx.rx_active ? 1 : 0;
+    g_last_xom_rx_ms = 0ul;
+    g_xom_ft_ptr_synced = 0;
+    if (g_st.game_attached && g_st.xom_mode && g_xom_rx.rx_active) {
+        xom_sync_arena_ft(&g_st, g_st.cfg.fps ? g_st.cfg.fps : 60u);
+        if (g_xom_rx.fg_active)
+            push_fg_ctrl_to_game(&g_st);
+    }
+}
+
 #ifdef HOST_TEST
 void vt_bridge_test_rewind_fps_clock(unsigned long ms);
 void vt_bridge_test_rewind_fps_clock(unsigned long ms) {
@@ -1559,6 +1621,10 @@ void vt_bridge_test_rewind_fps_clock(unsigned long ms) {
         g_suspend_quiet_until_ms -= ms;
     else
         g_suspend_quiet_until_ms = 0;
+    if (g_last_xom_rx_ms >= ms)
+        g_last_xom_rx_ms -= ms;
+    else
+        g_last_xom_rx_ms = 0;
 }
 #endif
 
@@ -1580,7 +1646,25 @@ static int fg_ctrl_slot_valid(const struct fg_rt_ctrl *cur) {
 static void push_fg_ctrl_to_game(struct vt_state *st) {
     const struct vt_build_profile *prof = vt_profile_get();
     struct fg_rt_ctrl ctrl, cur;
-    if (!st->game_attached || st->xom_mode || !g_io.write_mem || !prof->has_fg_runtime) return;
+    if (!st->game_attached) return;
+    if (st->xom_mode) {
+        if (!g_xom_rx.rx_active || !g_xom_rx.fg_active || !g_xom_rx.fg_ctrl_va)
+            return;
+        memset(&ctrl, 0, sizeof(ctrl));
+        ctrl.fg_paused    = (st->cfg.fg && !g_pause_120_active) ? 0u : 1u;
+        ctrl.atw_disabled = st->cfg.atw ? 0u : 1u;
+        ctrl.fg_mode      = (st->cfg.fg_mode <= 3u) ? st->cfg.fg_mode : 1u;
+        ctrl.pp_flags     = vt_pack_fg_pp_flags(&st->cfg);
+        if (g_io.read_mem &&
+            g_io.read_mem((uint32_t)st->game_pid, g_xom_rx.fg_ctrl_va,
+                          (uint8_t *)&cur, sizeof(cur)) == 0 &&
+            memcmp(&cur, &ctrl, sizeof(ctrl)) == 0)
+            return;
+        (void)xom_write_mem((uint32_t)st->game_pid, g_xom_rx.fg_ctrl_va,
+                            (const uint8_t *)&ctrl, sizeof(ctrl));
+        return;
+    }
+    if (!g_io.write_mem || !prof->has_fg_runtime) return;
     /* Gate writes on FG active (cfg.fg, live reg_state, or already-installed
      * FG_RT_SYMS_RVA magic) AND clean/valid RELRO slot so shifted future builds
      * never have unrelated RELRO data overwritten at FG_RT_CTRL_RVA. */
@@ -1706,6 +1790,10 @@ static void on_config_save_cb(struct vt_state *st) {
         if (!g_proc_suspended &&
             (!g_io.is_proc_stopped || !st->game_attached || !g_io.is_proc_stopped((uint32_t)st->game_pid))) {
             unsigned long now = now_ms();
+            if (g_xom_rx.rx_active) {
+                push_fg_ctrl_to_game(st);
+                xom_sync_arena_ft(st, st->cfg.fps ? st->cfg.fps : 60u);
+            }
             xom_keepalive_tick(st, now);
             xom_gfx_tick(st, now);
         }
@@ -1822,6 +1910,7 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_st.game_base     = base;
     g_st.game_attached = 1;
     g_st.xom_mode      = xom_mode ? 1 : 0;
+    g_st.xom_rx        = 0;
     g_st.xom_applied_lock = 0u;
     g_last_fc          = 0;
     g_last_exec_cnt    = 0;
@@ -1884,7 +1973,9 @@ void vt_bridge_attach_ex(uint32_t pid, uint64_t base, int xom_mode) {
     g_xom_ft_cand_n       = 0u;
     g_xom_ft_want_us      = 0u;
     g_xom_univ_last_reapply_ms = 0;
-    g_xom_fg_probe_done   = 0;
+    memset(&g_xom_rx, 0, sizeof(g_xom_rx));
+    g_last_xom_rx_ms      = 0;
+    g_xom_ft_ptr_synced   = 0;
     g_proc_suspended      = 0;
     g_suspend_quiet_until_ms = 0;
     g_xom_write_backoff_until_ms = 0;
@@ -1924,6 +2015,7 @@ void vt_bridge_detach(void) {
     g_st.game_pid      = 0;
     g_st.game_base     = 0;
     g_st.xom_mode      = 0;
+    g_st.xom_rx        = 0;
     g_st.xom_applied_lock = 0u;
     g_st.live_fps      = 0.0f;
     g_st.auto_lod      = 1.00f;
@@ -1990,11 +2082,200 @@ void vt_bridge_detach(void) {
     g_xom_ft_cand_n       = 0u;
     g_xom_ft_want_us      = 0u;
     g_xom_univ_last_reapply_ms = 0;
-    g_xom_fg_probe_done   = 0;
+    memset(&g_xom_rx, 0, sizeof(g_xom_rx));
+    g_last_xom_rx_ms      = 0;
+    g_xom_ft_ptr_synced   = 0;
     g_proc_suspended      = 0;
     g_suspend_quiet_until_ms = 0;
     g_xom_write_backoff_until_ms = 0;
     g_xom_write_fail_streak = 0u;
+}
+
+/* Retail XO RX runtime tick: handles DualSense L1+R1 shortcuts, live FrameGen &
+ * VRR LFC telemetry, Pause/Map 120 FPS, and dynamic target_ft_us arena sync
+ * using ONLY our MAP_ANON RW pages and verified rw- .bss (zero .text touches). */
+static void xom_rx_tick(struct vt_state *st, unsigned long now) {
+    const struct vt_build_profile *prof = vt_profile_get();
+    uint32_t pid = (uint32_t)st->game_pid;
+    uint64_t base = st->game_base;
+    uint32_t ft_rva = prof->g_target_frametime_us_rva
+                          ? prof->g_target_frametime_us_rva
+                          : g_xom_dyn_ft_us_rva;
+
+    if (!g_xom_rx.rx_active || !g_io.read_mem)
+        return;
+
+    /* 1. DualSense L1+R1 shortcuts (every tick from arena pad_btn_va) */
+    if (st->cfg.shortcuts && g_xom_rx.pad_btn_va != 0ull) {
+        uint32_t btns = 0u;
+        if (g_io.read_mem(pid, g_xom_rx.pad_btn_va, (uint8_t *)&btns, sizeof(btns)) == 0) {
+            uint32_t combo = ((btns & VT_PAD_SHOULDER_MASK) == VT_PAD_L1_R1_MASK)
+                             ? (btns & VT_PAD_SHORTCUT_MASK) : 0u;
+            uint32_t edge = combo & ~g_pad_combo_held;
+            if (edge != 0u) {
+                if ((edge & VT_PAD_DPAD_DOWN) && st->cfg.fps > 30u &&
+                    (now - g_last_shortcut_ms >= 800u)) {
+                    g_last_shortcut_ms = now;
+                    g_minigame_30_active = !g_minigame_30_active;
+                    if (!g_pause_120_active) {
+                        uint32_t tgt_fps = g_minigame_30_active ? 30u : st->cfg.fps;
+                        uint32_t ft_us = 1000000u / tgt_fps;
+                        uint8_t want_lock = (st->hz120_active && !g_xom_rx.fg_active)
+                                                ? xom_120hz_requested_lock(tgt_fps) : 0xffu;
+                        xom_sync_arena_ft(st, tgt_fps);
+                        if (ft_rva != 0u)
+                            (void)xom_write_mem(pid, base + ft_rva, (const uint8_t *)&ft_us, 4u);
+                        if (prof->g_requested_framelock_rva != 0u)
+                            (void)xom_write_mem(pid, base + prof->g_requested_framelock_rva, &want_lock, 1u);
+                    }
+                    if (g_minigame_30_active) {
+                        if (g_io.log_fn)
+                            g_io.log_fn("INFO", "xom_rx: minigame30 L1+R1+Down -> 30 FPS");
+                        if (g_io.notify_fn)
+                            g_io.notify_fn("ViceTuner: Minigame Mode (30 FPS)\nPress L1+R1+Down to restore");
+                    } else {
+                        if (g_io.log_fn)
+                            g_io.log_fn("INFO", "xom_rx: minigame30 L1+R1+Down -> restored %u FPS", st->cfg.fps);
+                        if (g_io.notify_fn)
+                            g_io.notify_fn("ViceTuner: Restored %u FPS", st->cfg.fps);
+                    }
+                } else if ((edge & VT_PAD_DPAD_UP) && (now - g_last_shortcut_ms >= 800u)) {
+                    g_last_shortcut_ms = now;
+                    if (g_xom_rx.fg_active && st->fg_reg_state != 0u && st->cfg.fg != 0u) {
+                        static const char *const mnames[4] = { "Low-Latency 2x", "Smooth 2x", "Smooth 3x", "MOTION 2x" };
+                        const uint32_t next[] = {1u, 3u, 0u, st->hz120_active ? 2u : 0u};
+                        st->cfg.fg_mode = next[st->cfg.fg_mode & 3u];
+                        if (!g_pause_120_active)
+                            push_fg_ctrl_to_game(st);
+                        g_cfg_save_dirty  = 1;
+                        g_cfg_save_due_ms = now + 500u;
+                        if (g_io.log_fn)
+                            g_io.log_fn("INFO", "xom_rx: shortcuts L1+R1+Up -> FG mode %s", mnames[st->cfg.fg_mode]);
+                        if (g_io.notify_fn)
+                            g_io.notify_fn("ViceTuner: FrameGen -> %s", mnames[st->cfg.fg_mode]);
+                    } else if (g_io.notify_fn) {
+                        g_io.notify_fn("ViceTuner: FrameGen is OFF\nEnable in Web UI before launch");
+                    }
+                } else if ((edge & (VT_PAD_DPAD_LEFT | VT_PAD_DPAD_RIGHT | VT_PAD_R3)) &&
+                           (now - g_last_shortcut_ms >= 800u)) {
+                    g_last_shortcut_ms = now;
+                    if (g_io.notify_fn)
+                        g_io.notify_fn("ViceTuner: Visuals / Live DRS require Full Mode (FSELF/dump)");
+                }
+            }
+            g_pad_combo_held = combo;
+        }
+    } else {
+        g_pad_combo_held = 0u;
+    }
+
+    if (g_last_xom_rx_ms != 0ul && now - g_last_xom_rx_ms < 500u)
+        return;
+    g_last_xom_rx_ms = now;
+
+    if (g_xom_dyn_ft_us_rva != 0u && !g_xom_ft_ptr_synced)
+        xom_sync_arena_ft(st, g_minigame_30_active ? 30u : (st->cfg.fps ? st->cfg.fps : 60u));
+
+    /* 2. Live FrameGen telemetry & Pause/Map 120 FPS (from arena fg_ctx_va) */
+    if (g_xom_rx.fg_ctx_va != 0ull) {
+        struct fg_rt_ctx fctx;
+        if (g_io.read_mem(pid, g_xom_rx.fg_ctx_va, (uint8_t *)&fctx, sizeof(fctx)) == 0) {
+            if (g_xom_rx.fg_active && fctx.reg_state != 0u) {
+                st->fg_flips     = fctx.fg_flip_cnt;
+                st->fg_skips     = fctx.fg_skip_cnt;
+                st->fg_avg_dt_us = fctx.avg_dt_us;
+                st->fg_rate      = (uint32_t)fctx.game_flip_rate;
+                st->fg_reg_state = fctx.reg_state;
+                if (fctx.exec_mode == 5u)
+                    st->is_pro = 1;
+                if (st->vrr_on < 0 && fctx.fg_buf_va != 0ull) {
+                    struct fg_pace_ctl sched;
+                    if (g_io.read_mem(pid, fctx.fg_buf_va + FG_SCRATCH_OFF + FG_SCHED_OFF,
+                                      (uint8_t *)&sched, sizeof(sched)) == 0 &&
+                        sched.vrr_probed && sched.vrr_on >= 0) {
+                        st->vrr_on     = sched.vrr_on;
+                        st->vrr_min_hz = sched.vrr_min_hz;
+                        st->vrr_max_hz = sched.vrr_max_hz;
+                    }
+                }
+            }
+
+            /* Pause/Map 120 FPS on 120 Hz displays */
+            if (st->hz120_active &&
+                (g_pause_120_active || (st->cfg.fps > 0u && st->cfg.fps < 120u))) {
+                uint32_t exec_now = fctx.exec_count;
+                if (g_last_exec_cnt > 0u && exec_now >= g_last_exec_cnt && exec_now > 60u) {
+                    uint32_t exec_dt = exec_now - g_last_exec_cnt;
+                    if (!g_pause_120_active && st->cfg.fps > 0u && st->cfg.fps < 120u &&
+                        exec_dt <= 2u && st->live_fps >= 15.0f) {
+                        uint32_t ft120 = 8333u;
+                        uint8_t lock120 = 1u;
+                        g_pause_120_active = 1;
+                        if (g_xom_rx.lfc_ctx_va && !g_xom_rx.fg_active &&
+                            (st->lfc_rate >= 0 || st->cfg.lfc)) {
+                            uint32_t lfc_off = 1u;
+                            (void)xom_write_mem(pid, g_xom_rx.lfc_ctx_va,
+                                                (const uint8_t *)&lfc_off, sizeof(lfc_off));
+                        }
+                        if (ft_rva != 0u)
+                            (void)xom_write_mem(pid, base + ft_rva, (const uint8_t *)&ft120, 4u);
+                        if (prof->g_requested_framelock_rva != 0u)
+                            (void)xom_write_mem(pid, base + prof->g_requested_framelock_rva, &lock120, 1u);
+                        xom_sync_arena_ft(st, 120u);
+                        if (g_xom_rx.fg_active && st->fg_reg_state != 0u)
+                            push_fg_ctrl_to_game(st);
+                        if (g_io.log_fn)
+                            g_io.log_fn("INFO", "xom_rx: pause120 Pause/Map -> 120 FPS (exec_dt=%u)",
+                                        (unsigned)exec_dt);
+                    } else if (g_pause_120_active && exec_dt >= 5u) {
+                        uint32_t restore_fps = g_minigame_30_active ? 30u : (st->cfg.fps ? st->cfg.fps : 60u);
+                        uint32_t ft_user = 1000000u / restore_fps;
+                        uint8_t want_lock = (!g_xom_rx.fg_active)
+                                                ? xom_120hz_requested_lock(restore_fps) : 0xffu;
+                        g_pause_120_active = 0;
+                        if (g_xom_rx.fg_active && st->fg_reg_state != 0u && fctx.fg_buf_va != 0ull) {
+                            uint32_t zero32 = 0u;
+                            uint32_t unk_wait = FG_SCHED_WAIT_UNKNOWN;
+                            uint64_t sched_va = fctx.fg_buf_va + FG_SCRATCH_OFF + FG_SCHED_OFF;
+                            (void)xom_write_mem(pid, sched_va + offsetof(struct fg_pace_ctl, seen),
+                                                (const uint8_t *)&zero32, sizeof(zero32));
+                            (void)xom_write_mem(pid, sched_va + offsetof(struct fg_pace_ctl, prev_wait_us),
+                                                (const uint8_t *)&unk_wait, sizeof(unk_wait));
+                            (void)xom_write_mem(pid, sched_va + offsetof(struct fg_pace_ctl, paced_frame_us),
+                                                (const uint8_t *)&zero32, sizeof(zero32));
+                        }
+                        if (ft_rva != 0u)
+                            (void)xom_write_mem(pid, base + ft_rva, (const uint8_t *)&ft_user, 4u);
+                        if (prof->g_requested_framelock_rva != 0u)
+                            (void)xom_write_mem(pid, base + prof->g_requested_framelock_rva, &want_lock, 1u);
+                        xom_sync_arena_ft(st, restore_fps);
+                        if (g_xom_rx.fg_active && st->fg_reg_state != 0u)
+                            push_fg_ctrl_to_game(st);
+                        if (g_xom_rx.lfc_ctx_va && !g_xom_rx.fg_active && st->cfg.lfc) {
+                            uint32_t lfc_on = 0u;
+                            (void)xom_write_mem(pid, g_xom_rx.lfc_ctx_va,
+                                                (const uint8_t *)&lfc_on, sizeof(lfc_on));
+                        }
+                        if (g_io.log_fn)
+                            g_io.log_fn("INFO", "xom_rx: pause120 Gameplay -> restored %u FPS (exec_dt=%u)",
+                                        restore_fps, (unsigned)exec_dt);
+                    }
+                }
+                g_last_exec_cnt = exec_now;
+            }
+        }
+    }
+
+    /* 3. Live VRR LFC telemetry (from arena lfc_ctx_va when FG is OFF) */
+    if (g_xom_rx.lfc_ctx_va != 0ull && !g_xom_rx.fg_active) {
+        struct lfc_rt_ctx lctx;
+        st->lfc_rate = -1;
+        if (g_io.read_mem(pid, g_xom_rx.lfc_ctx_va, (uint8_t *)&lctx, sizeof(lctx)) == 0 &&
+            lctx.flips != 0u && !lctx.off) {
+            st->lfc_rate    = lctx.held_rate >= 0 ? lctx.held_rate : lctx.game_flip_rate;
+            st->lfc_changes = lctx.rate_changes;
+        }
+    }
 }
 
 void vt_bridge_poll(int timeout_ms) {
@@ -2075,11 +2356,8 @@ void vt_bridge_poll(int timeout_ms) {
             xom_keepalive_tick(&g_st, now);
             xom_gfx_tick(&g_st, now);
         }
-        if (!g_xom_fg_probe_done && g_st.cfg.fg != 0u &&
-            g_st.shm.frame_count >= 300ull && g_io.xom_fg_probe_fn) {
-            g_xom_fg_probe_done = 1;
-            g_io.xom_fg_probe_fn((uint32_t)g_st.game_pid, g_st.game_base);
-        }
+        if (g_xom_rx.rx_active)
+            xom_rx_tick(&g_st, now);
         return;
     }
     const struct vt_build_profile *prof = vt_profile_get();

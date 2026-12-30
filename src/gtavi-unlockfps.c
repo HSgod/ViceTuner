@@ -44,7 +44,7 @@
 #include "ps5_sys.h"
 #include "force120_host.h"
 #include "fg_host.h"
-#include "fg_xom_probe.h"
+#include "fg_xom_rt.h"
 #include "heap_patch.h"
 #include "vt_config.h"
 
@@ -53,12 +53,11 @@
 #include "lfc_host.h"
 #include "vt_bridge.h"
 #include <ps5/kernel.h>
-extern int vt_bridge_pause120_active(void);
 #else
 static inline int vt_bridge_pause120_active(void) { return 0; }
 #endif
 
-#define TOOL_VERSION "2.4.4-fgtest"
+#define TOOL_VERSION "2.5.0-dev"
 
 /* Process name shown by payload managers (PLDMGR lists names ending in .elf;
  * kernel keeps at most 19 chars). */
@@ -483,7 +482,7 @@ static int verify_gtavi_xom_vtables(uint32_t pid, uint64_t base) {
             if (vt0 != 0ull || vt1 != 0ull)
                 any_nonzero = 1;
         }
-        if (any_nonzero && ++any_nonzero_mismatches >= 15u) {
+        if (any_nonzero && ++any_nonzero_mismatches >= 3u) {
             xom_log_vtable_diagnostics(pid, base);
             return 0;
         }
@@ -523,6 +522,7 @@ static int apply_site(uint32_t pid, uint64_t base, const struct patch_site *s,
 }
 
 static int g_xom_mode = 0;
+static struct xom_rx_state g_xom_rx_st;
 
 /* Update live RAM globals so both the FPS unlock and normal 1.0x game speed
  * (fwTimer min delta-time floor) take effect immediately, even mid-session. */
@@ -1199,7 +1199,8 @@ static uint64_t g_active_base = 0;
 
 static void sync_from_vt_config(const struct vt_config *c) {
     g_cfg = *c;
-    if (!g_xom_mode && g_cfg.fg == 1u && g_cfg.refresh_hz == REFRESH_HZ_60 && g_cfg.fps > 30u) {
+    if ((!g_xom_mode || g_xom_rx_st.fg_active) &&
+        g_cfg.fg == 1u && g_cfg.refresh_hz == REFRESH_HZ_60 && g_cfg.fps > 30u) {
         logmsg("INFO", "fg=1 with refresh_hz=60: clamping base fps %u -> 30 for 30->60 FrameGen",
                g_cfg.fps);
         g_cfg.fps = 30u;
@@ -1259,8 +1260,15 @@ static void on_vt_cfg_change(const struct vt_config *c, int live_only) {
     sync_from_vt_config(c);
     if (live_only && g_active_pid && g_active_base) {
         if (g_xom_mode) {
-            logmsg("INFO", "vt: applied live XOM data-only config (fps=%u, mb=%u, lod=%u%%)",
-                   g_cfg.fps, g_cfg.motion_blur, g_cfg.lod_scale ? g_cfg.lod_scale : 100u);
+            if (g_xom_rx_st.rx_active && !g_xom_rx_st.fg_active) {
+                xom_lfc_apply(g_active_pid, g_active_base, &g_xom_rx_st,
+                              g_cfg.lfc && !vt_bridge_pause120_active(),
+                              g_cfg.fps, g_xom_rx_st.hz120_active);
+            }
+            logmsg("INFO", "vt: applied live XOM%s config (fps=%u, mb=%u, lod=%u%%, fg=%u, lfc=%u)",
+                   g_xom_rx_st.rx_active ? " RX" : " data-only",
+                   g_cfg.fps, g_cfg.motion_blur, g_cfg.lod_scale ? g_cfg.lod_scale : 100u,
+                   g_cfg.fg, g_cfg.lfc);
             return;
         }
         int paused120 = vt_bridge_pause120_active();
@@ -1426,10 +1434,22 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     }
 
     if (is_xom) {
-        /* Safe XOM Data-Only path (FW 14.xx retail without kstuff):
-         * NEVER read/write .text or executable PRX caves (prevents CE-118528-5 / SYSTEM_XO_VIOLATION).
-         * Resume process first so rtld completes .data.rel.ro vtable relocations. */
+        /* Retail XO path (FW 14.xx encrypted retail eboot without FSELF/dump):
+         * NEVER read/write eboot.bin .text (zero SYSTEM_XO_VIOLATION).
+         * 1. While frozen at early boot, shrink .rodata Heap #2 (-64 MB) if fg=1
+         *    (or restore stock if fg=0) to reserve Direct Memory for FrameGen.
+         * 2. Resume so ld-elf finishes .data.rel.ro GOT/vtable relocations.
+         * 3. Allocate a hardware-verified 64 KB MAP_ANON RX arena for FrameGen,
+         *    HDMI 120 Hz, VRR LFC, Pause/Map 120 FPS & DualSense shortcuts, or
+         *    fall back cleanly to XOM Data-Only mode if NX cannot be cleared. */
 #ifndef HOST_TEST
+        int xom_dmem_reserved = 0;
+#endif
+        int is_mapped = 0;
+        uint32_t bss_lo = 0u, bss_hi = 0u;
+#ifndef HOST_TEST
+        if (!already_open && *frozen)
+            xom_dmem_reserved = xom_reserve_rodata_heap2(pid, base, g_cfg.fg != 0u);
         if (*frozen) {
             if (kill((pid_t)pid, SIGCONT))
                 logmsg("WARN", "SIGCONT to pid %u failed", pid);
@@ -1437,8 +1457,21 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         }
 #endif
         int xm = verify_gtavi_xom_vtables(pid, base);
-        if (xm != 1) {
-            uint32_t bss_lo = 0u, bss_hi = 0u;
+        if (xm == 1) {
+            const struct vt_build_profile *prof = vt_profile_get();
+            logmsg("OK", "GTAVI verified via XOM vtables: %s pid %u base 0x%llx (profile: %s)",
+                   titleid, pid, (unsigned long long)base, prof->name);
+            if (!verify_rw_scratch_page(pid, base, prof->g_target_frametime_us_rva, 4u) ||
+                !verify_rw_scratch_page(pid, base, prof->g_requested_framelock_rva, 4u) ||
+                !verify_rw_scratch_page(pid, base, prof->g_min_frame_sec_rva, 8u) ||
+                !verify_rw_scratch_page(pid, base, prof->g_motion_blur_rva, 4u) ||
+                (prof->g_lod_scale_rva && !verify_rw_scratch_page(pid, base, prof->g_lod_scale_rva, 4u))) {
+                notify("XOM mode: game data segment not writable; skipping writes for safety.");
+                logmsg("WARN", "xom: target rw- globals failed VMA check; aborting safely");
+                return EXIT_NO_TARGET;
+            }
+            is_mapped = 1;
+        } else {
             if (!find_eboot_bss_vma(pid, base, &bss_lo, &bss_hi) || bss_hi <= bss_lo) {
                 notify("%s .text is execute-only (retail XOM) and RW .bss segment could not be located.",
                        titleid);
@@ -1447,60 +1480,42 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
                 return EXIT_NO_TARGET;
             }
             vt_profile_set(vt_profile_generic_xom());
-            g_xom_mode = 1;
-#ifndef HOST_TEST
-            sync_from_vt_config(vt_bridge_config());
-            g_active_pid = pid;
-            g_active_base = base;
-            vt_bridge_attach_ex(pid, base, 1);
-            vt_bridge_set_xom_bss_bounds(bss_lo, bss_hi);
-            {
-                /* fwTimer & CSettingsManager* sit ~372 KB below bss_hi across all GTA VI builds;
-                 * keep the fallback scan window <= 1 MB and 64 KB clear of the end of .bss. */
-                uint32_t scan_hi = (bss_hi > bss_lo + 0x00010000u)
-                                       ? (bss_hi - 0x00010000u) : bss_hi;
-                uint32_t scan_lo = (bss_hi > bss_lo + 0x00100000u)
-                                       ? (bss_hi - 0x00100000u) : bss_lo;
-                vt_bridge_set_xom_fps_scan(scan_lo, scan_hi);
-                logmsg("OK", "xom: Universal Data-Only mode attached (%s pid %u, unmapped build, bss=[+0x%x..+0x%x], scan=[+0x%x..+0x%x]) in %lu ms",
-                       titleid, pid, bss_lo, bss_hi, scan_lo, scan_hi, elapsed_ms() - found_ms);
-            }
-            vt_bridge_set_compat(0, 0, titleid);
-            vt_bridge_set_drs_bounds(0u, 0u);
-#endif
-            notify("Universal XOM Mode (unmapped retail build): live FPS counter & post-load %u FPS/MB/LOD/Graphics active.",
-                   g_cfg.fps);
-            ps5_log_flush();
-            return EXIT_OK;
         }
+
         const struct vt_build_profile *prof = vt_profile_get();
-        logmsg("OK", "GTAVI verified via XOM vtables: %s pid %u base 0x%llx (profile: %s)",
-               titleid, pid, (unsigned long long)base, prof->name);
-        if (!verify_rw_scratch_page(pid, base, prof->g_target_frametime_us_rva, 4u) ||
-            !verify_rw_scratch_page(pid, base, prof->g_requested_framelock_rva, 4u) ||
-            !verify_rw_scratch_page(pid, base, prof->g_min_frame_sec_rva, 8u) ||
-            !verify_rw_scratch_page(pid, base, prof->g_motion_blur_rva, 4u) ||
-            (prof->g_lod_scale_rva && !verify_rw_scratch_page(pid, base, prof->g_lod_scale_rva, 4u))) {
-            notify("XOM mode: game data segment not writable; skipping writes for safety.");
-            logmsg("WARN", "xom: target rw- globals failed VMA check; aborting safely");
-            return EXIT_NO_TARGET;
-        }
         g_xom_mode = 1;
+        memset(&g_xom_rx_st, 0, sizeof(g_xom_rx_st));
 #ifndef HOST_TEST
-        /* Undo any pre-attach fg=1 + refresh_hz=60 FPS clamp since FrameGen cannot run in XOM (#131). */
+        sync_from_vt_config(vt_bridge_config());
+        if (g_cfg.fg || g_cfg.lfc || g_cfg.refresh_hz != REFRESH_HZ_60 || g_cfg.shortcuts) {
+            (void)xom_install_rx_runtime(pid, base, &g_cfg, already_open,
+                                         xom_dmem_reserved, &g_xom_rx_st);
+        }
+        /* Re-sync now that g_xom_rx_st.fg_active is known (clamp 30->60 only if FG active, #131). */
         sync_from_vt_config(vt_bridge_config());
 #endif
-        update_live_globals(pid, base);
+        if (is_mapped)
+            update_live_globals(pid, base);
 #ifndef HOST_TEST
         g_active_pid = pid;
         g_active_base = base;
         vt_bridge_attach_ex(pid, base, 1);
-        {
+        if (!is_mapped) {
+            vt_bridge_set_xom_bss_bounds(bss_lo, bss_hi);
+            uint32_t scan_hi = (bss_hi > bss_lo + 0x00010000u)
+                                   ? (bss_hi - 0x00010000u) : bss_hi;
+            uint32_t scan_lo = (bss_hi > bss_lo + 0x00100000u)
+                                   ? (bss_hi - 0x00100000u) : bss_lo;
+            vt_bridge_set_xom_fps_scan(scan_lo, scan_hi);
+            logmsg("OK", "xom: Universal %s attached (%s pid %u, unmapped build, bss=[+0x%x..+0x%x], scan=[+0x%x..+0x%x]) in %lu ms",
+                   g_xom_rx_st.rx_active ? "RX mode" : "Data-Only mode",
+                   titleid, pid, bss_lo, bss_hi, scan_lo, scan_hi, elapsed_ms() - found_ms);
+        } else {
             uint32_t fps_lo = 0u, fps_hi = 0u;
             uint32_t hint = prof->fwtimer_sys_hint_rva ? prof->fwtimer_sys_hint_rva : prof->fwtimer_sys_rva;
             if (hint >= 0x10000u) {
                 uint32_t lo = (hint - 0x10000u) & ~0xfffu;
-                uint32_t sz = 0x20000u; /* covers both fwTimer & CSettingsManager + fallback scan */
+                uint32_t sz = 0x20000u;
                 if (verify_rw_scratch_page(pid, base, lo, sz)) {
                     fps_lo = lo;
                     fps_hi = lo + sz;
@@ -1510,10 +1525,8 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
                 uint32_t lo = prof->fwtimer_sys_rva;
                 uint32_t hi = prof->fwtimer_sys_rva + 28u;
                 if (prof->settings_mgr_ptr_rva != 0u) {
-                    if (prof->settings_mgr_ptr_rva < lo)
-                        lo = prof->settings_mgr_ptr_rva;
-                    if (prof->settings_mgr_ptr_rva + 8u > hi)
-                        hi = prof->settings_mgr_ptr_rva + 8u;
+                    if (prof->settings_mgr_ptr_rva < lo) lo = prof->settings_mgr_ptr_rva;
+                    if (prof->settings_mgr_ptr_rva + 8u > hi) hi = prof->settings_mgr_ptr_rva + 8u;
                 }
                 if (verify_rw_scratch_page(pid, base, lo, hi - lo)) {
                     fps_lo = lo;
@@ -1525,15 +1538,72 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             }
             vt_bridge_set_xom_fps_scan(fps_lo, fps_hi);
         }
-        vt_bridge_set_compat(0, 0, titleid);
+        if (g_xom_rx_st.rx_active) {
+            struct vt_xom_rx_addrs rxa = {
+                .rx_active      = g_xom_rx_st.rx_active,
+                .fg_active      = g_xom_rx_st.fg_active,
+                .lfc_ready      = g_xom_rx_st.lfc_ready,
+                .fg_ctrl_va     = g_xom_rx_st.fg_ctrl_va,
+                .fg_syms_va     = g_xom_rx_st.fg_syms_va,
+                .fg_ctx_va      = g_xom_rx_st.fg_ctx_va,
+                .lfc_ctx_va     = g_xom_rx_st.lfc_ctx_va,
+                .pad_btn_va     = g_xom_rx_st.pad_btn_va,
+                .f120_status_va = g_xom_rx_st.f120_status_va,
+                .ft_ptr_va      = g_xom_rx_st.ft_ptr_va,
+                .ft_fallback_va = g_xom_rx_st.ft_fallback_va
+            };
+            vt_bridge_set_xom_rx(&rxa);
+        }
+        vt_bridge_set_compat(g_xom_rx_st.hz120_active, 0, titleid);
         vt_bridge_set_drs_bounds(0u, 0u);
+
+        if (g_xom_rx_st.rx_active && !g_xom_rx_st.hz120_active &&
+            (g_xom_rx_st.f120_hooked || (g_xom_rx_st.fg_active && g_cfg.refresh_hz != REFRESH_HZ_60))) {
+            uint32_t f120 = xom_wait_force120_result(pid, &g_xom_rx_st);
+            if (f120 == 1u) {
+                g_xom_rx_st.hz120_active = 1;
+                logmsg("OK", "xom_rx: HDMI 120 Hz active");
+                vt_bridge_set_compat(1, 0, titleid);
+            } else if (f120 == 2u) {
+                logmsg("INFO", "xom_rx: display does not support 120 Hz; staying at 60 Hz");
+            } else {
+                logmsg("WARN", "xom_rx: timed out waiting for 120 Hz negotiation; staying at 60 Hz");
+            }
+        }
+
+        if (g_xom_rx_st.rx_active && !g_xom_rx_st.fg_active && g_cfg.lfc) {
+            if (g_xom_rx_st.hz120_active)
+                xom_lfc_apply(pid, base, &g_xom_rx_st, 1, g_cfg.fps, 1);
+            else
+                logmsg("WARN", "xom_rx: VRR LFC ignored (needs HDMI 120 Hz display)");
+        }
 #endif
-        notify("XOM Data-Only mode (retail XOM): %u FPS, Motion Blur & LOD Scale active. Full mode needs FSELF/dump.",
-               g_cfg.fps);
-        logmsg("OK", "xom: attached in safe Data-Only mode (%s, target %u FPS, mb=%u, lod=%u%%) in %lu ms",
-               prof->name, g_cfg.fps, g_cfg.motion_blur,
+        if (g_xom_rx_st.fg_active) {
+            notify("XOM RX Mode (%s): FrameGen%s + %u FPS active on retail XO!",
+                   prof->name, g_xom_rx_st.hz120_active ? " · 120 Hz" : "", g_cfg.fps);
+        } else if (g_xom_rx_st.rx_active) {
+            notify("XOM RX Mode (%s): %s%s%u FPS, MB & LOD active.",
+                   prof->name,
+                   g_xom_rx_st.hz120_active ? "120 Hz · " : "",
+                   g_xom_rx_st.lfc_hooked ? "VRR LFC · " : "",
+                   g_cfg.fps);
+        } else if (!is_mapped) {
+            notify("Universal XOM Mode (unmapped retail build): live FPS counter & post-load %u FPS/MB/LOD/Graphics active.",
+                   g_cfg.fps);
+        } else {
+            notify("XOM Data-Only mode (retail XOM): %u FPS, Motion Blur & LOD Scale active. Full mode needs FSELF/dump.",
+                   g_cfg.fps);
+        }
+        logmsg("OK", "xom: attached (%s, rx=%d, fg=%d, hz120=%d, lfc=%d, target %u FPS, mb=%u, lod=%u%%) in %lu ms",
+               prof->name, g_xom_rx_st.rx_active, g_xom_rx_st.fg_active,
+               g_xom_rx_st.hz120_active, g_xom_rx_st.lfc_hooked,
+               g_cfg.fps, g_cfg.motion_blur,
                g_cfg.lod_scale ? g_cfg.lod_scale : 100u, elapsed_ms() - found_ms);
         ps5_log_flush();
+#ifndef HOST_TEST
+        if (g_xom_rx_st.fg_active && !g_xom_rx_st.reattached)
+            xom_fg_wait_and_dump(pid, base, &g_xom_rx_st);
+#endif
         return EXIT_OK;
     }
 
@@ -1824,7 +1894,7 @@ static int need_early_freeze(void) {
     return need_fast_poll() || g_cfg.skip_intro || g_cfg.refresh_hz != REFRESH_HZ_60 || g_cfg.output_res != 0 ||
            g_cfg.pro_rt_half != 0 || g_cfg.pro_taa2u != 0 || g_cfg.low_shadows != 0 ||
            g_cfg.low_reflections != 0 || g_cfg.low_volumetric != 0 || g_cfg.lod_scale != 0 ||
-           g_cfg.low_bvh != 0 || g_cfg.motion_blur == 0 || g_cfg.fg != 0 || g_cfg.weather_fix != 0;
+           g_cfg.low_bvh != 0 || g_cfg.motion_blur == 0 || g_cfg.fg != 0 || g_cfg.lfc != 0 || g_cfg.weather_fix != 0;
 }
 
 int main(void) {
@@ -1862,8 +1932,7 @@ int main(void) {
             .read_temps    = read_ps5_temps,
             .read_vrr      = read_ps5_vrr,
             .notify_fn       = notify_raw,
-            .hook_pad_fn     = try_hook_pad_shortcut,
-            .xom_fg_probe_fn = fg_xom_probe_run
+            .hook_pad_fn     = try_hook_pad_shortcut
         };
         struct vt_config vcfg;
         char vt_url[96] = "";
@@ -1906,6 +1975,7 @@ int main(void) {
             g_active_pid = 0;
             g_active_base = 0;
             g_xom_mode = 0;
+            memset(&g_xom_rx_st, 0, sizeof(g_xom_rx_st));
 #ifndef HOST_TEST
             g_lfc_ready = 0;
             vt_bridge_detach();
