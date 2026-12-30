@@ -18,6 +18,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -338,7 +339,32 @@ static void pt_elev_leave(struct pt_elev_ctx *ctx) {
 }
 
 static int pt_raw(int req, pid_t pid, caddr_t addr, int data) {
-    return (int)syscall(SYS_ptrace, req, pid, addr, data);
+    return (int)syscall(SYS_ptrace, (long)req, (long)pid,
+                        (long)(uintptr_t)addr, (long)data);
+}
+
+struct xom_hold_set {
+    int     *lwps;
+    unsigned count;
+    unsigned cap;
+};
+
+static void xom_hold_add(struct xom_hold_set *hs, int lwp) {
+    if (!hs || lwp <= 0)
+        return;
+    for (unsigned i = 0u; i < hs->count; i++) {
+        if (hs->lwps[i] == lwp)
+            return;
+    }
+    if (hs->count >= hs->cap) {
+        unsigned ncap = hs->cap ? (hs->cap * 2u) : 64u;
+        int *nl = (int *)realloc(hs->lwps, (size_t)ncap * sizeof(int));
+        if (!nl)
+            return;
+        hs->lwps = nl;
+        hs->cap  = ncap;
+    }
+    hs->lwps[hs->count++] = lwp;
 }
 
 static int pt_wait_bounded(pid_t pid, int *out_status) {
@@ -466,7 +492,49 @@ static uint64_t resolve_libkern_syscall(uint32_t pid, int *out_one_step) {
     return nid_va + 0x0au;
 }
 
-static int pt_remote_syscall(pid_t pid, pid_t step_pid, uint64_t sc_va, int one_step,
+static int pt_clear_step(pid_t step_pid) {
+#ifdef PT_CLEARSTEP
+    return pt_raw(PT_CLEARSTEP, step_pid, 0, 0);
+#else
+    (void)step_pid;
+    return 0;
+#endif
+}
+
+static int pt_wait_for_lwp(pid_t pid, pid_t step_pid, struct xom_hold_set *hs, int *out_st) {
+    for (unsigned tries = 0u; tries < 16u; tries++) {
+        int st = 0;
+        if (pt_wait_bounded(pid, &st) != 1)
+            return -1;
+        if (out_st)
+            *out_st = st;
+        if (!WIFSTOPPED(st))
+            return -1;
+#ifdef PT_LWPINFO
+        {
+            struct ptrace_lwpinfo pl;
+            memset(&pl, 0, sizeof(pl));
+            if (pt_raw(PT_LWPINFO, pid, (caddr_t)&pl, (int)sizeof(pl)) == 0 &&
+                pl.pl_lwpid > 0 && (pid_t)pl.pl_lwpid != step_pid) {
+#ifdef PT_SUSPEND
+                if (pt_raw(PT_SUSPEND, (pid_t)pl.pl_lwpid, 0, 0) == 0)
+                    xom_hold_add(hs, (int)pl.pl_lwpid);
+#endif
+                if (pt_raw(PT_CONTINUE, (pid_t)pl.pl_lwpid, (caddr_t)1, 0) != 0)
+                    return -1;
+                continue;
+            }
+        }
+#else
+        (void)hs;
+#endif
+        return 1;
+    }
+    return -1;
+}
+
+static int pt_remote_syscall(pid_t pid, pid_t step_pid, struct xom_hold_set *hs,
+                             uint64_t sc_va, int one_step,
                              int sysno, uint64_t a1, uint64_t a2, uint64_t a3,
                              uint64_t a4, uint64_t a5, uint64_t a6,
                              uint64_t *out_rax, int *out_cf) {
@@ -482,27 +550,30 @@ static int pt_remote_syscall(pid_t pid, pid_t step_pid, uint64_t sc_va, int one_
     bak.r_rflags &= ~(int64_t)0x100;
 
     memcpy(&mod, &bak, sizeof(mod));
-    mod.r_rip = (int64_t)sc_va;
-    mod.r_rax = (int64_t)sysno;
-    mod.r_rdi = (int64_t)a1;
-    mod.r_rsi = (int64_t)a2;
-    mod.r_rdx = (int64_t)a3;
-    mod.r_r10 = (int64_t)a4;
-    mod.r_r8  = (int64_t)a5;
-    mod.r_r9  = (int64_t)a6;
+    mod.r_rip     = (int64_t)sc_va;
+    mod.r_rax     = (int64_t)sysno;
+    mod.r_rdi     = (int64_t)a1;
+    mod.r_rsi     = (int64_t)a2;
+    mod.r_rdx     = (int64_t)a3;
+    mod.r_r10     = (int64_t)a4;
+    mod.r_r8      = (int64_t)a5;
+    mod.r_r9      = (int64_t)a6;
+    mod.r_rflags &= ~(int64_t)0x500; /* clear TF + DF for clean syscall entry */
 
     if (pt_raw(PT_SETREGS, step_pid, (caddr_t)&mod, 0) != 0)
         return -1;
 
     if (one_step) {
         if (pt_raw(PT_STEP, step_pid, (caddr_t)1, 0) != 0 ||
-            pt_wait_bounded(pid, &st) != 1 ||
-            !WIFSTOPPED(st) || WSTOPSIG(st) != SIGTRAP ||
+            pt_wait_for_lwp(pid, step_pid, hs, &st) != 1 ||
+            WSTOPSIG(st) != SIGTRAP ||
             pt_raw(PT_GETREGS, step_pid, (caddr_t)&mod, 0) != 0) {
             logmsg("WARN", "xom_rx: PT_STEP(sys=%d) unexpected stop (st=0x%x)", sysno, st);
+            (void)pt_clear_step(step_pid);
             (void)pt_raw(PT_SETREGS, step_pid, (caddr_t)&bak, 0);
             return -1;
         }
+        (void)pt_clear_step(step_pid);
         if ((uint64_t)mod.r_rip != sc_va + 2ull) {
             logmsg("WARN", "xom_rx: PT_STEP(sys=%d) rip mismatch (got 0x%llx exp 0x%llx)",
                    sysno, (unsigned long long)mod.r_rip, (unsigned long long)(sc_va + 2ull));
@@ -513,12 +584,14 @@ static int pt_remote_syscall(pid_t pid, pid_t step_pid, uint64_t sc_va, int one_
         int ok = 0;
         for (int s = 0; s < 6; s++) {
             if (pt_raw(PT_STEP, step_pid, (caddr_t)1, 0) != 0 ||
-                pt_wait_bounded(pid, &st) != 1 ||
-                !WIFSTOPPED(st) || WSTOPSIG(st) != SIGTRAP ||
+                pt_wait_for_lwp(pid, step_pid, hs, &st) != 1 ||
+                WSTOPSIG(st) != SIGTRAP ||
                 pt_raw(PT_GETREGS, step_pid, (caddr_t)&mod, 0) != 0) {
+                (void)pt_clear_step(step_pid);
                 (void)pt_raw(PT_SETREGS, step_pid, (caddr_t)&bak, 0);
                 return -1;
             }
+            (void)pt_clear_step(step_pid);
             if (mod.r_rsp > bak.r_rsp) {
                 ok = 1;
                 break;
@@ -859,6 +932,49 @@ static void xom_discover_gots_and_vtables(uint32_t pid, uint64_t base, struct xo
         }
     }
 
+    {
+        unsigned prx_n = 0u, prx_r = 0u;
+        char prx_sum[220];
+        size_t pos = 0u;
+        prx_sum[0] = '\0';
+        for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+            struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+            char pbuf[160];
+            size_t path_off = offsetof(struct kinfo_vmentry, kve_path);
+            if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+                break;
+            ptr += (size_t)kv->kve_structsize;
+            if (!(kv->kve_protection & KVME_PROT_EXEC) || kv->kve_end <= kv->kve_start)
+                continue;
+            if (kv->kve_start == base)
+                continue;
+            pbuf[0] = '\0';
+            if ((size_t)kv->kve_structsize > path_off) {
+                size_t avail = (size_t)kv->kve_structsize - path_off;
+                if (avail >= sizeof(pbuf)) avail = sizeof(pbuf) - 1u;
+                memcpy(pbuf, kv->kve_path, avail);
+                pbuf[avail] = '\0';
+            }
+            if (strstr(pbuf, "/system/") || strstr(pbuf, "/system_ex/") ||
+                strstr(pbuf, "/system_tmp/") || strstr(pbuf, ".sprx"))
+                continue;
+            prx_n++;
+            if (kv->kve_protection & KVME_PROT_READ)
+                prx_r++;
+            if (pos + 40u < sizeof(prx_sum)) {
+                const char *bn = strrchr(pbuf, '/');
+                bn = (bn && bn[1]) ? (bn + 1) : (pbuf[0] ? pbuf : "anon");
+                int w = snprintf(prx_sum + pos, sizeof(prx_sum) - pos, "%s%s(p%x,%lluK)",
+                                 pos ? "," : "", bn, (unsigned)kv->kve_protection,
+                                 (unsigned long long)((kv->kve_end - kv->kve_start) >> 10));
+                if (w > 0 && (size_t)w < sizeof(prx_sum) - pos)
+                    pos += (size_t)w;
+            }
+        }
+        logmsg("INFO", "xom_rx: non-sys RX VMAs=%u (readable=%u): %s",
+               prx_n, prx_r, prx_sum[0] ? prx_sum : "none");
+    }
+
     free(vm_buf);
 }
 
@@ -1073,14 +1189,22 @@ static int populate_arena_buffers(uint64_t arena_va, uint64_t eboot_base,
 
 static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                                           const struct vt_config *cfg,
-                                          const struct xom_gots *g) {
+                                          const struct xom_gots *g,
+                                          int *out_step_lwp) {
     struct pt_elev_ctx elev;
+    struct xom_hold_set hs;
     uint8_t *rx_buf = NULL, *syms_page = NULL, *ctx_page = NULL;
-    int *susp_lwps = NULL;
-    unsigned susp_cnt = 0u;
     uint64_t sc_va = 0, arena_va = 0, pte0 = 0, rw_pte0 = 0;
-    int one_step = 0, attached = 0;
+    int one_step = 0, attached = 0, have_orig_regs = 0;
     pid_t step_pid = (pid_t)pid;
+    struct reg orig_regs;
+    char step_name[32];
+
+    memset(&hs, 0, sizeof(hs));
+    memset(&orig_regs, 0, sizeof(orig_regs));
+    step_name[0] = '\0';
+    if (out_step_lwp)
+        *out_step_lwp = 0;
 
     sc_va = resolve_libkern_syscall(pid, &one_step);
     if (!sc_va) {
@@ -1112,8 +1236,6 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
 
     {
         int st = 0, nlwp = 0, lwp_tid = 0;
-        struct reg dbg_regs;
-        memset(&dbg_regs, 0, sizeof(dbg_regs));
         if (pt_wait_bounded((pid_t)pid, &st) != 1) {
             logmsg("WARN", "xom_rx: waitpid after PT_ATTACH failed");
             goto detach_out;
@@ -1126,6 +1248,8 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                 pl.pl_lwpid > 0) {
                 lwp_tid = (int)pl.pl_lwpid;
                 step_pid = (pid_t)pl.pl_lwpid;
+                snprintf(step_name, sizeof(step_name), "%.*s",
+                         (int)(sizeof(pl.pl_tdname) - 1u), pl.pl_tdname);
             }
         }
 #endif
@@ -1139,14 +1263,11 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                         step_pid = (pid_t)lwps[0];
 #ifdef PT_SUSPEND
                     if (got > 1) {
-                        susp_lwps = (int *)malloc((size_t)got * sizeof(int));
-                        if (susp_lwps) {
-                            for (int i = 0; i < got; i++) {
-                                if (lwps[i] <= 0 || lwps[i] == (int)step_pid)
-                                    continue;
-                                if (pt_raw(PT_SUSPEND, (pid_t)lwps[i], 0, 0) == 0)
-                                    susp_lwps[susp_cnt++] = lwps[i];
-                            }
+                        for (int i = 0; i < got; i++) {
+                            if (lwps[i] <= 0 || lwps[i] == (int)step_pid)
+                                continue;
+                            if (pt_raw(PT_SUSPEND, (pid_t)lwps[i], 0, 0) == 0)
+                                xom_hold_add(&hs, lwps[i]);
                         }
                     }
 #endif
@@ -1154,12 +1275,15 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                 free(lwps);
             }
         }
-        (void)pt_raw(PT_GETREGS, step_pid, (caddr_t)&dbg_regs, 0);
-        logmsg("INFO", "xom_rx: attached (st=0x%x nlwp=%d lwp=%d step=%d rip=0x%llx rax=0x%llx rfl=0x%llx susp=%u sc=0x%llx/%d)",
-               st, nlwp, lwp_tid, (int)step_pid,
-               (unsigned long long)dbg_regs.r_rip, (unsigned long long)dbg_regs.r_rax,
-               (unsigned long long)dbg_regs.r_rflags,
-               susp_cnt, (unsigned long long)sc_va, one_step);
+        if (pt_raw(PT_GETREGS, step_pid, (caddr_t)&orig_regs, 0) == 0)
+            have_orig_regs = 1;
+        if (out_step_lwp)
+            *out_step_lwp = (int)step_pid;
+        logmsg("INFO", "xom_rx: attached (st=0x%x nlwp=%d lwp=%d step=%d(%s) rip=0x%llx rax=0x%llx rfl=0x%llx susp=%u sc=0x%llx/%d)",
+               st, nlwp, lwp_tid, (int)step_pid, step_name[0] ? step_name : "?",
+               (unsigned long long)orig_regs.r_rip, (unsigned long long)orig_regs.r_rax,
+               (unsigned long long)orig_regs.r_rflags,
+               hs.count, (unsigned long long)sc_va, one_step);
     }
 
     /* Path A: MAP_PRIVATE | MAP_ANON (64 KB) */
@@ -1167,7 +1291,7 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
         uint64_t map_va = 0, rc_mp = 0, rc_ml = 0;
         int cf_map = 1, cf_mp = 1, cf_ml = 1, wrc = -1;
 
-        if (pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mmap,
+        if (pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_mmap,
                               0ull, (uint64_t)XOM_ARENA_SIZE,
                               (uint64_t)(PROT_READ | PROT_WRITE),
                               (uint64_t)(MAP_PRIVATE | MAP_ANON), (uint64_t)-1, 0ull,
@@ -1184,11 +1308,11 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
 
                 wrc = widen_vm_max_prot(pid, map_va, XOM_ARENA_RX_SIZE,
                                         (uint16_t)(PROT_READ | PROT_EXEC));
-                (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mprotect,
+                (void)pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_mprotect,
                                         map_va, XOM_ARENA_RX_SIZE,
                                         (uint64_t)(PROT_READ | PROT_EXEC),
                                         0, 0, 0, &rc_mp, &cf_mp);
-                (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mlock,
+                (void)pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_mlock,
                                         map_va, XOM_ARENA_SIZE, 0, 0, 0, 0, &rc_ml, &cf_ml);
 
                 if (!verify_rx_pages_pte(pid, map_va, &pte0)) {
@@ -1196,10 +1320,10 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                     int cf_ms = 1;
                     (void)kernel_mprotect((pid_t)pid, (intptr_t)map_va, XOM_ARENA_RX_SIZE,
                                           PROT_READ | PROT_EXEC);
-                    (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_msync,
+                    (void)pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_msync,
                                             map_va, XOM_ARENA_RX_SIZE, (uint64_t)MS_SYNC,
                                             0, 0, 0, &rc_ms, &cf_ms);
-                    (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mlock,
+                    (void)pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_mlock,
                                             map_va, XOM_ARENA_SIZE, 0, 0, 0, 0, &rc_ml, &cf_ml);
                 }
 
@@ -1224,15 +1348,15 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
     if (!arena_va) {
         uint64_t fd = 0, ft_rc = 0, shm_va = 0, cl_rc = 0, rc_mp = 0, rc_ml = 0;
         int cf_fd = 1, cf_ft = 1, cf_sm = 1, cf_cl = 1, cf_mp = 1, cf_ml = 1;
-        if (pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_shm_open,
+        if (pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_shm_open,
                               (uint64_t)(uintptr_t)SHM_ANON, (uint64_t)O_RDWR, 0,
                               0, 0, 0, &fd, &cf_fd) == 0 && cf_fd == 0 && (int64_t)fd >= 0) {
-            (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_ftruncate,
+            (void)pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_ftruncate,
                                     fd, XOM_ARENA_SIZE, 0, 0, 0, 0, &ft_rc, &cf_ft);
-            (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mmap,
+            (void)pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_mmap,
                                     0ull, XOM_ARENA_SIZE, (uint64_t)(PROT_READ | PROT_WRITE),
                                     (uint64_t)MAP_SHARED, fd, 0ull, &shm_va, &cf_sm);
-            (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_close,
+            (void)pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_close,
                                     fd, 0, 0, 0, 0, 0, &cl_rc, &cf_cl);
             if (cf_sm == 0 && shm_va >= 0x100000ull && shm_va < 0x0000800000000000ull) {
                 if (populate_arena_buffers(shm_va, base, cfg, g, rx_buf, syms_page, ctx_page) &&
@@ -1244,13 +1368,13 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                     pt_verify_mem((pid_t)pid, shm_va + 0x8000ull, ctx_page,  0x1000u, "shm_ctx")) {
                     (void)widen_vm_max_prot(pid, shm_va, XOM_ARENA_RX_SIZE,
                                             (uint16_t)(PROT_READ | PROT_EXEC));
-                    (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mprotect,
+                    (void)pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_mprotect,
                                             shm_va, XOM_ARENA_RX_SIZE,
                                             (uint64_t)(PROT_READ | PROT_EXEC),
                                             0, 0, 0, &rc_mp, &cf_mp);
                     (void)kernel_mprotect((pid_t)pid, (intptr_t)shm_va, XOM_ARENA_RX_SIZE,
                                           PROT_READ | PROT_EXEC);
-                    (void)pt_remote_syscall((pid_t)pid, step_pid, sc_va, one_step, SYS_mlock,
+                    (void)pt_remote_syscall((pid_t)pid, step_pid, &hs, sc_va, one_step, SYS_mlock,
                                             shm_va, XOM_ARENA_SIZE, 0, 0, 0, 0, &rc_ml, &cf_ml);
                     if (verify_rx_pages_pte(pid, shm_va, &pte0) &&
                         verify_rw_pages_pte(pid, shm_va + 0x4000ull, 0x5000u, &rw_pte0))
@@ -1261,20 +1385,40 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
     }
 
 detach_out:
+    {
+        int cs_rc = pt_clear_step(step_pid);
+        int regs_ok = 0;
+        struct reg fin_regs;
+        memset(&fin_regs, 0, sizeof(fin_regs));
+        if (have_orig_regs) {
+            orig_regs.r_rflags &= ~(int64_t)0x100;
+            if (pt_raw(PT_GETREGS, step_pid, (caddr_t)&fin_regs, 0) == 0) {
+                regs_ok = (fin_regs.r_rip == orig_regs.r_rip &&
+                           fin_regs.r_rax == orig_regs.r_rax &&
+                           fin_regs.r_rsp == orig_regs.r_rsp &&
+                           (fin_regs.r_rflags & 0x100) == 0) ? 1 : 0;
+            }
+            if (!regs_ok)
+                (void)pt_raw(PT_SETREGS, step_pid, (caddr_t)&orig_regs, 0);
+        }
+        logmsg("INFO", "xom_rx: pre-detach step=%d clearstep=%d regs_ok=%d rip=0x%llx rfl=0x%llx held=%u",
+               (int)step_pid, cs_rc, regs_ok,
+               (unsigned long long)fin_regs.r_rip, (unsigned long long)fin_regs.r_rflags, hs.count);
+    }
 #ifdef PT_RESUME
     {
         unsigned res_fail = 0u;
-        for (unsigned i = 0u; i < susp_cnt; i++) {
-            if (pt_raw(PT_RESUME, (pid_t)susp_lwps[i], 0, 0) != 0)
+        for (unsigned i = 0u; i < hs.count; i++) {
+            if (pt_raw(PT_RESUME, (pid_t)hs.lwps[i], 0, 0) != 0 && errno != ESRCH)
                 res_fail++;
         }
         if (res_fail > 0u)
-            logmsg("WARN", "xom_rx: PT_RESUME failed on %u/%u threads", res_fail, susp_cnt);
+            logmsg("WARN", "xom_rx: PT_RESUME failed on %u/%u threads", res_fail, hs.count);
     }
 #endif
-    free(susp_lwps);
+    free(hs.lwps);
     if (attached) {
-        if (pt_raw(PT_DETACH, (pid_t)pid, (caddr_t)1, 0) != 0)
+        if (pt_raw(PT_DETACH, (pid_t)pid, 0, 0) != 0)
             logmsg("WARN", "xom_rx: PT_DETACH failed (errno=%d)", errno);
     }
     pt_elev_leave(&elev);
@@ -1376,12 +1520,15 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
            g.got_pad_rs_rva ? g.got_pad_rs_rva : g.got_pad_rd_rva,
            g.vt_pssr_rva, g.vt_taa_rva);
 
-    arena_va = xom_alloc_and_stage_arena(pid, base, cfg, &g);
+    int step_lwp = 0;
+    arena_va = xom_alloc_and_stage_arena(pid, base, cfg, &g, &step_lwp);
     if (!arena_va)
         return 0;
 
     out_st->rx_active      = 1;
+    out_st->step_lwp       = step_lwp;
     out_st->arena_va       = arena_va;
+    xom_log_thread_health(pid, step_lwp, "t0");
     out_st->fg_ctrl_va     = arena_va + XOM_ARENA_FG_CTRL_OFF;
     out_st->fg_syms_va     = arena_va + XOM_ARENA_FG_SYMS_OFF;
     out_st->fg_ctx_va      = arena_va + XOM_ARENA_FG_CTX_OFF;
@@ -1739,6 +1886,51 @@ void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st) 
     }
 }
 
+void xom_log_thread_health(uint32_t pid, int step_lwp, const char *tag) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, (int)pid };
+    size_t sz = 0u;
+    uint8_t *buf;
+    unsigned total = 0u, n_run = 0u, n_sleep = 0u, n_stop = 0u;
+    int found = 0, step_stat = -1;
+    uint64_t step_rt = 0ull;
+    char step_nm[32], step_wm[32];
+
+    step_nm[0] = '\0';
+    step_wm[0] = '\0';
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0u)
+        return;
+    sz += sz / 4u + 4096u;
+    buf = (uint8_t *)malloc(sz);
+    if (!buf)
+        return;
+    if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0) {
+        size_t off = 0u;
+        while (off + sizeof(struct kinfo_proc) <= sz) {
+            struct kinfo_proc ki;
+            memcpy(&ki, buf + off, sizeof(ki));
+            if (ki.ki_structsize <= 0 || off + (size_t)ki.ki_structsize > sz)
+                break;
+            total++;
+            if (ki.ki_stat == 2)      n_run++;
+            else if (ki.ki_stat == 3) n_sleep++;
+            else if (ki.ki_stat == 4) n_stop++;
+            if (step_lwp > 0 && (int)ki.ki_tid == step_lwp) {
+                found = 1;
+                step_stat = (int)ki.ki_stat;
+                step_rt = (uint64_t)ki.ki_runtime;
+                snprintf(step_nm, sizeof(step_nm), "%.*s", (int)(sizeof(ki.ki_tdname) - 1u), ki.ki_tdname);
+                snprintf(step_wm, sizeof(step_wm), "%.*s", (int)(sizeof(ki.ki_wmesg) - 1u), ki.ki_wmesg);
+            }
+            off += (size_t)ki.ki_structsize;
+        }
+    }
+    free(buf);
+    logmsg("INFO", "xom_rx: threads(%s) total=%u run=%u sleep=%u stop=%u step=%d(%s,found=%d,stat=%d,wm=%s,rt=%lluus)",
+           tag ? tag : "?", total, n_run, n_sleep, n_stop,
+           step_lwp, step_nm[0] ? step_nm : "?", found, step_stat,
+           step_wm[0] ? step_wm : "-", (unsigned long long)step_rt);
+}
+
 #else
 int xom_reserve_rodata_heap2(uint32_t pid, uint64_t base, int want_fg) {
     (void)pid; (void)base; (void)want_fg; return 0;
@@ -1760,5 +1952,8 @@ int xom_lfc_apply(uint32_t pid, uint64_t base, struct xom_rx_state *st,
 }
 void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st) {
     (void)pid; (void)base; (void)st;
+}
+void xom_log_thread_health(uint32_t pid, int step_lwp, const char *tag) {
+    (void)pid; (void)step_lwp; (void)tag;
 }
 #endif

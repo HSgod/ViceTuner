@@ -59,6 +59,7 @@ struct xom_rx_state {
     int      pad_hooked;       /* 1 = scePadReadState/scePadRead hooked             */
     int      dcb_sf_hooked;    /* 1 = sceAgcDcbSetFlip hooked                       */
     int      reattached;       /* 1 = re-attached to an existing live RX arena      */
+    int      step_lwp;         /* LWP borrowed for remote mmap/mprotect/mlock       */
     uint64_t arena_va;         /* base VA of 64 KB MAP_ANON arena                   */
     uint64_t fg_ctrl_va;
     uint64_t fg_syms_va;
@@ -105,5 +106,8 @@ int  xom_lfc_apply(uint32_t pid, uint64_t base, struct xom_rx_state *st,
 
 /* Post-boot FG telemetry dump & late scePad / sceAgcDcbSetFlip GOT hookup. */
 void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st);
+
+/* Read-only thread-state diagnostic for step_lwp & stopped-thread count. */
+void xom_log_thread_health(uint32_t pid, int step_lwp, const char *tag);
 
 #endif /* FG_XOM_RT_H */

@@ -1589,6 +1589,8 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
                     (void)proc_read(pid, g_xom_rx_st.pad_btn_va, (uint8_t *)&pad_btn, 4u);
                 logmsg("OK", "xom_rx: post-boot live check alive=%d execs=%u pad=0x%x dmem_res=%d",
                        alive, fctx.exec_count, pad_btn, xom_dmem_reserved);
+                if (alive && g_xom_rx_st.step_lwp > 0)
+                    xom_log_thread_health(pid, g_xom_rx_st.step_lwp, "t3s");
             }
         }
         vt_bridge_set_compat(g_xom_rx_st.hz120_active, 0, titleid);
