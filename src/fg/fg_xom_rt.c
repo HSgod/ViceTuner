@@ -1173,15 +1173,27 @@ static int populate_arena_buffers(uint64_t arena_va, uint64_t eboot_base,
     return 1;
 }
 
+static int xom_query_nlwp(uint32_t pid) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+    struct kinfo_proc ki;
+    size_t sz = sizeof(ki);
+    memset(&ki, 0, sizeof(ki));
+    if (sysctl(mib, 4, &ki, &sz, NULL, 0) != 0 || sz < sizeof(ki))
+        return 0;
+    return (int)ki.ki_numthreads;
+}
+
 static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                                           const struct vt_config *cfg,
                                           const struct xom_gots *g,
                                           int *out_step_lwp) {
+    const struct vt_build_profile *prof = vt_profile_get();
+    uint64_t text_hi = base + (prof->text_max_rva ? prof->text_max_rva : 0x09800000ull);
     struct pt_elev_ctx elev;
     struct xom_hold_set hs;
     uint8_t *rx_buf = NULL, *syms_page = NULL, *ctx_page = NULL;
     uint64_t sc_va = 0, arena_va = 0, pte0 = 0, rw_pte0 = 0;
-    int one_step = 0, attached = 0, have_orig_regs = 0;
+    int one_step = 0, attached = 0, have_orig_regs = 0, found_eboot = 0;
     pid_t step_pid = (pid_t)pid;
     struct reg orig_regs;
     char step_name[32];
@@ -1212,20 +1224,29 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
         return 0ull;
     }
 
-    if (pt_raw(PT_ATTACH, (pid_t)pid, 0, 0) != 0) {
-        logmsg("WARN", "xom_rx: PT_ATTACH failed (errno=%d); staying in Data-Only mode", errno);
-        pt_elev_leave(&elev);
-        free(rx_buf); free(syms_page); free(ctx_page);
-        return 0ull;
-    }
-    attached = 1;
-
-    {
+    /* Require a thread stopped in userland eboot.bin .text (never mid-syscall inside
+     * libkernel.sprx, which can stall early PS5 process bootstrap after PT_STEP). */
+    for (unsigned try_i = 0u; try_i < 8u && !found_eboot; try_i++) {
         int st = 0, nlwp = 0, lwp_tid = 0;
+        int *lwps = NULL;
+        int got = 0;
+
+        if (kill((pid_t)pid, 0) != 0)
+            break;
+        if (pt_raw(PT_ATTACH, (pid_t)pid, 0, 0) != 0) {
+            logmsg("WARN", "xom_rx: PT_ATTACH failed (errno=%d); staying in Data-Only mode", errno);
+            break;
+        }
+        attached = 1;
         if (pt_wait_bounded((pid_t)pid, &st) != 1) {
             logmsg("WARN", "xom_rx: waitpid after PT_ATTACH failed");
             goto detach_out;
         }
+
+        step_pid = (pid_t)pid;
+        step_name[0] = '\0';
+        have_orig_regs = 0;
+        memset(&orig_regs, 0, sizeof(orig_regs));
 #ifdef PT_LWPINFO
         {
             struct ptrace_lwpinfo pl;
@@ -1241,35 +1262,71 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
 #endif
         nlwp = pt_raw(PT_GETNUMLWPS, (pid_t)pid, 0, 0);
         if (nlwp > 0) {
-            int *lwps = (int *)malloc((size_t)nlwp * sizeof(int));
-            if (lwps) {
-                int got = pt_raw(PT_GETLWPLIST, (pid_t)pid, (caddr_t)lwps, nlwp);
-                if (got > 0) {
-                    if (lwp_tid <= 0 && lwps[0] > 0)
-                        step_pid = (pid_t)lwps[0];
-#ifdef PT_SUSPEND
-                    if (got > 1) {
-                        for (int i = 0; i < got; i++) {
-                            if (lwps[i] <= 0 || lwps[i] == (int)step_pid)
-                                continue;
-                            if (pt_raw(PT_SUSPEND, (pid_t)lwps[i], 0, 0) == 0)
-                                xom_hold_add(&hs, lwps[i]);
-                        }
-                    }
-#endif
-                }
-                free(lwps);
+            lwps = (int *)malloc((size_t)nlwp * sizeof(int));
+            if (lwps)
+                got = pt_raw(PT_GETLWPLIST, (pid_t)pid, (caddr_t)lwps, nlwp);
+        }
+
+        /* 1. Prefer the stop LWP if it is already in userland eboot.bin .text: */
+        if (lwp_tid > 0 && pt_raw(PT_GETREGS, (pid_t)lwp_tid, (caddr_t)&orig_regs, 0) == 0) {
+            have_orig_regs = 1;
+            if ((uint64_t)orig_regs.r_rip >= base && (uint64_t)orig_regs.r_rip < text_hi) {
+                step_pid = (pid_t)lwp_tid;
+                found_eboot = 1;
             }
         }
-        if (pt_raw(PT_GETREGS, step_pid, (caddr_t)&orig_regs, 0) == 0)
-            have_orig_regs = 1;
+        /* 2. Otherwise scan all LWPs for a thread executing inside eboot.bin .text: */
+        if (!found_eboot && lwps && got > 0) {
+            for (int i = 0; i < got; i++) {
+                struct reg cand;
+                if (lwps[i] <= 0 || lwps[i] == lwp_tid)
+                    continue;
+                memset(&cand, 0, sizeof(cand));
+                if (pt_raw(PT_GETREGS, (pid_t)lwps[i], (caddr_t)&cand, 0) == 0 &&
+                    (uint64_t)cand.r_rip >= base && (uint64_t)cand.r_rip < text_hi) {
+                    step_pid = (pid_t)lwps[i];
+                    orig_regs = cand;
+                    have_orig_regs = 1;
+                    found_eboot = 1;
+                    snprintf(step_name, sizeof(step_name), "lwp-eboot");
+                    break;
+                }
+            }
+        }
+
+        if (!found_eboot) {
+            logmsg("INFO", "xom_rx: attach try %u/8: no eboot.bin userland LWP (nlwp=%d lwp=%d rip=0x%llx); clean detach & retry",
+                   try_i + 1u, nlwp, lwp_tid, (unsigned long long)orig_regs.r_rip);
+            free(lwps);
+            (void)pt_raw(PT_DETACH, (pid_t)pid, 0, 0);
+            attached = 0;
+            usleep(50000);
+            continue;
+        }
+
+#ifdef PT_SUSPEND
+        if (lwps && got > 1) {
+            for (int i = 0; i < got; i++) {
+                if (lwps[i] <= 0 || lwps[i] == (int)step_pid)
+                    continue;
+                if (pt_raw(PT_SUSPEND, (pid_t)lwps[i], 0, 0) == 0)
+                    xom_hold_add(&hs, lwps[i]);
+            }
+        }
+#endif
+        free(lwps);
         if (out_step_lwp)
             *out_step_lwp = (int)step_pid;
-        logmsg("INFO", "xom_rx: attached (st=0x%x nlwp=%d lwp=%d step=%d(%s) rip=0x%llx rax=0x%llx rfl=0x%llx susp=%u sc=0x%llx/%d)",
-               st, nlwp, lwp_tid, (int)step_pid, step_name[0] ? step_name : "?",
+        logmsg("INFO", "xom_rx: attached (try=%u st=0x%x nlwp=%d lwp=%d step=%d(%s) rip=0x%llx rax=0x%llx rfl=0x%llx susp=%u sc=0x%llx/%d)",
+               try_i + 1u, st, nlwp, lwp_tid, (int)step_pid, step_name[0] ? step_name : "?",
                (unsigned long long)orig_regs.r_rip, (unsigned long long)orig_regs.r_rax,
                (unsigned long long)orig_regs.r_rflags,
                hs.count, (unsigned long long)sc_va, one_step);
+    }
+
+    if (!found_eboot) {
+        logmsg("WARN", "xom_rx: no userland eboot.bin LWP found after 8 clean tries; staying in Data-Only mode");
+        goto detach_out;
     }
 
     /* Path A: MAP_PRIVATE | MAP_ANON (64 KB) */
@@ -1371,7 +1428,7 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
     }
 
 detach_out:
-    {
+    if (attached) {
         int cs_rc = pt_clear_step(step_pid);
         int regs_ok = 0;
         struct reg fin_regs;
@@ -1390,23 +1447,21 @@ detach_out:
         logmsg("INFO", "xom_rx: pre-detach step=%d clearstep=%d regs_ok=%d rip=0x%llx rfl=0x%llx held=%u",
                (int)step_pid, cs_rc, regs_ok,
                (unsigned long long)fin_regs.r_rip, (unsigned long long)fin_regs.r_rflags, hs.count);
-    }
 #ifdef PT_RESUME
-    {
-        unsigned res_fail = 0u;
-        for (unsigned i = 0u; i < hs.count; i++) {
-            if (pt_raw(PT_RESUME, (pid_t)hs.lwps[i], 0, 0) != 0 && errno != ESRCH)
-                res_fail++;
+        {
+            unsigned res_fail = 0u;
+            for (unsigned i = 0u; i < hs.count; i++) {
+                if (pt_raw(PT_RESUME, (pid_t)hs.lwps[i], 0, 0) != 0 && errno != ESRCH)
+                    res_fail++;
+            }
+            if (res_fail > 0u)
+                logmsg("WARN", "xom_rx: PT_RESUME failed on %u/%u threads", res_fail, hs.count);
         }
-        if (res_fail > 0u)
-            logmsg("WARN", "xom_rx: PT_RESUME failed on %u/%u threads", res_fail, hs.count);
-    }
 #endif
-    free(hs.lwps);
-    if (attached) {
         if (pt_raw(PT_DETACH, (pid_t)pid, 0, 0) != 0)
             logmsg("WARN", "xom_rx: PT_DETACH failed (errno=%d)", errno);
     }
+    free(hs.lwps);
     pt_elev_leave(&elev);
 
     if (!arena_va) {
@@ -1510,6 +1565,28 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
            g.got_agc_dcb_rva, g.got_agc_comp_rva, g.got_dcb_sf_rva,
            g.got_pad_rs_rva ? g.got_pad_rs_rva : g.got_pad_rd_rva,
            g.vt_pssr_rva, g.vt_taa_rva);
+
+    /* Wait briefly for early single-threaded libkernel/crt0 init to enter main() and
+     * spawn initial worker threads (nlwp >= 4) before PT_ATTACH, while still beating
+     * sceVideoOutOpen() & sceVideoOutRegisterBuffers2(). */
+    if (!already_open) {
+        const struct vt_build_profile *prof = vt_profile_get();
+        int nlwp = 0;
+        uint32_t ft_us = 0u;
+        unsigned wt = 0u;
+        for (wt = 0u; wt < 150u; wt++) {
+            if (kill((pid_t)pid, 0) != 0)
+                return 0;
+            nlwp = xom_query_nlwp(pid);
+            if (prof->g_target_frametime_us_rva)
+                (void)proc_read(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&ft_us, 4u);
+            if (nlwp >= 4 || (nlwp >= 2 && ft_us != 0u))
+                break;
+            usleep(10000);
+        }
+        logmsg("INFO", "xom_rx: early-boot threads ready (nlwp=%d ft=%u after %u ms)",
+               nlwp, ft_us, wt * 10u);
+    }
 
     int step_lwp = 0;
     arena_va = xom_alloc_and_stage_arena(pid, base, cfg, &g, &step_lwp);
@@ -1672,8 +1749,9 @@ uint32_t xom_wait_force120_result(uint32_t pid, const struct xom_rx_state *st) {
             (void)proc_read(pid, st->pad_btn_va, (uint8_t *)&pad_btn, 4u);
         if (st->fg_ctx_va)
             (void)proc_read(pid, st->fg_ctx_va, (uint8_t *)&fctx, (uint32_t)sizeof(fctx));
-        logmsg("INFO", "xom_rx: wait120 diag ki_stat=%d ki_flag=0x%x reg=0x%x flips=%u execs=%u rate=%d pad=0x%x",
-               (int)ki.ki_stat, (unsigned)ki.ki_flag,
+        logmsg("INFO", "xom_rx: wait120 diag ki_stat=%d ki_flag=0x%x nlwp=%d wm=%s reg=0x%x flips=%u execs=%u rate=%d pad=0x%x",
+               (int)ki.ki_stat, (unsigned)ki.ki_flag, (int)ki.ki_numthreads,
+               ki.ki_wmesg[0] ? ki.ki_wmesg : "-",
                fctx.reg_state, fctx.flip_count, fctx.exec_count, fctx.game_flip_rate, pad_btn);
     }
     return 0u;
