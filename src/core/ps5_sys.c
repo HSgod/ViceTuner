@@ -4,6 +4,7 @@
 #include "proc_io.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -378,13 +379,19 @@ int proc_is_rw_va(uint32_t pid, uint64_t va, uint32_t len) {
 int proc_is_stopped(uint32_t pid) {
 #ifndef HOST_TEST
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+    uint8_t kbuf[4096];
     struct kinfo_proc ki;
-    size_t sz = sizeof(ki);
+    size_t sz = sizeof(kbuf);
+    size_t min_sz = offsetof(struct kinfo_proc, ki_stat) + sizeof(ki.ki_stat);
     if ((int32_t)pid <= 0)
         return 0;
-    memset(&ki, 0, sizeof(ki));
-    if (sysctl(mib, 4, &ki, &sz, NULL, 0) != 0 || sz < sizeof(ki))
+    memset(kbuf, 0, sizeof(kbuf));
+    if (sysctl(mib, 4, kbuf, &sz, NULL, 0) != 0 && errno != ENOMEM)
         return 0;
+    if (sz < min_sz)
+        return 0;
+    memset(&ki, 0, sizeof(ki));
+    memcpy(&ki, kbuf, sz < sizeof(ki) ? sz : sizeof(ki));
     if (ki.ki_stat == SSTOP || ki.ki_stat == SZOMB || (ki.ki_flag & P_STOPPED))
         return 1;
     return 0;

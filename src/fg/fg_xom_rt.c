@@ -1173,6 +1173,26 @@ static int populate_arena_buffers(uint64_t arena_va, uint64_t eboot_base,
     return 1;
 }
 
+/* Query process thread count via 4 KB kbuf (PS5 kinfo_proc exceeds SDK sizeof(kinfo_proc)). */
+static int xom_query_nlwp(uint32_t pid, size_t *out_sz) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+    uint8_t kbuf[4096];
+    struct kinfo_proc ki;
+    size_t sz = sizeof(kbuf);
+    size_t min_sz = offsetof(struct kinfo_proc, ki_numthreads) + sizeof(ki.ki_numthreads);
+
+    if (out_sz) *out_sz = 0u;
+    memset(kbuf, 0, sizeof(kbuf));
+    if (sysctl(mib, 4, kbuf, &sz, NULL, 0) != 0 && errno != ENOMEM)
+        return 0;
+    if (sz < min_sz)
+        return 0;
+    if (out_sz) *out_sz = sz;
+    memset(&ki, 0, sizeof(ki));
+    memcpy(&ki, kbuf, sz < sizeof(ki) ? sz : sizeof(ki));
+    return (int)ki.ki_numthreads;
+}
+
 static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                                           const struct vt_config *cfg,
                                           const struct xom_gots *g,
@@ -1584,30 +1604,34 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
            g.got_pad_rs_rva ? g.got_pad_rs_rva : g.got_pad_rd_rva,
            g.vt_pssr_rva, g.vt_taa_rva);
 
-    /* Wait for GTA VI to exit early single-threaded libkernel/crt0 init (signaled by
-     * g_target_frametime_us transitioning 0 -> 1000 at ~+400 ms, STILL ~350 ms before
-     * sceVideoOutOpen() & sceVideoOutRegisterBuffers2() set g_applied_framelock=2). */
+    /* Wait strictly via read-only sysctl (ZERO PT_ATTACH while nlwp == 1!) until GTA VI
+     * exits early single-threaded libkernel bootstrap and spawns its first worker threads
+     * (nlwp >= 8 at ~+580 ms, STILL ~200-300 ms before sceVideoOutOpen / RegisterBuffers2). */
     if (!already_open) {
         const struct vt_build_profile *prof = vt_profile_get();
+        int nlwp = 0;
+        size_t ksz = 0u;
         uint32_t ft_us = 0u;
         uint8_t lock_v = 0u;
         unsigned wt = 0u;
-        if (prof->g_target_frametime_us_rva) {
-            for (wt = 0u; wt < 100u; wt++) {
-                if (kill((pid_t)pid, 0) != 0)
-                    return 0;
-                (void)proc_read(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&ft_us, 4u);
-                if (ft_us != 0u)
-                    break;
-                usleep(5000);
-            }
-            if (prof->g_applied_framelock_rva)
-                (void)proc_read(pid, base + prof->g_applied_framelock_rva, &lock_v, 1u);
-            logmsg("INFO", "xom_rx: early-boot ready (ft=%u lock=%u after %u ms)",
-                   ft_us, (unsigned)lock_v, wt * 5u);
-        } else {
-            usleep(250000);
-            logmsg("INFO", "xom_rx: early-boot ready (unmapped build, settled 250 ms)");
+        for (wt = 0u; wt < 240u; wt++) {
+            if (kill((pid_t)pid, 0) != 0)
+                return 0;
+            nlwp = xom_query_nlwp(pid, &ksz);
+            if (nlwp >= 8)
+                break;
+            usleep(5000);
+        }
+        if (prof->g_target_frametime_us_rva)
+            (void)proc_read(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&ft_us, 4u);
+        if (prof->g_applied_framelock_rva)
+            (void)proc_read(pid, base + prof->g_applied_framelock_rva, &lock_v, 1u);
+        logmsg("INFO", "xom_rx: early-boot ready (nlwp=%d ksz=%zu ft=%u lock=%u after %u ms)",
+               nlwp, ksz, ft_us, (unsigned)lock_v, wt * 5u);
+        if (nlwp < 2) {
+            logmsg("WARN", "xom_rx: process still single-threaded (nlwp=%d); skipping PT_ATTACH to avoid early-boot stall",
+                   nlwp);
+            return 0;
         }
     }
 
@@ -1761,13 +1785,16 @@ uint32_t xom_wait_force120_result(uint32_t pid, const struct xom_rx_state *st) {
     }
     {
         int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+        uint8_t kbuf[2048];
         struct kinfo_proc ki;
-        size_t sz = sizeof(ki);
+        size_t sz = sizeof(kbuf);
         uint32_t pad_btn = 0u;
         struct fg_rt_ctx fctx;
+        memset(kbuf, 0, sizeof(kbuf));
         memset(&ki, 0, sizeof(ki));
         memset(&fctx, 0, sizeof(fctx));
-        (void)sysctl(mib, 4, &ki, &sz, NULL, 0);
+        if (sysctl(mib, 4, kbuf, &sz, NULL, 0) == 0 && sz > 0u)
+            memcpy(&ki, kbuf, sz < sizeof(ki) ? sz : sizeof(ki));
         if (st->pad_btn_va)
             (void)proc_read(pid, st->pad_btn_va, (uint8_t *)&pad_btn, 4u);
         if (st->fg_ctx_va)
