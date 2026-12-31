@@ -1173,16 +1173,6 @@ static int populate_arena_buffers(uint64_t arena_va, uint64_t eboot_base,
     return 1;
 }
 
-static int xom_query_nlwp(uint32_t pid) {
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
-    struct kinfo_proc ki;
-    size_t sz = sizeof(ki);
-    memset(&ki, 0, sizeof(ki));
-    if (sysctl(mib, 4, &ki, &sz, NULL, 0) != 0 || sz < sizeof(ki))
-        return 0;
-    return (int)ki.ki_numthreads;
-}
-
 static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
                                           const struct vt_config *cfg,
                                           const struct xom_gots *g,
@@ -1226,7 +1216,7 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
 
     /* Require a thread stopped in userland eboot.bin .text (never mid-syscall inside
      * libkernel.sprx, which can stall early PS5 process bootstrap after PT_STEP). */
-    for (unsigned try_i = 0u; try_i < 8u && !found_eboot; try_i++) {
+    for (unsigned try_i = 0u; try_i < 16u && !found_eboot; try_i++) {
         int st = 0, nlwp = 0, lwp_tid = 0;
         int *lwps = NULL;
         int got = 0;
@@ -1295,12 +1285,16 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
         }
 
         if (!found_eboot) {
-            logmsg("INFO", "xom_rx: attach try %u/8: no eboot.bin userland LWP (nlwp=%d lwp=%d rip=0x%llx); clean detach & retry",
-                   try_i + 1u, nlwp, lwp_tid, (unsigned long long)orig_regs.r_rip);
+            if (try_i < 4u || try_i == 15u) {
+                logmsg("INFO", "xom_rx: attach try %u/16: no eboot.bin userland LWP (nlwp=%d lwp=%d rip=0x%llx); clean detach & retry",
+                       try_i + 1u, nlwp, lwp_tid, (unsigned long long)orig_regs.r_rip);
+            }
             free(lwps);
             (void)pt_raw(PT_DETACH, (pid_t)pid, 0, 0);
             attached = 0;
-            usleep(50000);
+            if (proc_is_stopped(pid))
+                (void)kill((pid_t)pid, SIGCONT);
+            usleep(15000);
             continue;
         }
 
@@ -1325,7 +1319,7 @@ static uint64_t xom_alloc_and_stage_arena(uint32_t pid, uint64_t base,
     }
 
     if (!found_eboot) {
-        logmsg("WARN", "xom_rx: no userland eboot.bin LWP found after 8 clean tries; staying in Data-Only mode");
+        logmsg("WARN", "xom_rx: no userland eboot.bin LWP found after 16 clean tries; staying in Data-Only mode");
         goto detach_out;
     }
 
@@ -1460,6 +1454,30 @@ detach_out:
 #endif
         if (pt_raw(PT_DETACH, (pid_t)pid, 0, 0) != 0)
             logmsg("WARN", "xom_rx: PT_DETACH failed (errno=%d)", errno);
+        /* When step_pid != lwp_tid, FreeBSD PT_DETACH only clears td_xsig on p_xthread
+         * (step_pid), leaving lwp_tid with pending SIGSTOP -> SSTOP (P_STOPPED_SIG).
+         * Always send SIGCONT and confirm the process is no longer stopped. */
+        {
+            unsigned wakes = 0u;
+            int still_stopped = 0;
+            (void)kill((pid_t)pid, SIGCONT);
+            wakes++;
+            for (unsigned w = 0u; w < 10u; w++) {
+                usleep(5000);
+                still_stopped = proc_is_stopped(pid);
+                if (!still_stopped && w >= 2u)
+                    break;
+                if (still_stopped) {
+                    (void)kill((pid_t)pid, SIGCONT);
+                    wakes++;
+                }
+            }
+            if (still_stopped || wakes > 1u) {
+                logmsg(still_stopped ? "WARN" : "INFO",
+                       "xom_rx: post-detach wake (stopped=%d sigcont=%u)",
+                       still_stopped, wakes);
+            }
+        }
     }
     free(hs.lwps);
     pt_elev_leave(&elev);
@@ -1566,26 +1584,31 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
            g.got_pad_rs_rva ? g.got_pad_rs_rva : g.got_pad_rd_rva,
            g.vt_pssr_rva, g.vt_taa_rva);
 
-    /* Wait briefly for early single-threaded libkernel/crt0 init to enter main() and
-     * spawn initial worker threads (nlwp >= 4) before PT_ATTACH, while still beating
-     * sceVideoOutOpen() & sceVideoOutRegisterBuffers2(). */
+    /* Wait for GTA VI to exit early single-threaded libkernel/crt0 init (signaled by
+     * g_target_frametime_us transitioning 0 -> 1000 at ~+400 ms, STILL ~350 ms before
+     * sceVideoOutOpen() & sceVideoOutRegisterBuffers2() set g_applied_framelock=2). */
     if (!already_open) {
         const struct vt_build_profile *prof = vt_profile_get();
-        int nlwp = 0;
         uint32_t ft_us = 0u;
+        uint8_t lock_v = 0u;
         unsigned wt = 0u;
-        for (wt = 0u; wt < 150u; wt++) {
-            if (kill((pid_t)pid, 0) != 0)
-                return 0;
-            nlwp = xom_query_nlwp(pid);
-            if (prof->g_target_frametime_us_rva)
+        if (prof->g_target_frametime_us_rva) {
+            for (wt = 0u; wt < 100u; wt++) {
+                if (kill((pid_t)pid, 0) != 0)
+                    return 0;
                 (void)proc_read(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&ft_us, 4u);
-            if (nlwp >= 4 || (nlwp >= 2 && ft_us != 0u))
-                break;
-            usleep(10000);
+                if (ft_us != 0u)
+                    break;
+                usleep(5000);
+            }
+            if (prof->g_applied_framelock_rva)
+                (void)proc_read(pid, base + prof->g_applied_framelock_rva, &lock_v, 1u);
+            logmsg("INFO", "xom_rx: early-boot ready (ft=%u lock=%u after %u ms)",
+                   ft_us, (unsigned)lock_v, wt * 5u);
+        } else {
+            usleep(250000);
+            logmsg("INFO", "xom_rx: early-boot ready (unmapped build, settled 250 ms)");
         }
-        logmsg("INFO", "xom_rx: early-boot threads ready (nlwp=%d ft=%u after %u ms)",
-               nlwp, ft_us, wt * 10u);
     }
 
     int step_lwp = 0;
