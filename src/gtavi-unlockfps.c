@@ -1532,31 +1532,19 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             vt_bridge_set_xom_fps_scan(fps_lo, fps_hi);
         }
 
-        /* Defer ptrace RX arena installation until AFTER early boot finishes (fwTimer live),
-         * avoiding PS5 early-boot PT_ATTACH stall while keeping .rodata Heap #2 reservation
-         * already applied at t=0.0s. */
+        /* Early-boot Retail XO RX runtime installation (before sceVideoOutOpen &
+         * sceVideoOutRegisterBuffers2) enabling native FrameGen, HDMI 120 Hz,
+         * VRR LFC, Pause/Map 120 FPS & DualSense shortcuts with zero .text touches. */
         if (g_cfg.fg || g_cfg.lfc || g_cfg.refresh_hz != REFRESH_HZ_60 || g_cfg.shortcuts) {
-            if (!already_open) {
-                unsigned wt;
-                for (wt = 0u; wt < 250u; wt++) {
-                    if (kill((pid_t)pid, 0) != 0)
-                        break;
-                    if (vt_bridge_xom_fwtimer_rva() != 0u)
-                        break;
-                    vt_bridge_poll(100);
-                }
-                if (kill((pid_t)pid, 0) == 0) {
-                    logmsg("INFO", "xom_rx: GTAVI booted cleanly (fwTimer=0x%x after %lu ms); settling 2s before post-boot RX install",
-                           vt_bridge_xom_fwtimer_rva(), elapsed_ms() - found_ms);
-                    for (wt = 0u; wt < 20u && kill((pid_t)pid, 0) == 0; wt++)
-                        vt_bridge_poll(100);
-                }
-            }
             if (kill((pid_t)pid, 0) == 0) {
+                uint32_t pre_fps;
                 sync_from_vt_config(vt_bridge_config());
-                (void)xom_install_rx_runtime(pid, base, &g_cfg, /*already_open=*/1,
+                pre_fps = g_cfg.fps;
+                (void)xom_install_rx_runtime(pid, base, &g_cfg, already_open,
                                              xom_dmem_reserved, &g_xom_rx_st);
                 sync_from_vt_config(vt_bridge_config());
+                if (is_mapped && g_cfg.fps != pre_fps)
+                    update_live_globals(pid, base);
             }
         }
 
@@ -1575,23 +1563,6 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
                 .ft_fallback_va = g_xom_rx_st.ft_fallback_va
             };
             vt_bridge_set_xom_rx(&rxa);
-            /* 3-second post-boot liveness & live RX hook execution check */
-            for (unsigned wt = 0u; wt < 30u && kill((pid_t)pid, 0) == 0; wt++)
-                vt_bridge_poll(100);
-            {
-                struct fg_rt_ctx fctx;
-                uint32_t pad_btn = 0u;
-                int alive = (kill((pid_t)pid, 0) == 0) ? 1 : 0;
-                memset(&fctx, 0, sizeof(fctx));
-                if (alive && g_xom_rx_st.fg_ctx_va)
-                    (void)proc_read(pid, g_xom_rx_st.fg_ctx_va, (uint8_t *)&fctx, (uint32_t)sizeof(fctx));
-                if (alive && g_xom_rx_st.pad_btn_va)
-                    (void)proc_read(pid, g_xom_rx_st.pad_btn_va, (uint8_t *)&pad_btn, 4u);
-                logmsg("OK", "xom_rx: post-boot live check alive=%d execs=%u pad=0x%x dmem_res=%d",
-                       alive, fctx.exec_count, pad_btn, xom_dmem_reserved);
-                if (alive && g_xom_rx_st.step_lwp > 0)
-                    xom_log_thread_health(pid, g_xom_rx_st.step_lwp, "t3s");
-            }
         }
         vt_bridge_set_compat(g_xom_rx_st.hz120_active, 0, titleid);
         vt_bridge_set_drs_bounds(0u, 0u);

@@ -107,7 +107,4 @@ int  xom_lfc_apply(uint32_t pid, uint64_t base, struct xom_rx_state *st,
 /* Post-boot FG telemetry dump & late scePad / sceAgcDcbSetFlip GOT hookup. */
 void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st);
 
-/* Read-only thread-state diagnostic for step_lwp & stopped-thread count. */
-void xom_log_thread_health(uint32_t pid, int step_lwp, const char *tag);
-
 #endif /* FG_XOM_RT_H */

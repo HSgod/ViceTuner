@@ -781,6 +781,34 @@ static void xom_resolve_dynlib_syms(uint32_t pid, struct xom_gots *g) {
     }
 }
 
+static void xom_scan_got_qwords(const uint64_t *q, uint32_t nq, uint64_t base, uint64_t va,
+                                uint64_t agcd_lo, uint64_t agcd_hi, struct xom_gots *g,
+                                uint32_t agc_pair_rva[2], uint64_t agc_pair_fn[2],
+                                uint32_t *agc_seen) {
+    for (uint32_t i = 0; i < nq; i++) {
+        uint64_t v = q[i];
+        uint32_t rva = (uint32_t)((va - base) + (uint64_t)i * 8u);
+        if (g->fn_open && v == g->fn_open && g->got_open_n < 4u)
+            g->got_open_rva[g->got_open_n++] = rva;
+        if (!g->got_reg_rva      && g->fn_reg_bufs2     && v == g->fn_reg_bufs2)     g->got_reg_rva      = rva;
+        if (!g->got_flip_rva     && g->fn_submit_flip   && v == g->fn_submit_flip)   g->got_flip_rva     = rva;
+        if (!g->got_fst_rva      && g->fn_get_flip_st   && v == g->fn_get_flip_st)   g->got_fst_rva      = rva;
+        if (!g->got_sfr_rva      && g->fn_set_flip_rate && v == g->fn_set_flip_rate) g->got_sfr_rva      = rva;
+        if (!g->got_pad_rs_rva   && g->fn_pad_rs        && v == g->fn_pad_rs)        g->got_pad_rs_rva   = rva;
+        if (!g->got_pad_rd_rva   && g->fn_pad_rd        && v == g->fn_pad_rd)        g->got_pad_rd_rva   = rva;
+        if (!g->got_agc_dcb_rva  && g->fn_submit_dcb    && v == g->fn_submit_dcb)    g->got_agc_dcb_rva  = rva;
+        if (!g->got_agc_comp_rva && g->fn_agc_compute   && v == g->fn_agc_compute)   g->got_agc_comp_rva = rva;
+        if (!g->got_dcb_sf_rva   && g->fn_dcb_set_flip  && v == g->fn_dcb_set_flip)  g->got_dcb_sf_rva   = rva;
+        if (agcd_lo && v >= agcd_lo && v < agcd_hi) {
+            if (*agc_seen < 2u) {
+                agc_pair_rva[*agc_seen] = rva;
+                agc_pair_fn[*agc_seen]  = v;
+            }
+            (*agc_seen)++;
+        }
+    }
+}
+
 static void xom_discover_gots_and_vtables(uint32_t pid, uint64_t base, struct xom_gots *g) {
     const struct vt_build_profile *prof = vt_profile_get();
     uint32_t agcd_h = 0;
@@ -802,7 +830,8 @@ static void xom_discover_gots_and_vtables(uint32_t pid, uint64_t base, struct xo
         if (mb > 0) agcd_base = (uint64_t)mb;
     }
 
-    /* Fast-path seed for mapped profiles (still scan GOT for multi-slot open / pad / dcb_sf): */
+    /* Fast path for mapped profiles: verify known PSSR/TAA2U vtables + scan only the
+     * 8 KB DT_PLTGOT window (< 0.5 ms) so early-boot install beats sceVideoOutOpen(). */
     if (prof->pssr_exec_vtable_rva && prof->taa2u_exec_vtable_rva) {
         uint64_t vp = 0, vt = 0;
         if (proc_read(pid, base + prof->pssr_exec_vtable_rva,  (uint8_t *)&vp, 8u) == 0 &&
@@ -813,6 +842,26 @@ static void xom_discover_gots_and_vtables(uint32_t pid, uint64_t base, struct xo
             g->fn_pssr_exec  = vp;
             g->fn_taa2u_exec = vt;
         }
+    }
+    if (prof->got_start_rva && prof->got_end_rva > prof->got_start_rva &&
+        (prof->got_end_rva - prof->got_start_rva) <= 0x8000u) {
+        uint64_t got_lo = base + prof->got_start_rva;
+        uint64_t got_hi = base + prof->got_end_rva;
+        for (uint64_t va = got_lo; va < got_hi; va += 0x1000ull) {
+            uint64_t q[512];
+            uint32_t chunk = (uint32_t)((got_hi - va < 0x1000ull) ? (got_hi - va) : 0x1000ull);
+            if (proc_read(pid, va, (uint8_t *)q, chunk) == 0)
+                xom_scan_got_qwords(q, chunk / 8u, base, va, 0ull, 0ull, g,
+                                    agc_pair_rva, agc_pair_fn, &agc_seen);
+        }
+        if (g->got_reg_rva && g->got_flip_rva && g->got_fst_rva && g->got_sfr_rva &&
+            (!g->fn_open || g->got_open_n > 0u) &&
+            g->vt_pssr_rva && g->vt_taa_rva &&
+            (!agcd_base || (g->got_agc_dcb_rva && g->got_agc_comp_rva)))
+            return;
+        /* Fast path incomplete; reset GOT slots before full .data.rel.ro scan to avoid dupes. */
+        g->got_open_n = 0u;
+        memset(g->got_open_rva, 0, sizeof(g->got_open_rva));
     }
 
     if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
@@ -865,28 +914,8 @@ static void xom_discover_gots_and_vtables(uint32_t pid, uint64_t base, struct xo
             }
             uint32_t nq = chunk / 8u;
             /* Scan newly read qwords for GOT slots: */
-            for (uint32_t i = 0; i < nq; i++) {
-                uint64_t v = q[carry + i];
-                uint32_t rva = (uint32_t)((va - base) + (uint64_t)i * 8u);
-                if (g->fn_open && v == g->fn_open && g->got_open_n < 4u)
-                    g->got_open_rva[g->got_open_n++] = rva;
-                if (!g->got_reg_rva    && g->fn_reg_bufs2     && v == g->fn_reg_bufs2)     g->got_reg_rva    = rva;
-                if (!g->got_flip_rva   && g->fn_submit_flip   && v == g->fn_submit_flip)   g->got_flip_rva   = rva;
-                if (!g->got_fst_rva    && g->fn_get_flip_st   && v == g->fn_get_flip_st)   g->got_fst_rva    = rva;
-                if (!g->got_sfr_rva    && g->fn_set_flip_rate && v == g->fn_set_flip_rate) g->got_sfr_rva    = rva;
-                if (!g->got_pad_rs_rva && g->fn_pad_rs        && v == g->fn_pad_rs)        g->got_pad_rs_rva = rva;
-                if (!g->got_pad_rd_rva && g->fn_pad_rd        && v == g->fn_pad_rd)        g->got_pad_rd_rva = rva;
-                if (!g->got_agc_dcb_rva  && g->fn_submit_dcb  && v == g->fn_submit_dcb)    g->got_agc_dcb_rva  = rva;
-                if (!g->got_agc_comp_rva && g->fn_agc_compute && v == g->fn_agc_compute)   g->got_agc_comp_rva = rva;
-                if (!g->got_dcb_sf_rva   && g->fn_dcb_set_flip && v == g->fn_dcb_set_flip) g->got_dcb_sf_rva   = rva;
-                if (agcd_lo && v >= agcd_lo && v < agcd_hi) {
-                    if (agc_seen < 2u) {
-                        agc_pair_rva[agc_seen] = rva;
-                        agc_pair_fn[agc_seen]  = v;
-                    }
-                    agc_seen++;
-                }
-            }
+            xom_scan_got_qwords(q + carry, nq, base, va, agcd_lo, agcd_hi, g,
+                                agc_pair_rva, agc_pair_fn, &agc_seen);
             /* Scan combined [carry + nq] window for PSSR/TAA2U vtables if not found yet: */
             {
                 size_t total_q = carry + (size_t)nq;
@@ -930,49 +959,6 @@ static void xom_discover_gots_and_vtables(uint32_t pid, uint64_t base, struct xo
             g->fn_submit_dcb    = agc_pair_fn[0];
             g->fn_agc_compute   = agc_pair_fn[1];
         }
-    }
-
-    {
-        unsigned prx_n = 0u, prx_r = 0u;
-        char prx_sum[220];
-        size_t pos = 0u;
-        prx_sum[0] = '\0';
-        for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
-            struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
-            char pbuf[160];
-            size_t path_off = offsetof(struct kinfo_vmentry, kve_path);
-            if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
-                break;
-            ptr += (size_t)kv->kve_structsize;
-            if (!(kv->kve_protection & KVME_PROT_EXEC) || kv->kve_end <= kv->kve_start)
-                continue;
-            if (kv->kve_start == base)
-                continue;
-            pbuf[0] = '\0';
-            if ((size_t)kv->kve_structsize > path_off) {
-                size_t avail = (size_t)kv->kve_structsize - path_off;
-                if (avail >= sizeof(pbuf)) avail = sizeof(pbuf) - 1u;
-                memcpy(pbuf, kv->kve_path, avail);
-                pbuf[avail] = '\0';
-            }
-            if (strstr(pbuf, "/system/") || strstr(pbuf, "/system_ex/") ||
-                strstr(pbuf, "/system_tmp/") || strstr(pbuf, ".sprx"))
-                continue;
-            prx_n++;
-            if (kv->kve_protection & KVME_PROT_READ)
-                prx_r++;
-            if (pos + 40u < sizeof(prx_sum)) {
-                const char *bn = strrchr(pbuf, '/');
-                bn = (bn && bn[1]) ? (bn + 1) : (pbuf[0] ? pbuf : "anon");
-                int w = snprintf(prx_sum + pos, sizeof(prx_sum) - pos, "%s%s(p%x,%lluK)",
-                                 pos ? "," : "", bn, (unsigned)kv->kve_protection,
-                                 (unsigned long long)((kv->kve_end - kv->kve_start) >> 10));
-                if (w > 0 && (size_t)w < sizeof(prx_sum) - pos)
-                    pos += (size_t)w;
-            }
-        }
-        logmsg("INFO", "xom_rx: non-sys RX VMAs=%u (readable=%u): %s",
-               prx_n, prx_r, prx_sum[0] ? prx_sum : "none");
     }
 
     free(vm_buf);
@@ -1473,36 +1459,41 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
     memset(&g, 0, sizeof(g));
 
     if (already_open && cfg->fg)
-        logmsg("INFO", "xom_rx: post-boot RX stage (Shortcuts/Pause120/LFC; dmem_reserved=%d)", dmem_reserved);
+        logmsg("INFO", "xom_rx: GTAVI already open; installing Shortcuts/Pause120/LFC (start GTAVI after ViceTuner for FrameGen & 120 Hz)");
     else if (!already_open && cfg->fg && !dmem_reserved)
         logmsg("WARN", "xom_rx: 64 MB Direct Memory not reserved; skipping FrameGen (120 Hz/LFC/Shortcuts still active)");
 
     /* Poll until ld-elf finishes loading libSceVideoOut (+ libSceAgcDriver) and relocating GOTs. */
-    for (tries = 0; tries < FORCE120_SYM_TRIES; tries++) {
-        if (kill((pid_t)pid, 0) != 0)
-            return 0;
+    {
+        const struct vt_build_profile *prof = vt_profile_get();
+        int has_fast_got = (prof->got_start_rva != 0u && prof->got_end_rva > prof->got_start_rva);
+        for (tries = 0; tries < FORCE120_SYM_TRIES; tries++) {
+            if (kill((pid_t)pid, 0) != 0)
+                return 0;
 
-        /* Check if a previous ViceTuner instance already hooked this process: */
-        xom_resolve_dynlib_syms(pid, &g);
-        if (g.fn_reg_bufs2 && g.fn_get_flip_st && xom_detect_existing_arena(pid, base, &g, out_st))
-            return 1;
+            /* Check if a previous ViceTuner instance already hooked this process: */
+            xom_resolve_dynlib_syms(pid, &g);
+            if (g.fn_reg_bufs2 && g.fn_get_flip_st && xom_detect_existing_arena(pid, base, &g, out_st))
+                return 1;
 
-        {
-            uint32_t agcd_h = 0u;
-            int has_agcd = !want_fg ||
-                (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.sprx", &agcd_h) == 0 && agcd_h != 0) ||
-                (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.prx", &agcd_h) == 0 && agcd_h != 0);
-            if (g.fn_reg_bufs2 && g.fn_submit_flip && g.fn_get_flip_st && has_agcd) {
-                /* Throttle full .data.rel.ro scans to every 10th try (50 ms) */
-                if ((tries % 10u) == 0u || tries < 3u) {
-                    xom_discover_gots_and_vtables(pid, base, &g);
-                    if (g.got_reg_rva && g.got_flip_rva && g.got_fst_rva && g.got_sfr_rva &&
-                        (!want_fg || (g.got_agc_dcb_rva && g.got_agc_comp_rva && g.vt_pssr_rva && g.vt_taa_rva)))
-                        break;
+            {
+                uint32_t agcd_h = 0u;
+                int has_agcd = !want_fg ||
+                    (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.sprx", &agcd_h) == 0 && agcd_h != 0) ||
+                    (kernel_dynlib_handle((pid_t)pid, "libSceAgcDriver.prx", &agcd_h) == 0 && agcd_h != 0);
+                if (g.fn_reg_bufs2 && g.fn_submit_flip && g.fn_get_flip_st && has_agcd) {
+                    /* Fast 8 KB GOT scan on mapped profiles every 5 ms; throttle 5 MB fallback scan to 50 ms. */
+                    if (has_fast_got || (tries % 10u) == 0u || tries < 3u) {
+                        xom_discover_gots_and_vtables(pid, base, &g);
+                        if (g.got_reg_rva && g.got_flip_rva && g.got_fst_rva && g.got_sfr_rva &&
+                            (!want_f120 || g.got_open_n > 0u) &&
+                            (!want_fg || (g.got_agc_dcb_rva && g.got_agc_comp_rva && g.vt_pssr_rva && g.vt_taa_rva)))
+                            break;
+                    }
                 }
             }
+            usleep(FORCE120_SYM_USEC);
         }
-        usleep(FORCE120_SYM_USEC);
     }
 
     if (!g.got_reg_rva || !g.got_fst_rva || !g.got_sfr_rva) {
@@ -1528,7 +1519,6 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
     out_st->rx_active      = 1;
     out_st->step_lwp       = step_lwp;
     out_st->arena_va       = arena_va;
-    xom_log_thread_health(pid, step_lwp, "t0");
     out_st->fg_ctrl_va     = arena_va + XOM_ARENA_FG_CTRL_OFF;
     out_st->fg_syms_va     = arena_va + XOM_ARENA_FG_SYMS_OFF;
     out_st->fg_ctx_va      = arena_va + XOM_ARENA_FG_CTX_OFF;
@@ -1886,51 +1876,6 @@ void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st) 
     }
 }
 
-void xom_log_thread_health(uint32_t pid, int step_lwp, const char *tag) {
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, (int)pid };
-    size_t sz = 0u;
-    uint8_t *buf;
-    unsigned total = 0u, n_run = 0u, n_sleep = 0u, n_stop = 0u;
-    int found = 0, step_stat = -1;
-    uint64_t step_rt = 0ull;
-    char step_nm[32], step_wm[32];
-
-    step_nm[0] = '\0';
-    step_wm[0] = '\0';
-    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0u)
-        return;
-    sz += sz / 4u + 4096u;
-    buf = (uint8_t *)malloc(sz);
-    if (!buf)
-        return;
-    if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0) {
-        size_t off = 0u;
-        while (off + sizeof(struct kinfo_proc) <= sz) {
-            struct kinfo_proc ki;
-            memcpy(&ki, buf + off, sizeof(ki));
-            if (ki.ki_structsize <= 0 || off + (size_t)ki.ki_structsize > sz)
-                break;
-            total++;
-            if (ki.ki_stat == 2)      n_run++;
-            else if (ki.ki_stat == 3) n_sleep++;
-            else if (ki.ki_stat == 4) n_stop++;
-            if (step_lwp > 0 && (int)ki.ki_tid == step_lwp) {
-                found = 1;
-                step_stat = (int)ki.ki_stat;
-                step_rt = (uint64_t)ki.ki_runtime;
-                snprintf(step_nm, sizeof(step_nm), "%.*s", (int)(sizeof(ki.ki_tdname) - 1u), ki.ki_tdname);
-                snprintf(step_wm, sizeof(step_wm), "%.*s", (int)(sizeof(ki.ki_wmesg) - 1u), ki.ki_wmesg);
-            }
-            off += (size_t)ki.ki_structsize;
-        }
-    }
-    free(buf);
-    logmsg("INFO", "xom_rx: threads(%s) total=%u run=%u sleep=%u stop=%u step=%d(%s,found=%d,stat=%d,wm=%s,rt=%lluus)",
-           tag ? tag : "?", total, n_run, n_sleep, n_stop,
-           step_lwp, step_nm[0] ? step_nm : "?", found, step_stat,
-           step_wm[0] ? step_wm : "-", (unsigned long long)step_rt);
-}
-
 #else
 int xom_reserve_rodata_heap2(uint32_t pid, uint64_t base, int want_fg) {
     (void)pid; (void)base; (void)want_fg; return 0;
@@ -1952,8 +1897,5 @@ int xom_lfc_apply(uint32_t pid, uint64_t base, struct xom_rx_state *st,
 }
 void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st) {
     (void)pid; (void)base; (void)st;
-}
-void xom_log_thread_health(uint32_t pid, int step_lwp, const char *tag) {
-    (void)pid; (void)step_lwp; (void)tag;
 }
 #endif
