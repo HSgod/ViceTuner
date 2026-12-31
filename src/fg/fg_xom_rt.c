@@ -1604,9 +1604,8 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
            g.got_pad_rs_rva ? g.got_pad_rs_rva : g.got_pad_rd_rva,
            g.vt_pssr_rva, g.vt_taa_rva);
 
-    /* Wait strictly via read-only sysctl (ZERO PT_ATTACH while nlwp == 1!) until GTA VI
-     * exits early single-threaded libkernel bootstrap and spawns its first worker threads
-     * (nlwp >= 8 at ~+580 ms, STILL ~200-300 ms before sceVideoOutOpen / RegisterBuffers2). */
+    /* Post-boot RX install runs after fwTimer locks (nlwp ~59), avoiding the
+     * early-boot nlwp<=18 PT_ATTACH bootstrap stall observed on retail XO FW 14.40. */
     if (!already_open) {
         const struct vt_build_profile *prof = vt_profile_get();
         int nlwp = 0;
@@ -1618,18 +1617,18 @@ int xom_install_rx_runtime(uint32_t pid, uint64_t base, const struct vt_config *
             if (kill((pid_t)pid, 0) != 0)
                 return 0;
             nlwp = xom_query_nlwp(pid, &ksz);
-            if (nlwp >= 8)
+            if (nlwp >= 45)
                 break;
-            usleep(5000);
+            usleep(10000);
         }
         if (prof->g_target_frametime_us_rva)
             (void)proc_read(pid, base + prof->g_target_frametime_us_rva, (uint8_t *)&ft_us, 4u);
         if (prof->g_applied_framelock_rva)
             (void)proc_read(pid, base + prof->g_applied_framelock_rva, &lock_v, 1u);
-        logmsg("INFO", "xom_rx: early-boot ready (nlwp=%d ksz=%zu ft=%u lock=%u after %u ms)",
-               nlwp, ksz, ft_us, (unsigned)lock_v, wt * 5u);
+        logmsg("INFO", "xom_rx: threads ready (nlwp=%d ksz=%zu ft=%u lock=%u after %u ms)",
+               nlwp, ksz, ft_us, (unsigned)lock_v, wt * 10u);
         if (nlwp < 2) {
-            logmsg("WARN", "xom_rx: process still single-threaded (nlwp=%d); skipping PT_ATTACH to avoid early-boot stall",
+            logmsg("WARN", "xom_rx: process still single-threaded (nlwp=%d); skipping PT_ATTACH",
                    nlwp);
             return 0;
         }
@@ -2004,6 +2003,164 @@ void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st) 
     }
 }
 
+/* Read-only post-boot swapchain & VideoOut attribute probe (zero writes).
+ * Locates GTA VI's already-registered swap_bufs[0..1] and 80-byte
+ * SceVideoOutBufferAttribute2 so post-boot FrameGen can register buf[14..15]
+ * at nlwp==59 without ever calling PT_ATTACH during early boot. */
+static void xom_scan_rw_range_for_swapchain(uint32_t pid, uint64_t base,
+                                            uint64_t lo, uint64_t hi, const char *tag,
+                                            unsigned *attr_hits, unsigned *pair_hits) {
+    uint8_t buf[0x1000u + 96u];
+    uint64_t cur = lo & ~7ull;
+    size_t carry = 0u;
+
+    while (cur < hi && (*attr_hits < 4u || *pair_hits < 4u)) {
+        uint64_t page_end = (cur & ~0xfffull) + 0x1000ull;
+        uint64_t chunk_end = (page_end < hi) ? page_end : hi;
+        uint32_t rd = (uint32_t)(chunk_end - cur);
+        if (rd == 0u)
+            break;
+        if (proc_read(pid, cur, buf + carry, rd) == 0) {
+            size_t total = carry + (size_t)rd;
+            uint64_t win_va = cur - (uint64_t)carry;
+            for (size_t off = 0u; off + 80u <= total; off += 4u) {
+                if (*attr_hits < 4u) {
+                    uint32_t w, h, p;
+                    memcpy(&w, buf + off, 4u);
+                    memcpy(&h, buf + off + 4u, 4u);
+                    memcpy(&p, buf + off + 8u, 4u);
+                    if (((w == 3840u && h == 2160u) || (w == 2560u && h == 1440u) ||
+                         (w == 1920u && h == 1080u)) &&
+                        (p == w || p == 0u)) {
+                        /* Check nearby 8-byte slots for PS5 pixel format top byte 0x80/0x81 */
+                        int fmt_off = -1;
+                        uint64_t fmt_val = 0ull;
+                        for (int d = -32; d <= 48; d += 4) {
+                            if ((int)off + d >= 0 && (size_t)((int)off + d + 8) <= total) {
+                                uint64_t fv;
+                                memcpy(&fv, buf + (int)off + d, 8u);
+                                uint8_t hi8 = (uint8_t)(fv >> 56);
+                                if ((hi8 == 0x80u || hi8 == 0x81u) && (fv & 0x0000ffff00000000ull) != 0x0000ffff00000000ull) {
+                                    fmt_off = d;
+                                    fmt_val = fv;
+                                    break;
+                                }
+                            }
+                        }
+                        if (fmt_off != -1) {
+                            uint64_t hit_va = win_va + (uint64_t)off;
+                            logmsg("INFO", "xom_pb: attr[%s] @ 0x%llx (+0x%llx) %ux%u p=%u fmt(%+d)=0x%016llx",
+                                   tag, (unsigned long long)hit_va,
+                                   (unsigned long long)(hit_va >= base ? hit_va - base : 0ull),
+                                   w, h, p, fmt_off, (unsigned long long)fmt_val);
+                            (*attr_hits)++;
+                        }
+                    }
+                }
+                if (*pair_hits < 4u && (off & 7u) == 0u && off + 40u <= total) {
+                    uint64_t b0, b1_adj, b1_s32;
+                    memcpy(&b0, buf + off, 8u);
+                    if (b0 >= 0x100000000ull && b0 < 0x10000000000ull && (b0 & 0xffffull) == 0ull) {
+                        memcpy(&b1_adj, buf + off + 8u, 8u);
+                        memcpy(&b1_s32, buf + off + 32u, 8u);
+                        for (int mode = 0; mode < 2; mode++) {
+                            uint64_t b1 = mode ? b1_s32 : b1_adj;
+                            if (b1 > b0 && (b1 & 0xffffull) == 0ull) {
+                                uint64_t diff = b1 - b0;
+                                if (diff >= 0x01f00000ull && diff <= 0x02400000ull &&
+                                    proc_is_rw_va(pid, b0, 0x1000u) &&
+                                    proc_is_rw_va(pid, b1, 0x1000u)) {
+                                    uint64_t hit_va = win_va + (uint64_t)off;
+                                    logmsg("INFO", "xom_pb: pair[%s,s%d] @ 0x%llx (+0x%llx) b0=0x%llx b1=0x%llx d=0x%llx",
+                                           tag, mode ? 32 : 8, (unsigned long long)hit_va,
+                                           (unsigned long long)(hit_va >= base ? hit_va - base : 0ull),
+                                           (unsigned long long)b0, (unsigned long long)b1,
+                                           (unsigned long long)diff);
+                                    (*pair_hits)++;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            carry = (total >= 88u) ? 88u : total;
+            memmove(buf, buf + (total - carry), carry);
+        } else {
+            carry = 0u;
+        }
+        cur = chunk_end;
+    }
+}
+
+void xom_probe_postboot_swapchain(uint32_t pid, uint64_t base) {
+    uint32_t vo_h = 0u;
+    uint64_t vo_base = 0ull;
+    uint64_t fn_set_attr2 = 0ull, fn_res_st = 0ull;
+    unsigned attr_hits = 0u, pair_hits = 0u;
+
+    if (kernel_dynlib_handle((pid_t)pid, "libSceVideoOut.sprx", &vo_h) == 0 && vo_h) {
+        intptr_t mb = kernel_dynlib_mapbase_addr((pid_t)pid, vo_h);
+        if (mb > 0) vo_base = (uint64_t)mb;
+        fn_set_attr2 = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutSetBufferAttribute2");
+        fn_res_st    = (uint64_t)kernel_dynlib_dlsym((pid_t)pid, vo_h, "sceVideoOutGetResolutionStatus");
+    }
+    logmsg("INFO", "xom_pb: vo_base=0x%llx setAttr2=%d resSt=%d",
+           (unsigned long long)vo_base, fn_set_attr2 ? 1 : 0, fn_res_st ? 1 : 0);
+
+    /* 1. Scan libSceVideoOut.sprx RW VMAs + log 32-70 MB Direct Memory VMAs */
+    {
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid };
+        size_t vm_sz = 0u;
+        uint8_t *vm_buf, *ptr;
+        unsigned dmem_logged = 0u;
+        if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) == 0 && vm_sz > 0u) {
+            vm_sz += vm_sz / 4u + 4096u;
+            vm_buf = (uint8_t *)malloc(vm_sz);
+            if (vm_buf) {
+                if (sysctl(mib, 4, vm_buf, &vm_sz, NULL, 0) == 0) {
+                    for (ptr = vm_buf; ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz;) {
+                        struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+                        uint64_t sz;
+                        if (kv->kve_structsize <= 0 || ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+                            break;
+                        ptr += (size_t)kv->kve_structsize;
+                        if (kv->kve_end <= kv->kve_start)
+                            continue;
+                        sz = kv->kve_end - kv->kve_start;
+                        if (vo_base && kv->kve_start >= vo_base && kv->kve_start < vo_base + 0x400000ull &&
+                            (kv->kve_protection & (KVME_PROT_READ | KVME_PROT_WRITE)) == (KVME_PROT_READ | KVME_PROT_WRITE) &&
+                            !(kv->kve_protection & KVME_PROT_EXEC) && sz <= 0x200000ull) {
+                            xom_scan_rw_range_for_swapchain(pid, vo_base, kv->kve_start, kv->kve_end,
+                                                            "libvo", &attr_hits, &pair_hits);
+                        }
+                        if (dmem_logged < 6u && kv->kve_start >= 0x100000000ull &&
+                            (kv->kve_protection & (KVME_PROT_READ | KVME_PROT_WRITE)) == (KVME_PROT_READ | KVME_PROT_WRITE) &&
+                            !(kv->kve_protection & KVME_PROT_EXEC) &&
+                            sz >= 0x01f00000ull && sz <= 0x04800000ull) {
+                            logmsg("INFO", "xom_pb: gpu_vma[%u] 0x%llx..0x%llx (%llu MB)",
+                                   dmem_logged, (unsigned long long)kv->kve_start,
+                                   (unsigned long long)kv->kve_end, (unsigned long long)(sz >> 20));
+                            dmem_logged++;
+                        }
+                    }
+                }
+                free(vm_buf);
+            }
+        }
+    }
+
+    /* 2. Scan eboot.bin RW .bss VMA for swapchain attribute & buffer pair */
+    {
+        uint32_t bss_lo = 0u, bss_hi = 0u;
+        if (find_eboot_bss_vma(pid, base, &bss_lo, &bss_hi) && bss_hi > bss_lo) {
+            xom_scan_rw_range_for_swapchain(pid, base, base + bss_lo, base + bss_hi,
+                                            "bss", &attr_hits, &pair_hits);
+        }
+    }
+    logmsg("INFO", "xom_pb: probe complete (attr_hits=%u pair_hits=%u)", attr_hits, pair_hits);
+}
+
 #else
 int xom_reserve_rodata_heap2(uint32_t pid, uint64_t base, int want_fg) {
     (void)pid; (void)base; (void)want_fg; return 0;
@@ -2025,5 +2182,8 @@ int xom_lfc_apply(uint32_t pid, uint64_t base, struct xom_rx_state *st,
 }
 void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st) {
     (void)pid; (void)base; (void)st;
+}
+void xom_probe_postboot_swapchain(uint32_t pid, uint64_t base) {
+    (void)pid; (void)base;
 }
 #endif

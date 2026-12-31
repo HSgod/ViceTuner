@@ -1532,19 +1532,38 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
             vt_bridge_set_xom_fps_scan(fps_lo, fps_hi);
         }
 
-        /* Early-boot Retail XO RX runtime installation (before sceVideoOutOpen &
-         * sceVideoOutRegisterBuffers2) enabling native FrameGen, HDMI 120 Hz,
-         * VRR LFC, Pause/Map 120 FPS & DualSense shortcuts with zero .text touches. */
+        /* Defer Retail XO RX arena installation until AFTER early boot finishes
+         * (fwTimer live, nlwp ~59): calling PT_ATTACH while nlwp <= 18 stalls GTA VI's
+         * early PS5 bootstrap, whereas post-boot PT_ATTACH is 100% crash-free while
+         * .rodata Heap #2 (-64 MB Direct Memory) is already reserved at t=0.0s. */
         if (g_cfg.fg || g_cfg.lfc || g_cfg.refresh_hz != REFRESH_HZ_60 || g_cfg.shortcuts) {
+            if (!already_open) {
+                unsigned wt;
+                for (wt = 0u; wt < 250u; wt++) {
+                    if (kill((pid_t)pid, 0) != 0)
+                        break;
+                    if (vt_bridge_xom_fwtimer_rva() != 0u)
+                        break;
+                    vt_bridge_poll(100);
+                }
+                if (kill((pid_t)pid, 0) == 0) {
+                    logmsg("INFO", "xom_rx: GTAVI booted cleanly (fwTimer=0x%x after %lu ms); settling 2s before post-boot RX install",
+                           vt_bridge_xom_fwtimer_rva(), elapsed_ms() - found_ms);
+                    for (wt = 0u; wt < 20u && kill((pid_t)pid, 0) == 0; wt++)
+                        vt_bridge_poll(100);
+                }
+            }
             if (kill((pid_t)pid, 0) == 0) {
                 uint32_t pre_fps;
                 sync_from_vt_config(vt_bridge_config());
                 pre_fps = g_cfg.fps;
-                (void)xom_install_rx_runtime(pid, base, &g_cfg, already_open,
+                (void)xom_install_rx_runtime(pid, base, &g_cfg, /*already_open=*/1,
                                              xom_dmem_reserved, &g_xom_rx_st);
                 sync_from_vt_config(vt_bridge_config());
                 if (is_mapped && g_cfg.fps != pre_fps)
                     update_live_globals(pid, base);
+                if (g_xom_rx_st.rx_active && g_cfg.fg)
+                    xom_probe_postboot_swapchain(pid, base);
             }
         }
 

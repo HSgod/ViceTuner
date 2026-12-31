@@ -107,4 +107,7 @@ int  xom_lfc_apply(uint32_t pid, uint64_t base, struct xom_rx_state *st,
 /* Post-boot FG telemetry dump & late scePad / sceAgcDcbSetFlip GOT hookup. */
 void xom_fg_wait_and_dump(uint32_t pid, uint64_t base, struct xom_rx_state *st);
 
+/* Read-only post-boot swapchain & VideoOut attribute probe (for post-boot FG). */
+void xom_probe_postboot_swapchain(uint32_t pid, uint64_t base);
+
 #endif /* FG_XOM_RT_H */
