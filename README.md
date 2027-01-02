@@ -7,7 +7,7 @@
   <a href="https://github.com/HSgod/ViceTuner/releases"><img src="https://img.shields.io/github/downloads/HSgod/ViceTuner/total?style=flat-square&color=ff8a2b&label=downloads" alt="Total Downloads" /></a>
   <img src="https://img.shields.io/badge/PS5%20Base%2FSlim%2FPro-jailbroken-22d3ee?style=flat-square" alt="PS5 Base/Slim/Pro jailbroken" />
   <a href="https://github.com/HSgod/ViceTuner/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/HSgod/ViceTuner/build.yml?branch=main&style=flat-square&label=build%20%26%20tests" alt="Build and Tests" /></a>
-  <a href="https://discord.gg/Gv3dtgbc8"><img src="https://img.shields.io/badge/Discord-Join-5865f2?style=flat-square&logo=discord&logoColor=white" alt="Discord" /></a>
+  <a href="https://discord.gg/HBsVrm6kc"><img src="https://img.shields.io/badge/Discord-Join-5865f2?style=flat-square&logo=discord&logoColor=white" alt="Discord" /></a>
   <a href="https://ko-fi.com/hsgod"><img src="https://img.shields.io/badge/Ko--fi-Support-ff5e5b?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi" /></a>
 </p>
 
@@ -84,7 +84,7 @@ Enable **`fg=1`** in the Web UI (**Quick** or **Tuning -> Frame Generation & Pos
 
 ## Community & Bug Reports
 
-Have a bug to report, need help with settings, or want to share test results? Join the Discord server: https://discord.gg/Gv3dtgbc8.
+Have a bug to report, need help with settings, or want to share test results? Join the Discord server: https://discord.gg/HBsVrm6kc.
 
 ## Known Issues
 
